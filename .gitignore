@@ -31,3 +31,6 @@ app/src-tauri/tauri.signed-updater.local.json
 # Staged bundled media tools (scripts/fetch-media-tools.*)
 app/src-tauri/resources/media-tools/*
 !app/src-tauri/resources/media-tools/README.md
+
+# Tauri externalBin sidecars are built per-OS (see release-bundles workflow)
+app/src-tauri/binaries/

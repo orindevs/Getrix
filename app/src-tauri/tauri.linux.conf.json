@@ -1,5 +1,35 @@
 {
   "bundle": {
-    "targets": ["appimage", "deb", "rpm"]
+    "category": "Utility",
+    "externalBin": [
+      "binaries/dm-cli",
+      "binaries/dm-nmhost"
+    ],
+    "linux": {
+      "appimage": {
+        "bundleMediaFramework": false
+      },
+      "deb": {
+        "depends": [
+          "libwebkit2gtk-4.1-0",
+          "libgtk-3-0",
+          "libayatana-appindicator3-1",
+          "librsvg2-2"
+        ]
+      },
+      "rpm": {
+        "depends": [
+          "webkit2gtk4.1",
+          "gtk3",
+          "libayatana-appindicator-gtk3",
+          "librsvg2"
+        ]
+      }
+    },
+    "targets": [
+      "appimage",
+      "deb",
+      "rpm"
+    ]
   }
 }
