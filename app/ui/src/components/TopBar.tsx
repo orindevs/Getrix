@@ -1,10 +1,95 @@
+import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { toast } from "sonner";
 import { useStore } from "../lib/store";
 import { errText } from "../lib/transport";
-import { Button } from "./Button";
-import { PlusIcon, SearchIcon } from "./icons";
+import { Button, IconButton } from "./Button";
+import { CheckIcon, MenuIcon, PlusIcon, SearchIcon } from "./icons";
 import { Wordmark } from "./Logo";
 import { useTranslation } from "react-i18next";
+
+/**
+ * In-app main menu (Windows/Linux). The native menu bar rendered white
+ * against the Rim dark theme, so those platforms get this hamburger in
+ * the header instead; macOS keeps its native menu (platform convention)
+ * and this button is hidden there. Every former native-menu action is
+ * reachable here with its shortcut shown; shortcuts themselves are
+ * handled in App.tsx.
+ */
+function MainMenu() {
+  const setView = useStore((s) => s.setView);
+  const setSidebarFilter = useStore((s) => s.setSidebarFilter);
+  const openAdd = useStore((s) => s.openAdd);
+  const clipboardUrl = useStore((s) => s.clipboardUrl);
+  const setPaletteOpen = useStore((s) => s.setPaletteOpen);
+  const setShortcutsOpen = useStore((s) => s.setShortcutsOpen);
+  const theme = useStore((s) => s.theme);
+  const setTheme = useStore((s) => s.setTheme);
+  const downloads = useStore((s) => s.downloads);
+  const pauseAll = useStore((s) => s.pauseAll);
+  const resumeAll = useStore((s) => s.resumeAll);
+  const mod = /Mac/i.test(navigator.platform) ? "⌘" : "Ctrl+";
+
+  const item = (label: string, shortcut: string | null, onSelect: () => void, checked?: boolean) => (
+    <DropdownMenu.Item className="menu-item" onSelect={onSelect}>
+      <span className="mi-check">{checked ? <CheckIcon width={14} height={14} /> : null}</span>
+      <span>{label}</span>
+      {shortcut ? <span className="mi-key">{shortcut}</span> : null}
+    </DropdownMenu.Item>
+  );
+  const label = (text: string) => <DropdownMenu.Label className="menu-label">{text}</DropdownMenu.Label>;
+  const sep = () => <DropdownMenu.Separator className="menu-sep" />;
+  const edit = (cmd: string) => () => { document.execCommand(cmd); };
+
+  return (
+    <DropdownMenu.Root>
+      <DropdownMenu.Trigger asChild>
+        <IconButton label="Main menu" variant="ghost"><MenuIcon /></IconButton>
+      </DropdownMenu.Trigger>
+      <DropdownMenu.Portal>
+        <DropdownMenu.Content className="menu-content main-menu" align="start" sideOffset={6}>
+          {label("File")}
+          {item("New Download…", `${mod}N`, () => openAdd(clipboardUrl ?? undefined, { deferProbe: Boolean(clipboardUrl) }))}
+          {item("Settings…", `${mod},`, () => setView("settings"))}
+          {item("Close Window", null, () => {
+            void import("@tauri-apps/api/window")
+              .then((m) => m.getCurrentWindow().close())
+              .catch(() => window.close());
+          })}
+          {sep()}
+          {label("Edit")}
+          {item("Undo", `${mod}Z`, edit("undo"))}
+          {item("Redo", `${mod}Shift+Z`, edit("redo"))}
+          {item("Cut", `${mod}X`, edit("cut"))}
+          {item("Copy", `${mod}C`, edit("copy"))}
+          {item("Paste", `${mod}V`, edit("paste"))}
+          {item("Select All", `${mod}A`, edit("selectAll"))}
+          {sep()}
+          {label("View")}
+          {item("Toggle Details", `${mod}I`, () => window.dispatchEvent(new CustomEvent("getrix:toggle-details")))}
+          {item("Command Palette…", `${mod}K`, () => setPaletteOpen(true))}
+          {item("Pause All / Resume All", `${mod}Shift+P`, () => {
+            const anyActive = downloads.some((d) => d.state === "downloading" || d.state === "probing");
+            void (anyActive ? pauseAll() : resumeAll());
+          })}
+          {item("Theme: System", null, () => void setTheme("system").catch((e) => toast.error(errText(e))), theme === "system")}
+          {item("Theme: Dark", null, () => void setTheme("dark").catch((e) => toast.error(errText(e))), theme === "dark")}
+          {item("Theme: Light", null, () => void setTheme("light").catch((e) => toast.error(errText(e))), theme === "light")}
+          {sep()}
+          {label("Go")}
+          {item("All Downloads", null, () => { setView("downloads"); setSidebarFilter({ kind: "all" }); })}
+          {item("History", null, () => setView("history"))}
+          {item("Media", null, () => setView("media"))}
+          {item("Torrents", null, () => setView("torrents"))}
+          {item("Queues", null, () => setView("queues"))}
+          {sep()}
+          {label("Help")}
+          {item("Keyboard Shortcuts", "?", () => setShortcutsOpen(true))}
+          {item("About Getrix", null, () => setView("settings", "about"))}
+        </DropdownMenu.Content>
+      </DropdownMenu.Portal>
+    </DropdownMenu.Root>
+  );
+}
 
 export function TopBar() {
   const { t } = useTranslation();
@@ -14,12 +99,14 @@ export function TopBar() {
   const saveFilter = useStore((s) => s.saveFilter);
   const openAdd = useStore((s) => s.openAdd);
   const clipboardUrl = useStore((s) => s.clipboardUrl);
+  const isMac = /Mac/i.test(navigator.platform);
 
   const trimmedQuery = searchQuery.trim();
   const querySaved = trimmedQuery !== "" && savedFilters.some((f) => f.query === trimmedQuery);
 
   return (
     <header className="topbar">
+      {!isMac ? <MainMenu /> : null}
       <Wordmark />
       <div className="search-wrap topbar-search">
         <SearchIcon />
@@ -51,7 +138,7 @@ export function TopBar() {
       ) : null}
       <div className="spacer" />
       <Button variant="primary" aria-label={t("toolbar.add_download")} onClick={() => openAdd(clipboardUrl ?? undefined, { deferProbe: Boolean(clipboardUrl) })}>
-        <PlusIcon width={15} height={15} /> <span className="topbar-add-label">{t("toolbar.add_download")}</span><span className="topbar-add-short" aria-hidden="true">{t("toolbar.add")}</span>
+        <PlusIcon width={18} height={18} /> <span className="topbar-add-label">{t("toolbar.add_download")}</span><span className="topbar-add-short" aria-hidden="true">{t("toolbar.add")}</span>
       </Button>
     </header>
   );

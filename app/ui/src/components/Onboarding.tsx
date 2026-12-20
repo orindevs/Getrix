@@ -465,7 +465,7 @@ export function Onboarding() {
             disabled={mediaRetryBusy !== null}
             onClick={() => void retryMedia(tool.name, tool.label)}
           >
-            <RetryIcon width={13} height={13} /> Retry now
+            <RetryIcon width={16} height={16} /> Retry now
           </Button>
         ) : null}
       </li>
@@ -791,7 +791,7 @@ export function Onboarding() {
                       {t("onboarding.open_browser_settings")}
                     </Button>
                   ) : (
-                    <span className="status-pill is-ok"><CheckIcon width={12} height={12} /> Connected</span>
+                    <span className="status-pill is-ok"><CheckIcon width={16} height={16} /> Connected</span>
                   )}
                 </li>
                 <li className="ob-row">

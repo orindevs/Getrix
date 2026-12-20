@@ -105,27 +105,27 @@ export function Toolbar({ sort, sortDir, onSort, onRemove }: ToolbarProps) {
   return (
     <div className="toolbar">
       <Button size="sm" disabled={!hasActive || bulkAction !== null} title={bulkAction ? t("toolbar.bulk_busy") : undefined} onClick={() => void pauseAll()}>
-        <PauseIcon width={13} height={13} /> {t("toolbar.pause_all")}
+        <PauseIcon width={16} height={16} /> {t("toolbar.pause_all")}
       </Button>
       <Button size="sm" disabled={!hasResumable || bulkAction !== null} title={bulkAction ? t("toolbar.bulk_busy") : undefined} onClick={() => void resumeAll()}>
-        <PlayIcon width={13} height={13} /> {t("toolbar.resume_all")}
+        <PlayIcon width={16} height={16} /> {t("toolbar.resume_all")}
       </Button>
       <Button size="sm" disabled={removeTarget === 0} onClick={onRemove}>
-        <TrashIcon width={13} height={13} /> {t("toolbar.remove")}{removeTarget > 1 ? ` (${removeTarget})` : ""}
+        <TrashIcon width={16} height={16} /> {t("toolbar.remove")}{removeTarget > 1 ? ` (${removeTarget})` : ""}
       </Button>
       {limited ? <span className="limited">{t("toolbar.limited")}</span> : null}
       <div className="spacer" />
       <DropdownMenu.Root>
         <DropdownMenu.Trigger asChild>
           <Button size="sm" variant="ghost">
-            {t("toolbar.sorted_by", { by: t(sortKeyLabel(sort)) })}{sortDir === -1 ? " ↓" : " ↑"} <ChevronDownIcon width={13} height={13} />
+            {t("toolbar.sorted_by", { by: t(sortKeyLabel(sort)) })}{sortDir === -1 ? " ↓" : " ↑"} <ChevronDownIcon width={16} height={16} />
           </Button>
         </DropdownMenu.Trigger>
         <DropdownMenu.Portal>
           <DropdownMenu.Content className="menu-content" align="end" sideOffset={4}>
             {(Object.keys(SORT_LABELS) as SortKey[]).map((k) => (
               <DropdownMenu.Item key={k} className="menu-item" onSelect={() => onSort(k)}>
-                <span className="mi-check">{sort === k ? <CheckIcon width={12} height={12} /> : null}</span>
+                <span className="mi-check">{sort === k ? <CheckIcon width={16} height={16} /> : null}</span>
                 {t(sortKeyLabel(k))}
                 {sort === k ? <span className="mi-key">{sortDir === 1 ? "asc" : "desc"}</span> : null}
               </DropdownMenu.Item>

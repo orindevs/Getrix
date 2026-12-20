@@ -147,7 +147,7 @@ function Tray() {
           <div className="tray-speed-label">Aggregate speed</div>
         </div>
         <Button size="sm" onClick={() => openMain()}>
-          <OpenIcon width={13} height={13} /> Open Getrix
+          <OpenIcon width={16} height={16} /> Open Getrix
         </Button>
       </div>
 
@@ -181,7 +181,7 @@ function Tray() {
                   disabled={busyRows.includes(r.id)}
                   onClick={() => void toggle(r)}
                 >
-                  {r.state === "paused" ? <PlayIcon width={13} height={13} /> : <PauseIcon width={13} height={13} />}
+                  {r.state === "paused" ? <PlayIcon width={16} height={16} /> : <PauseIcon width={16} height={16} />}
                 </button>
               </div>
             );
@@ -200,7 +200,7 @@ function Tray() {
           onKeyDown={(e) => { if (e.key === "Enter") void add(); }}
         />
         <Button variant="primary" loading={adding} disabled={!url.trim()} onClick={() => void add()} aria-label={tr("toolbar.add_download")}>
-          <PlusIcon width={14} height={14} />
+          <PlusIcon width={16} height={16} />
         </Button>
       </div>
       <Toaster position="bottom-right" />

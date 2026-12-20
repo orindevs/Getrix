@@ -103,12 +103,12 @@ export function DownloadMenuItems({ download, kind }: { download: ViewDownload; 
       ) : null}
       <Sub>
         <SubTrigger className="menu-item">
-          {tr("rowmenu.move_queue")} <span className="mi-key"><ChevronRightIcon width={12} height={12} /></span>
+          {tr("rowmenu.move_queue")} <span className="mi-key"><ChevronRightIcon width={16} height={16} /></span>
         </SubTrigger>
         <SubContent className="menu-content">
           {queues.map((q) => (
             <Item key={q.id} className="menu-item" onSelect={moveToQueue(q.id)}>
-              <span className="mi-check">{download.queue_id === q.id ? <CheckIcon width={12} height={12} /> : null}</span>
+              <span className="mi-check">{download.queue_id === q.id ? <CheckIcon width={16} height={16} /> : null}</span>
               {q.name}
             </Item>
           ))}
@@ -116,7 +116,7 @@ export function DownloadMenuItems({ download, kind }: { download: ViewDownload; 
       </Sub>
       <Sub>
         <SubTrigger className="menu-item">
-          {tr("rowmenu.speed_limit")} <span className="mi-key"><ChevronRightIcon width={12} height={12} /></span>
+          {tr("rowmenu.speed_limit")} <span className="mi-key"><ChevronRightIcon width={16} height={16} /></span>
         </SubTrigger>
         <SubContent className="menu-content">
           {[
@@ -129,7 +129,7 @@ export function DownloadMenuItems({ download, kind }: { download: ViewDownload; 
               await t.command("set_speed_limit", { id: download.id, speed_limit_bps: opt.bps });
               toast.success(tr("rowmenu.speed_limit_set", { label: opt.label }));
             })}>
-              <span className="mi-check">{(download.speed_limit_bps ?? 0) === opt.bps ? <CheckIcon width={12} height={12} /> : null}</span>
+              <span className="mi-check">{(download.speed_limit_bps ?? 0) === opt.bps ? <CheckIcon width={16} height={16} /> : null}</span>
               {opt.label}
             </Item>
           ))}
@@ -137,7 +137,7 @@ export function DownloadMenuItems({ download, kind }: { download: ViewDownload; 
       </Sub>
       <Sub>
         <SubTrigger className="menu-item">
-          {tr("rowmenu.priority")} <span className="mi-key"><ChevronRightIcon width={12} height={12} /></span>
+          {tr("rowmenu.priority")} <span className="mi-key"><ChevronRightIcon width={16} height={16} /></span>
         </SubTrigger>
         <SubContent className="menu-content">
           {[
@@ -149,7 +149,7 @@ export function DownloadMenuItems({ download, kind }: { download: ViewDownload; 
               await t.command("set_priority", { id: download.id, priority: opt.value });
               toast.success(tr("rowmenu.priority_set", { label: opt.label }));
             })}>
-              <span className="mi-check">{download.priority === opt.value ? <CheckIcon width={12} height={12} /> : null}</span>
+              <span className="mi-check">{download.priority === opt.value ? <CheckIcon width={16} height={16} /> : null}</span>
               {opt.label}
             </Item>
           ))}

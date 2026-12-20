@@ -124,7 +124,7 @@ shadow.innerHTML = `
   .pill svg, .tab svg { flex: none; }
   .chip {
     display: inline-flex; align-items: center; justify-content: center;
-    width: 20px; height: 20px; border-radius: 50%; color: #fff; flex: none;
+    width: 22px; height: 22px; border-radius: 50%; color: #fff; flex: none;
     background: var(--gx-accent);
   }
   .menu {
@@ -144,7 +144,7 @@ shadow.innerHTML = `
   }
   .menu button:hover { background: var(--gx-panel-hover); }
   .spin {
-    width: 12px; height: 12px; border-radius: 50%; flex: none;
+    width: 14px; height: 14px; border-radius: 50%; flex: none;
     border: 2px solid var(--gx-line); border-top-color: var(--gx-accent);
     animation: sp 700ms linear infinite;
   }
@@ -202,12 +202,12 @@ shadow.innerHTML = `
 <div class="pill" id="pill">
   <button class="main" id="mainBtn" type="button"></button>
   <button class="more" id="moreBtn" type="button" aria-label="${T("pill.choose_source")}" style="display:none">
-    <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true"><path d="M1.5 3.5 5 7l3.5-3.5" stroke="currentColor" stroke-width="1.5"/></svg>
+    <svg width="14" height="14" viewBox="0 0 10 10" fill="none" aria-hidden="true"><path d="M1.5 3.5 5 7l3.5-3.5" stroke="currentColor" stroke-width="1.5"/></svg>
   </button>
   <div class="menu" id="menu" role="menu"></div>
 </div>
 <button class="tab" id="tabBtn" type="button" style="display:none" aria-haspopup="menu" aria-expanded="false">
-  <span class="chip"><svg width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M6 1v7M3.2 5.4 6 8.2l2.8-2.8M1.5 10.5h9" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+  <span class="chip"><svg width="14" height="14" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M6 1v7M3.2 5.4 6 8.2l2.8-2.8M1.5 10.5h9" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
   <span>${T("pill.download_video")}</span>
 </button>
 <div class="menu tab-menu" id="tabMenu" role="menu"></div>`;
@@ -219,8 +219,8 @@ const menuEl = shadow.querySelector("#menu") as HTMLElement;
 const tabBtn = shadow.querySelector("#tabBtn") as HTMLElement;
 const tabMenuEl = shadow.querySelector("#tabMenu") as HTMLElement;
 
-const DOWNLOAD_ICON = `<span class="chip"><svg width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M6 1v7M3.2 5.4 6 8.2l2.8-2.8M1.5 10.5h9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></span>`;
-const CHECK_ICON = `<svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="m2 6.5 2.5 2.5L10 3.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+const DOWNLOAD_ICON = `<span class="chip"><svg width="14" height="14" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M6 1v7M3.2 5.4 6 8.2l2.8-2.8M1.5 10.5h9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></span>`;
+const CHECK_ICON = `<svg width="14" height="14" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="m2 6.5 2.5 2.5L10 3.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 
 /** Idle label: IDM-style wording on the direct channel, brand on store. */
 function idleLabel(): string {

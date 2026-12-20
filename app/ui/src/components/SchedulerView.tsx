@@ -183,7 +183,7 @@ export function SchedulerView() {
       <div className="scheduler-list">{rows.map((row) => <div className="scheduler-row" key={row.id}>
         <div className="scheduler-row-text"><strong>{scopeName(row.queue_id)}</strong><span>{describeWindow(row)}</span><span className="muted-note">{row.enabled ? "Enabled" : "Disabled"}</span></div>
         <Switch.Root className="switch-root" checked={row.enabled} disabled={busy} onCheckedChange={(v) => v ? void change("schedule_set_enabled", row, true) : confirmRelease(row, "disable")} aria-label={`Enable ${scopeName(row.queue_id)} ${describeWindow(row)}`}><Switch.Thumb className="switch-thumb" /></Switch.Root>
-        <Button size="sm" variant="ghost" disabled={busy} onClick={() => confirmRelease(row, "delete")} aria-label={`Delete ${scopeName(row.queue_id)} ${describeWindow(row)}`}><TrashIcon width={13} height={13} /></Button>
+        <Button size="sm" variant="ghost" disabled={busy} onClick={() => confirmRelease(row, "delete")} aria-label={`Delete ${scopeName(row.queue_id)} ${describeWindow(row)}`}><TrashIcon width={16} height={16} /></Button>
       </div>)}</div>
       <BandwidthProfiles />
       <p className="muted-note scheduler-pending">{t("scheduler.when_done_note")}</p>

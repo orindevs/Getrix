@@ -1,12 +1,12 @@
 import { motion } from "motion/react";
-import { useState, type DragEvent, type ReactNode } from "react";
+import { useEffect, useState, type DragEvent, type ReactNode } from "react";
 import { toast } from "sonner";
 import { useStore } from "../lib/store";
 import { errText, getTransport } from "../lib/transport";
 import type { SidebarFilter } from "../lib/types";
 import { useTranslation } from "react-i18next";
 import {
-  CalendarIcon, CheckIcon, CircleDashedIcon, ClockIcon, DownloadIcon, GaugeIcon,
+  CalendarIcon, CheckIcon, ChevronDownIcon, CircleDashedIcon, ClockIcon, DownloadIcon, GaugeIcon,
   HistoryIcon, LayersIcon, ListIcon, MagnetIcon, RetryIcon, SearchIcon, SlidersIcon,
   TrashIcon, XIcon,
 } from "./icons";
@@ -15,8 +15,8 @@ function PinIcon({ filled }: { filled?: boolean }) {
   return (
     <svg
       aria-hidden="true"
-      width="13"
-      height="13"
+      width="16"
+      height="16"
       viewBox="0 0 24 24"
       fill={filled ? "currentColor" : "none"}
       stroke="currentColor"
@@ -62,7 +62,8 @@ function SideItem({ icon, label, count, selected, motionOn, onClick, onDragOver,
       type="button"
       className={`side-item press ${selected ? "is-selected" : ""} ${dragOver ? "is-dragover" : ""}`}
       aria-current={selected ? "page" : undefined}
-      aria-label={dragOver ? `Drop to move to ${label}` : undefined}
+      aria-label={dragOver ? `Drop to move to ${label}` : label}
+      title={label}
       onClick={onClick}
       onDragOver={onDragOver}
       onDragLeave={onDragLeave}
@@ -72,8 +73,33 @@ function SideItem({ icon, label, count, selected, motionOn, onClick, onDragOver,
       {icon}
       <span className="side-label">{label}</span>
       {/* key=count remounts the badge so the count-bump animation replays on change */}
-      {count !== undefined ? <span className="side-count" key={count}>{count}</span> : null}
+      {count !== undefined ? <span className={`side-count ${count === 0 ? "is-zero" : ""}`} key={count}>{count}</span> : null}
     </button>
+  );
+}
+
+type SectionId = "saved" | "workspace" | "queues" | "categories";
+const SECTION_KEY = "getrix.sidebar.sections";
+const EMPTY_KEY = "getrix.sidebar.showEmptyCategories";
+const RAIL_KEY = "getrix.sidebar.rail";
+
+function loadSections(): Record<SectionId, boolean> {
+  const fallback = { saved: true, workspace: true, queues: true, categories: true };
+  try { return { ...fallback, ...JSON.parse(localStorage.getItem(SECTION_KEY) ?? "{}") }; }
+  catch { return fallback; }
+}
+
+function SectionHeader({ label, open, onToggle, children }: {
+  label: string; open: boolean; onToggle: () => void; children?: ReactNode;
+}) {
+  return (
+    <div className="side-section">
+      <button type="button" className="side-section-toggle" aria-expanded={open} onClick={onToggle}>
+        <ChevronDownIcon width={14} height={14} /><span>{label}</span>
+      </button>
+      <span className="spacer" />
+      {children}
+    </div>
   );
 }
 
@@ -96,6 +122,15 @@ export function Sidebar() {
   const queues = useStore((s) => s.queues);
   const refreshLists = useStore((s) => s.refreshLists);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
+  const [sections, setSections] = useState<Record<SectionId, boolean>>(loadSections);
+  const [showEmptyCats, setShowEmptyCats] = useState(() => { try { return localStorage.getItem(EMPTY_KEY) === "1"; } catch { return false; } });
+  const [rail, setRail] = useState(() => { try { return localStorage.getItem(RAIL_KEY) === "1"; } catch { return false; } });
+  useEffect(() => { document.documentElement.dataset.sidebar = rail ? "rail" : "compact"; }, [rail]);
+  const toggleSection = (id: SectionId) => setSections((cur) => {
+    const next = { ...cur, [id]: !cur[id] };
+    try { localStorage.setItem(SECTION_KEY, JSON.stringify(next)); } catch { /* private mode */ }
+    return next;
+  });
   const [addingCategory, setAddingCategory] = useState(false);
   const [categoryName, setCategoryName] = useState("");
 
@@ -215,15 +250,19 @@ export function Sidebar() {
   };
 
   const viewItems: { view: Parameters<typeof setView>[0]; label: string; icon: ReactNode }[] = [
-    { view: "queues", label: t("nav.queues"), icon: <LayersIcon /> },
     { view: "rules", label: t("nav.rules"), icon: <ListIcon /> },
     { view: "history", label: t("nav.history"), icon: <HistoryIcon /> },
     { view: "scheduler", label: t("nav.scheduler"), icon: <CalendarIcon /> },
     { view: "torrents", label: t("nav.torrents"), icon: <MagnetIcon /> },
   ];
 
+  const categoryCount = (id: string) => count((d) => d.category_id === id);
+  const emptyCategoryCount = listComplete ? categories.filter((c) => categoryCount(c.id) === 0 && !isFilter({ kind: "category", id: c.id })).length : 0;
+  const visibleCategories = categories.filter((c) => showEmptyCats || !listComplete || categoryCount(c.id) > 0 || isFilter({ kind: "category", id: c.id }));
+
   return (
     <nav className="sidebar" aria-label={t("nav.downloads")}>
+      <div className="side-scroll">
       <SideItem icon={<DownloadIcon />} label={t("nav.all")} count={counts.all} motionOn={motionOn} selected={isFilter({ kind: "all" })} onClick={() => goFilter({ kind: "all" })} />
       <SideItem icon={<GaugeIcon />} label={t("nav.downloading")} count={listComplete ? counts.downloading : undefined} motionOn={motionOn} selected={isFilter({ kind: "state", state: "downloading" })} onClick={() => goFilter({ kind: "state", state: "downloading" })} />
       <SideItem icon={<ClockIcon />} label={t("nav.queued")} count={listComplete ? counts.queued : undefined} motionOn={motionOn} selected={isFilter({ kind: "state", state: "queued" })} onClick={() => goFilter({ kind: "state", state: "queued" })} />
@@ -232,13 +271,14 @@ export function Sidebar() {
       <SideItem icon={<XIcon />} label={t("nav.failed")} count={listComplete ? counts.failed : undefined} motionOn={motionOn} selected={isFilter({ kind: "state", state: "failed" })} onClick={() => goFilter({ kind: "state", state: "failed" })} />
       {counts.failed > 0 ? (
         <button type="button" className="side-retry press" onClick={() => void retryAllFailed()}>
-          <RetryIcon width={14} height={14} /> {t("nav.retry_failed")}
+          <RetryIcon width={16} height={16} /> {t("nav.retry_failed")}
         </button>
       ) : null}
 
       {savedFilters.length > 0 ? (
         <>
-          <div className="side-section"><span>Saved views</span><span className="spacer" /></div>
+          <SectionHeader label="Saved views" open={sections.saved} onToggle={() => toggleSection("saved")} />
+          {sections.saved ? <>
           {[...savedFilters]
             .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)))
             .map((f) => (
@@ -272,13 +312,14 @@ export function Sidebar() {
                 </button>
               </div>
             ))}
+          </> : null}
         </>
       ) : null}
 
       {mode === "advanced" ? (
         <>
-          <div className="side-section">{t("nav.workspace")}</div>
-          {viewItems.map((it) => (
+          <SectionHeader label={t("nav.workspace")} open={sections.workspace} onToggle={() => toggleSection("workspace")} />
+          {sections.workspace ? viewItems.map((it) => (
             <SideItem
               key={it.view}
               icon={it.icon}
@@ -287,13 +328,12 @@ export function Sidebar() {
               selected={view === it.view}
               onClick={() => setView(it.view)}
             />
-          ))}
+          )) : null}
 
-          <div className="side-section">
-            <span>{t("nav.queues")}</span>
-            <span className="spacer" />
-          </div>
-          {queues.map((q) => (
+          <SectionHeader label={t("nav.queues")} open={sections.queues} onToggle={() => toggleSection("queues")}>
+            <button type="button" className="side-section-action" aria-label={t("nav.queues")} title={t("nav.queues")} onClick={() => setView("queues")}><SlidersIcon /></button>
+          </SectionHeader>
+          {sections.queues ? queues.map((q) => (
             <SideItem
               key={q.id}
               icon={<LayersIcon />}
@@ -305,24 +345,24 @@ export function Sidebar() {
               dragOver={dragOverId === q.id}
               {...dropHandlers(q.id, q.name)}
             />
-          ))}
+          )) : null}
         </>
       ) : null}
 
       {/* Categories stay visible in every mode — they are the core
           download structure (IDM-style), not an advanced extra. */}
-      <div className="side-section">
-        <span>{t("nav.categories")}</span>
-        <span className="spacer" />
+      <SectionHeader label={t("nav.categories")} open={sections.categories} onToggle={() => toggleSection("categories")}>
             <button
               type="button"
               className="btn btn-ghost side-add press"
               aria-label={t("nav.new_category")}
-              onClick={() => setAddingCategory((v) => !v)}
+              title={t("nav.new_category")}
+              onClick={() => { if (!sections.categories) toggleSection("categories"); setAddingCategory((v) => !v); }}
             >
               +
             </button>
-          </div>
+          </SectionHeader>
+          {sections.categories ? <>
           {addingCategory ? (
             <div style={{ display: "flex", gap: 4, padding: "0 8px 4px 16px" }}>
               <input
@@ -340,7 +380,7 @@ export function Sidebar() {
               <button type="button" className="btn btn-sm press" onClick={() => void submitCategory()}>{t("common.add")}</button>
             </div>
           ) : null}
-          {categories.map((c) => (
+          {visibleCategories.map((c) => (
             <SideItem
               key={c.id}
               icon={<ListIcon />}
@@ -353,15 +393,31 @@ export function Sidebar() {
               {...categoryDropHandlers(c.id)}
             />
           ))}
+          {emptyCategoryCount > 0 ? (
+            <button type="button" className="side-empty-toggle" aria-expanded={showEmptyCats}
+              onClick={() => setShowEmptyCats((v) => { try { localStorage.setItem(EMPTY_KEY, v ? "0" : "1"); } catch { /* ignore */ } return !v; })}>
+              {showEmptyCats ? "Hide empty categories" : `Show ${emptyCategoryCount} empty`}
+            </button>
+          ) : null}
+          </> : null}
 
-      <div style={{ flex: 1 }} />
-      <SideItem
-        icon={<SlidersIcon />}
-        label={t("nav.settings")}
-        motionOn={motionOn}
-        selected={view === "settings"}
-        onClick={() => setView("settings")}
-      />
+      </div>
+      <div className="side-footer">
+        <SideItem
+          icon={<SlidersIcon />}
+          label={t("nav.settings")}
+          motionOn={motionOn}
+          selected={view === "settings"}
+          onClick={() => setView("settings")}
+        />
+        <SideItem
+          icon={<ChevronDownIcon style={{ transform: rail ? "rotate(-90deg)" : "rotate(90deg)" }} />}
+          label={rail ? "Expand sidebar" : "Collapse sidebar"}
+          motionOn={motionOn}
+          selected={false}
+          onClick={() => setRail((v) => { try { localStorage.setItem(RAIL_KEY, v ? "0" : "1"); } catch { /* ignore */ } return !v; })}
+        />
+      </div>
     </nav>
   );
 }

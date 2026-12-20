@@ -382,7 +382,7 @@ export function AddDownloadDialog({ standalone = false }: { standalone?: boolean
             <div className="dlg-grabbar" data-tauri-drag-region>
               <span className="dlg-grabbar-t" data-tauri-drag-region>{t("add.window_title")}</span>
               <button type="button" className="dlg-close" aria-label={t("add.close_dialog")} onClick={closeWindow}>
-                <XIcon width={14} height={14} />
+                <XIcon width={16} height={16} />
               </button>
             </div>
           ) : null}
@@ -400,7 +400,7 @@ export function AddDownloadDialog({ standalone = false }: { standalone?: boolean
           <div className="dialog-body">
             {clipboardUrl && !text.includes(clipboardUrl) ? (
               <div className="clip-strip">
-                <LinkIcon width={14} height={14} />
+                <LinkIcon width={16} height={16} />
                 <span className="mono">{privateUrlSummary(clipboardUrl)}</span>
                 <Button size="sm" disabled={submitting} onClick={() => { ++probeSeq.current; setProbeEnabled(false); editLinks(clipboardUrl); }}>{t("add.use_it")}</Button>
               </div>
@@ -418,7 +418,7 @@ export function AddDownloadDialog({ standalone = false }: { standalone?: boolean
 
             {singleUrl && detected === "media" ? (
               <div className="clip-strip">
-                <FilmIcon width={14} height={14} />
+                <FilmIcon width={16} height={16} />
                 <span style={{ flex: 1 }}>{t("add.yt_detected")}</span>
               </div>
             ) : null}

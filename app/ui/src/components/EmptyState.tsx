@@ -150,7 +150,7 @@ export function EmptyState() {
         </p>
         <div className="es-actions">
           <Button variant="primary" loading={pasting} onClick={() => void pasteLink()}>
-            <LinkIcon width={14} height={14} /> Paste link
+            <LinkIcon width={16} height={16} /> Paste link
           </Button>
           <Button onClick={() => openAdd()}>Add download</Button>
         </div>

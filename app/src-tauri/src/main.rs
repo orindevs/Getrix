@@ -20,7 +20,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::image::Image;
-use tauri::menu::{AboutMetadata, MenuBuilder, MenuItem, PredefinedMenuItem, SubmenuBuilder};
+#[cfg(target_os = "macos")]
+use tauri::menu::{AboutMetadata, MenuItem, PredefinedMenuItem, SubmenuBuilder};
+use tauri::menu::MenuBuilder;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_autostart::ManagerExt as AutostartManagerExt;
@@ -2216,8 +2218,11 @@ fn set_ui_setting(
         .map_err(|e| dm_err_value(e.to_dm_error()))
 }
 
-/// Native application menu bar (U1 / macOS HIG + Fluent + GNOME discovery).
-/// Emits `menu_action` to the main window; the webview handles navigation.
+/// Native application menu bar — macOS only (platform convention).
+/// Windows/Linux use the in-app hamburger menu in the header instead:
+/// the native Win32/GTK menu bar renders white and clashes with the
+/// Rim dark theme. Emits `menu_action`; the webview handles navigation.
+#[cfg(target_os = "macos")]
 fn build_app_menu(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     fn about_meta() -> AboutMetadata<'static> {
         AboutMetadata {
@@ -2616,6 +2621,7 @@ fn main() {
                 }
             }
             build_tray(app)?;
+            #[cfg(target_os = "macos")]
             if let Err(e) = build_app_menu(app) {
                 eprintln!("getrix: app menu: {e}");
             }

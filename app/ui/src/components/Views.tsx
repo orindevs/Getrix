@@ -143,7 +143,7 @@ export function QueuesView() {
               body: "Assigned downloads move to the default queue. Queue-specific schedule and bandwidth windows are deleted, and queue references in rules and sites are cleared. Active downloads and managed torrents can prevent deletion. This cannot be undone.",
               confirmLabel: "Delete queue", danger: true, onConfirm: () => void remove(q.id),
             })} aria-label={`Delete ${q.name}`}>
-              <TrashIcon width={13} height={13} />
+              <TrashIcon width={16} height={16} />
             </Button>
           </div>
         );
@@ -274,7 +274,7 @@ export function RulesView() {
               body: "This rule will no longer route future downloads. Existing downloads are not removed. This cannot be undone.",
               confirmLabel: "Delete rule", danger: true, onConfirm: () => void remove(r.id),
             })} aria-label={`Delete ${r.name}`}>
-              <TrashIcon width={13} height={13} />
+              <TrashIcon width={16} height={16} />
             </Button>
           </div>
         ))

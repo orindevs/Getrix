@@ -1,4 +1,4 @@
-// Minimal stroke icon set (16px grid, square caps). No emoji, no dots-as-status.
+// Minimal stroke icon set (24 viewBox, square caps). Default 18px (--icon-md); pass width/height for --icon-sm/xs contexts. No emoji, no dots-as-status.
 import type { ReactNode, SVGProps } from "react";
 
 type P = SVGProps<SVGSVGElement>;
@@ -6,17 +6,20 @@ const base = (p: P) => ({
   viewBox: "0 0 24 24",
   fill: "none",
   stroke: "currentColor",
-  strokeWidth: 1.7,
+  width: 18,
+  height: 18,
+  strokeWidth: 1.9,
   strokeLinecap: "square" as const,
   strokeLinejoin: "miter" as const,
   ...p,
 });
 
 export const PlusIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><path d="M12 5v14M5 12h14" /></svg>);
+export const MenuIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><path d="M4 6h16M4 12h16M4 18h16" /></svg>);
 export const SearchIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><circle cx="11" cy="11" r="7" /><path d="M21 21l-4.5-4.5" /></svg>);
-export const PauseIcon = (p: P) => (<svg aria-hidden="true" {...base(p)} strokeWidth={2.6}><path d="M9 5v14M15 5v14" /></svg>);
+export const PauseIcon = (p: P) => (<svg aria-hidden="true" {...base(p)} strokeWidth={2.8}><path d="M9 5v14M15 5v14" /></svg>);
 export const PlayIcon = (p: P) => (<svg aria-hidden="true" {...base(p)} fill="currentColor" stroke="none"><path d="M8 5l11 7-11 7z" /></svg>);
-export const DotsIcon = (p: P) => (<svg aria-hidden="true" {...base(p)} fill="currentColor" stroke="none"><circle cx="5" cy="12" r="1.8" /><circle cx="12" cy="12" r="1.8" /><circle cx="19" cy="12" r="1.8" /></svg>);
+export const DotsIcon = (p: P) => (<svg aria-hidden="true" {...base(p)} fill="currentColor" stroke="none"><circle cx="5" cy="12" r="2.1" /><circle cx="12" cy="12" r="2.1" /><circle cx="19" cy="12" r="2.1" /></svg>);
 export const FolderIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></svg>);
 export const OpenIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><path d="M14 4h6v6" /><path d="M20 4L11 13" /><path d="M19 13v6a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h6" /></svg>);
 export const XIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><path d="M6 6l12 12M18 6L6 18" /></svg>);

@@ -174,7 +174,7 @@ export function DownloadDetailView({ id }: { id: string }) {
   return (
     <div className="detail" aria-label="Download details">
       <button type="button" className="btn-ghost detail-crumb" onClick={closeDownload}>
-        All downloads <ChevronRightIcon width={12} height={12} />
+        All downloads <ChevronRightIcon width={16} height={16} />
       </button>
 
       <div className="detail-head">
@@ -296,7 +296,7 @@ function OverviewTab({ download }: { download: ViewDownload }) {
         <dd>
           {privateUrlSummary(download.url)}{" "}
           <button type="button" className="btn-ghost btn-sm" onClick={() => void copy(download.url)} aria-label="Copy full URL (may contain secrets)" title="Copy full URL (may contain secrets)">
-            <CopyIcon width={13} height={13} />
+            <CopyIcon width={16} height={16} />
           </button>
         </dd>
       </div>

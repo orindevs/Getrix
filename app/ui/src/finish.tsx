@@ -79,7 +79,7 @@ function FinishApp() {
       <div className="finish-head" data-tauri-drag-region>
         <span className="finish-title" data-tauri-drag-region>Download complete</span>
         <button type="button" className="dlg-close" aria-label="Close" onClick={close}>
-          <XIcon width={14} height={14} />
+          <XIcon width={16} height={16} />
         </button>
       </div>
       <div className="finish-body">
@@ -95,10 +95,10 @@ function FinishApp() {
         {single ? (
           <>
             <Button variant="primary" onClick={openFile}>
-              <OpenIcon width={13} height={13} /> {t("common.open")}
+              <OpenIcon width={16} height={16} /> {t("common.open")}
             </Button>
             <Button onClick={reveal}>
-              <FolderIcon width={13} height={13} /> {t("finish.open_folder")}
+              <FolderIcon width={16} height={16} /> {t("finish.open_folder")}
             </Button>
           </>
         ) : (

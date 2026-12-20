@@ -176,7 +176,7 @@ export function DetailsPanel({ download, onClose }: { download: ViewDownload; on
 
         <Tabs.Content value="log" className="tabs-content">
           <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 8 }}>
-            <Button size="sm" variant="ghost" onClick={() => void copyLog()}><CopyIcon width={13} height={13} /> Copy log</Button>
+            <Button size="sm" variant="ghost" onClick={() => void copyLog()}><CopyIcon width={16} height={16} /> Copy log</Button>
           </div>
           {logs.length > 0 ? (
             <div className="log-list">
@@ -227,28 +227,28 @@ export function DetailsPanel({ download, onClose }: { download: ViewDownload; on
       <div className="details-actions">
         {download.state === "completed" ? (
           <>
-            <Button variant="primary" size="sm" onClick={run(() => t.openFile(download.id))}><OpenIcon width={13} height={13} /> Open file</Button>
-            <Button size="sm" onClick={run(() => t.revealInFolder(download.id))}><FolderIcon width={13} height={13} /> Reveal</Button>
+            <Button variant="primary" size="sm" onClick={run(() => t.openFile(download.id))}><OpenIcon width={16} height={16} /> Open file</Button>
+            <Button size="sm" onClick={run(() => t.revealInFolder(download.id))}><FolderIcon width={16} height={16} /> Reveal</Button>
           </>
         ) : download.state === "failed" ? (
           <>
-            <Button variant="primary" size="sm" onClick={run(() => resume(download.id))}><RetryIcon width={13} height={13} /> Retry</Button>
-            <Button size="sm" onClick={run(() => t.revealInFolder(download.id))}><FolderIcon width={13} height={13} /> Reveal</Button>
+            <Button variant="primary" size="sm" onClick={run(() => resume(download.id))}><RetryIcon width={16} height={16} /> Retry</Button>
+            <Button size="sm" onClick={run(() => t.revealInFolder(download.id))}><FolderIcon width={16} height={16} /> Reveal</Button>
           </>
         ) : isActive ? (
           <>
-            <Button size="sm" onClick={run(() => pause(download.id))}><PauseIcon width={13} height={13} /> Pause</Button>
-            <Button size="sm" onClick={run(() => t.revealInFolder(download.id))}><FolderIcon width={13} height={13} /> Reveal</Button>
+            <Button size="sm" onClick={run(() => pause(download.id))}><PauseIcon width={16} height={16} /> Pause</Button>
+            <Button size="sm" onClick={run(() => t.revealInFolder(download.id))}><FolderIcon width={16} height={16} /> Reveal</Button>
           </>
         ) : download.state === "paused" || download.state === "cancelled" ? (
           <>
-            <Button variant="primary" size="sm" onClick={run(() => resume(download.id))}><PlayIcon width={13} height={13} /> Resume</Button>
-            <Button size="sm" onClick={run(() => t.revealInFolder(download.id))}><FolderIcon width={13} height={13} /> Reveal</Button>
+            <Button variant="primary" size="sm" onClick={run(() => resume(download.id))}><PlayIcon width={16} height={16} /> Resume</Button>
+            <Button size="sm" onClick={run(() => t.revealInFolder(download.id))}><FolderIcon width={16} height={16} /> Reveal</Button>
           </>
         ) : (
           <>
             <Button size="sm" disabled>Waiting for a slot</Button>
-            <Button size="sm" onClick={run(() => t.revealInFolder(download.id))}><FolderIcon width={13} height={13} /> Reveal</Button>
+            <Button size="sm" onClick={run(() => t.revealInFolder(download.id))}><FolderIcon width={16} height={16} /> Reveal</Button>
           </>
         )}
         <span style={{ flex: 1 }} />

@@ -100,7 +100,7 @@ export function BandwidthProfiles() {
         <Button disabled={busy || loading || loadFailed} onClick={() => void createProfile()}>Create profile</Button>
       </div>
       {profiles.length === 0 && !loading && !loadFailed ? <p className="muted-note">No profiles yet.</p> : null}
-      <div>{profiles.map((p) => <div className="scheduler-row" key={p.id}><div className="scheduler-row-text"><strong>{p.name}</strong><span>{p.speed_limit_bps === 0 ? "Unlimited" : `${p.speed_limit_bps} bytes/s`}</span></div><Button size="sm" variant="ghost" disabled={busy} onClick={() => void change("bandwidth_profile_delete", { id: p.id })} aria-label={`Delete profile ${p.name}`}><TrashIcon width={13} height={13} /></Button></div>)}</div>
+      <div>{profiles.map((p) => <div className="scheduler-row" key={p.id}><div className="scheduler-row-text"><strong>{p.name}</strong><span>{p.speed_limit_bps === 0 ? "Unlimited" : `${p.speed_limit_bps} bytes/s`}</span></div><Button size="sm" variant="ghost" disabled={busy} onClick={() => void change("bandwidth_profile_delete", { id: p.id })} aria-label={`Delete profile ${p.name}`}><TrashIcon width={16} height={16} /></Button></div>)}</div>
       <h3 className="scheduler-heading">Schedule a profile</h3>
       <p className="muted-note">New windows are enabled immediately. An end earlier in the week wraps to the next week. Same-scope bandwidth windows cannot overlap.</p>
       <div className="create-bar scheduler-form">
@@ -117,7 +117,7 @@ export function BandwidthProfiles() {
       {windows.map((w) => <div className="scheduler-row" key={w.id}>
         <div className="scheduler-row-text"><strong>{w.profile_name}</strong><span>{scopeName(w.queue_id)}</span><span>{labelWindow(w)}</span><span className="muted-note">{w.enabled ? "Enabled" : "Disabled"}</span></div>
         <Switch.Root className="switch-root" checked={w.enabled} disabled={busy} onCheckedChange={(v) => v ? void change("bandwidth_window_set_enabled", { id:w.id, enabled:true }) : confirmWindow(w, "disable")} aria-label={`Enable bandwidth ${w.profile_name} ${scopeName(w.queue_id)} ${labelWindow(w)}`}><Switch.Thumb className="switch-thumb" /></Switch.Root>
-        <Button size="sm" variant="ghost" disabled={busy} onClick={() => confirmWindow(w, "delete")} aria-label={`Delete bandwidth ${w.profile_name} ${scopeName(w.queue_id)} ${labelWindow(w)}`}><TrashIcon width={13} height={13} /></Button>
+        <Button size="sm" variant="ghost" disabled={busy} onClick={() => confirmWindow(w, "delete")} aria-label={`Delete bandwidth ${w.profile_name} ${scopeName(w.queue_id)} ${labelWindow(w)}`}><TrashIcon width={16} height={16} /></Button>
       </div>)}
     </section>
   );

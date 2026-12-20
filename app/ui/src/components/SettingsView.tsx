@@ -338,7 +338,7 @@ function RemoteDashboardRow({ q }: { q: string }) {
               {url}
             </span>
             <Button size="sm" onClick={() => void copyUrl()}>
-              <CopyIcon width={13} height={13} /> Copy
+              <CopyIcon width={16} height={16} /> Copy
             </Button>
           </div>
         </SetRow>
@@ -1152,7 +1152,7 @@ function AdvancedSection({ q }: { q: string }) {
 function IconButtonRow({ label, onClick, disabled }: { label: string; onClick: () => void; disabled?: boolean }) {
   return (
     <Button size="sm" variant="ghost" aria-label={label} onClick={onClick} disabled={disabled}>
-      <CopyIcon width={13} height={13} />
+      <CopyIcon width={16} height={16} />
     </Button>
   );
 }

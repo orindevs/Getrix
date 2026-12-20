@@ -71,7 +71,7 @@ a { color: var(--sky); }
 .btn.ghost { background: transparent; border-color: transparent; color: var(--muted); }
 .btn.ghost:hover { color: var(--ink); background: var(--panel-2); }
 .btn[disabled] { background: var(--panel); color: var(--muted); cursor: not-allowed; transform: none; }
-.btn svg { flex: none; }
+.btn svg { flex: none; width: 16px; height: 16px; }
 
 /* fields */
 input[type="text"], input[type="search"], input[type="number"], select {
