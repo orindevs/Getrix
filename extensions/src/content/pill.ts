@@ -751,20 +751,24 @@ function queueSupportEval(): void {
 // corner. Non-player pages keep the corner fallback.
 
 function playerRect(): DOMRect | null {
+  // Priority order, first valid wins. RDP/DevTools measured on YouTube:
+  // #movie_player rect is the visible player box (top 68), while the
+  // <video> rect is transformed above it (top -304) and ytd-player
+  // extends under the masthead — largest-area selection picked those
+  // and floated the button over YouTube's search bar.
   const candidates = [
     document.querySelector("#movie_player"),
     document.querySelector(".html5-video-player"),
     document.querySelector("ytd-player"),
     ...document.querySelectorAll("video"),
   ];
-  let best: DOMRect | null = null;
   for (const el of candidates) {
     if (!el) continue;
     const r = el.getBoundingClientRect();
-    if (r.width < 240 || r.height < 135) continue;
-    if (!best || r.width * r.height > best.width * best.height) best = r;
+    if (r.width < 240 || r.height < 135 || r.bottom < 60) continue;
+    return r;
   }
-  return best;
+  return null;
 }
 
 function positionTab(): void {
