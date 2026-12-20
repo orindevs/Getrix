@@ -1,4 +1,8 @@
 [toolchain]
 channel = "stable"
 components = ["clippy", "rustfmt"]
+# Universal macOS builds need both Apple targets in the toolchain that
+# rustup selects from this file; CI installing them into a different
+# toolchain leaves x86_64-apple-darwin missing at build time.
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
 profile = "minimal"
