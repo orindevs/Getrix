@@ -64,11 +64,12 @@ pub fn download_client_with_read_timeout(read_timeout: Duration) -> Result<Clien
         .connect_timeout(Duration::from_secs(10))
         .pool_max_idle_per_host(32)
         .tcp_nodelay(true);
-    // TCP_USER_TIMEOUT is Unix-only in reqwest; on Windows the stall
-    // timer in download.rs is the only dead-peer reaper.
-    #[cfg(unix)]
+    // reqwest exposes TCP_USER_TIMEOUT only on Android/Fuchsia/Linux
+    // (not macOS or Windows); elsewhere the stall timer in
+    // download.rs is the only dead-peer reaper.
+    #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
     let builder = builder.tcp_user_timeout(read_timeout);
-    #[cfg(not(unix))]
+    #[cfg(not(any(target_os = "android", target_os = "fuchsia", target_os = "linux")))]
     let _ = read_timeout;
     builder
         .build()
