@@ -38,9 +38,6 @@ jobs:
         with:
           key: macos-universal
 
-      # Binary brand assets (icons, logo, tray RGBA) are not committed to
-      # this repository yet; regenerate them from the committed SVG
-      # sources so the bundle can build.
       - name: Generate icons and logo from SVG sources
         run: |
           brew install librsvg imagemagick
@@ -64,6 +61,7 @@ jobs:
         run: npm ci
 
       - name: Build universal .app and .dmg (ad-hoc signed)
+        working-directory: app
         run: |
           npx -y @tauri-apps/cli@^2 build \
             --target universal-apple-darwin \
@@ -76,5 +74,5 @@ jobs:
           name: getrix-macos-unsigned
           if-no-files-found: error
           path: |
-            target/universal-apple-darwin/release/bundle/dmg/*.dmg
-            target/universal-apple-darwin/release/bundle/macos/*.app
+            app/src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+            app/src-tauri/target/universal-apple-darwin/release/bundle/macos/*.app
