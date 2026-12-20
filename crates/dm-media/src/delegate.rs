@@ -241,6 +241,18 @@ impl JobSpec {
         if let Some(runtime) = &self.js_runtime {
             args.push("--js-runtimes".into());
             args.push(format!("deno:{}", runtime.display()));
+            if crate::probe::url_host(&self.url)
+                .is_some_and(|h| crate::probe::is_youtube_host(&h))
+            {
+                // EJS challenge solver + client list: yt-dlp skips
+                // bot-walled clients and merges formats from the rest,
+                // so a download that probed OK does not die on the
+                // default client alone.
+                args.push("--remote-components".into());
+                args.push("ejs:github".into());
+                args.push("--extractor-args".into());
+                args.push("youtube:player_client=default,tv,web_safari".into());
+            }
         }
         if let Some(ffmpeg) = &self.ffmpeg_location {
             args.push("--ffmpeg-location".into());

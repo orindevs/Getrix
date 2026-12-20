@@ -41,6 +41,7 @@ import {
   NmRequestError,
 } from "../shared/protocol";
 import { ensureExtLanguage, normalizeExtLang } from "../shared/i18n";
+import { browserId } from "../shared/browserId";
 import type { DownloadItemLite, MediaItem } from "../shared/types";
 
 /** Memoised settings load; handlers await this, never defaults. */
@@ -90,7 +91,15 @@ function onRuntimeMessage(
         // A07: media_probe is preset-only for extension callers —
         // sending headers/cookie_header gets the whole request
         // rejected as `forbidden` before yt-dlp ever runs.
-        void mediaProbe({ url: msg.pageUrl, preset: msg.preset })
+        void settingsReady.then((s) =>
+          mediaProbe({
+            url: msg.pageUrl as string,
+            preset: msg.preset,
+            ...(s.sendCookies && browserId()
+              ? { browser_cookies: browserId() as string }
+              : {}),
+          }),
+        )
           .then((resp) =>
             // C-11: start failure arrives inside an OK reply.
             resp?.start_error
@@ -118,7 +127,15 @@ function onRuntimeMessage(
       // Format-menu probe for the pill / corner tab (docs/05 §11.5):
       // metadata only — no download starts without a preset.
       if (msg.pageUrl) {
-        void mediaProbe({ url: msg.pageUrl, open_picker: false })
+        void settingsReady.then((s) =>
+        mediaProbe({
+          url: msg.pageUrl as string,
+          open_picker: false,
+          ...(s.sendCookies && browserId()
+            ? { browser_cookies: browserId() as string }
+            : {}),
+        }),
+      )
           .then((resp) =>
             sendResponse({
               ok: true,

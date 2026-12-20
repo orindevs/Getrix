@@ -271,6 +271,14 @@ mod inner {
         let mgr = media_manager();
         let mut spec = JobSpec::new(url, selector, output_dir(p));
         spec.cookies = cookies_from(p);
+        // Extension "Send cookies" consent: download with the user's
+        // own signed-in browser session (local yt-dlp read) so a
+        // probe that passed via the cookie fallback also downloads.
+        if spec.cookies == CookiesMode::None {
+            if let Some(browser) = opt_str(p, "browser_cookies") {
+                spec.cookies = CookiesMode::Browser(browser);
+            }
+        }
         spec.proxy = opt_str(p, "proxy");
         spec.js_runtime = mgr.components.resolve_binary(ComponentKind::Deno);
         spec.ffmpeg_location = mgr.components.resolve_binary(ComponentKind::Ffmpeg);
@@ -373,6 +381,7 @@ mod inner {
         let binary = mgr.components.resolve_binary(ComponentKind::YtDlp)?;
         let opts = ProbeOptions {
             cookies: cookies_from(p),
+            fallback_browser: opt_str(p, "browser_cookies"),
             proxy: opt_str(p, "proxy"),
             js_runtime: mgr.components.resolve_binary(ComponentKind::Deno),
             flat_playlist: false,
@@ -571,6 +580,7 @@ mod inner {
                 let binary = resolve_ytdlp()?;
                 let opts = ProbeOptions {
                     cookies: cookies_from(p),
+                    fallback_browser: opt_str(p, "browser_cookies"),
                     proxy: opt_str(p, "proxy"),
                     js_runtime: mgr.components.resolve_binary(ComponentKind::Deno),
                     flat_playlist: p

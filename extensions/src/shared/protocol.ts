@@ -243,6 +243,10 @@ export interface MediaProbeParams {
   url: string;
   preset?: string;
   open_picker?: boolean;
+  /** Bare browser name, only when user enabled "Send cookies":
+   *  app may use the signed-in session locally as a last-resort
+   *  YouTube bot-check fallback. No cookie values are sent. */
+  browser_cookies?: string;
 }
 
 /**
@@ -258,6 +262,9 @@ export function mediaProbePayload(params: MediaProbeParams): MediaProbeParams {
     ...(params.preset ? { preset: params.preset } : {}),
     ...(params.open_picker !== undefined
       ? { open_picker: params.open_picker }
+      : {}),
+    ...(params.browser_cookies
+      ? { browser_cookies: params.browser_cookies }
       : {}),
   };
 }
@@ -298,7 +305,7 @@ export async function mediaSupported(
 
 /** Asks the app to probe a page URL with yt-dlp (docs/05 §11, docs/06 §4). */
 export function mediaProbe(params: MediaProbeParams): Promise<MediaProbeResult> {
-  return request<MediaProbeResult>("media_probe", mediaProbePayload(params), 35000);
+  return request<MediaProbeResult>("media_probe", mediaProbePayload(params), 95000);
 }
 
 export interface ProbeUrlResult {

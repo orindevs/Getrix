@@ -1,7 +1,7 @@
 //! Probing (`yt-dlp -J`, docs/06 section 4): fixed argument arrays,
 //! scrubbed environment, hard timeout with process-tree kill.
 
-use crate::error::MediaError;
+use crate::error::{ErrorKind, MediaError};
 use crate::model::MediaInfo;
 use crate::proc::{scrubbed_command, signal_tree};
 use std::io::Read;
@@ -158,6 +158,30 @@ fn authority_host(authority: &str, allow_userinfo: bool) -> Result<String, Media
     Ok(host)
 }
 
+/// Registrable YouTube hosts blocked in the `play-safe` flavor.
+/// Subdomains (www./m./music./…) match by suffix. `googlevideo.com`
+/// is included so a direct stream URL cannot bypass the extractor
+/// block. This list is only consulted under `feature = "play-safe"`;
+/// the `full` flavor (desktop / GitHub APK) is unaffected.
+pub const PLAY_SAFE_BLOCKED_HOSTS: &[&str] = &[
+    "youtube.com",
+    "youtu.be",
+    "youtube-nocookie.com",
+    "youtubekids.com",
+    "youtubeeducation.com",
+    "googlevideo.com",
+];
+
+/// True when `host` is a YouTube host (exact or subdomain), under the
+/// same normalization as [`url_host`]. Pure; flavor-independent so it
+/// can be unit-tested in either build.
+pub fn is_youtube_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    PLAY_SAFE_BLOCKED_HOSTS
+        .iter()
+        .any(|blocked| host == *blocked || host.ends_with(&format!(".{blocked}")))
+}
+
 /// Validate a user/extension-supplied media URL before it reaches
 /// yt-dlp (C1): http/https only, real host, no credentials, no
 /// control/space characters, bounded length, and no loopback /
@@ -182,6 +206,16 @@ pub fn validate_media_url(url: &str) -> Result<(), MediaError> {
         ));
     }
     let host = authority_host(authority, false)?;
+    // Play-safe flavor: hard-reject YouTube at the single entry every
+    // probe and download job passes through (run_probe and the
+    // delegate JobSpec both call this). Compile-time gate — no
+    // runtime setting can re-enable it in a store build.
+    #[cfg(feature = "play-safe")]
+    if is_youtube_host(&host) {
+        return Err(MediaError::InvalidSpec(
+            "this site is not supported in this build".into(),
+        ));
+    }
     validate_public_host(&host)
 }
 
@@ -322,6 +356,14 @@ pub struct ProbeOptions {
     pub proxy: Option<String>,
     /// Flat playlist probe (`--flat-playlist -J`) instead of single video.
     pub flat_playlist: bool,
+    /// Internal yt-dlp `--extractor-args` value (YouTube fallback chain
+    /// only; never caller-supplied).
+    pub extractor_args: Option<String>,
+    /// Browser whose signed-in session yt-dlp may use
+    /// (`--cookies-from-browser`) as the LAST YouTube bot-check
+    /// fallback. Set only with user consent (extension "Send cookies"
+    /// setting); cookies stay on this machine, read by yt-dlp locally.
+    pub fallback_browser: Option<String>,
     /// Extra environment for the child (tests only; production empty).
     pub env_extra: Vec<(String, String)>,
 }
@@ -334,6 +376,8 @@ impl Default for ProbeOptions {
             cookies: CookiesMode::None,
             proxy: None,
             flat_playlist: false,
+            extractor_args: None,
+            fallback_browser: None,
             env_extra: Vec::new(),
         }
     }
@@ -388,6 +432,18 @@ pub fn build_probe_args(url: &str, opts: &ProbeOptions) -> Vec<String> {
     if let Some(runtime) = &opts.js_runtime {
         args.push("--js-runtimes".into());
         args.push(format!("deno:{}", runtime.display()));
+        // YouTube's JS challenge solver (EJS) ships as a remote
+        // component in current yt-dlp; without it Deno alone cannot
+        // solve n/sig challenges and formats go missing / bot-checks
+        // trigger. YouTube-only so other extractors never fetch it.
+        if url_host(url).is_some_and(|h| is_youtube_host(&h)) {
+            args.push("--remote-components".into());
+            args.push("ejs:github".into());
+        }
+    }
+    if let Some(extractor_args) = &opts.extractor_args {
+        args.push("--extractor-args".into());
+        args.push(extractor_args.clone());
     }
     args.push("--".into());
     args.push(url.into());
@@ -418,10 +474,85 @@ pub fn parse_probe(json: &str) -> Result<MediaInfo, MediaError> {
     }
 }
 
-/// Runs a probe with a fixed argument array, scrubbed environment and
-/// a hard timeout. On timeout the whole process tree is killed.
-/// No shell is involved.
+/// YouTube player clients tried, in order, when the default client
+/// hits a bot-check / sign-in wall. `tv` and `web_safari` rarely get
+/// PO-token challenged; `android_vr` is a last anonymous resort
+/// (limited formats). This restores the resilience the extension had
+/// before cookie forwarding was removed by the preset-only allowlist.
+pub const YOUTUBE_FALLBACK_CLIENTS: &[&str] = &["tv", "web_safari", "android_vr"];
+
+fn is_bot_wall(err: &MediaError) -> bool {
+    if matches!(
+        err.kind(),
+        Some(ErrorKind::LoginRequired | ErrorKind::ExtractorBroken)
+    ) {
+        return true;
+    }
+    // Some clients answer a bot-wall as "no formats" instead of a
+    // sign-in error (observed: tv/web_safari) — keep walking.
+    match err {
+        MediaError::Exit { stderr, .. } => {
+            let t = stderr.to_ascii_lowercase();
+            t.contains("requested format is not available")
+                || t.contains("only images are available")
+                || t.contains("confirm you")
+        }
+        _ => false,
+    }
+}
+
+/// Runs a probe; for YouTube bot-walls, walks the fallback chain:
+/// default client -> alternate player clients -> (consented)
+/// `--cookies-from-browser <browser>` signed-in session. Non-YouTube
+/// URLs and non-bot errors return immediately, unchanged.
 pub fn run_probe(ytdlp: &Path, url: &str, opts: &ProbeOptions) -> Result<MediaInfo, MediaError> {
+    let first = run_probe_once(ytdlp, url, opts);
+    let is_youtube = url_host(url).is_some_and(|h| is_youtube_host(&h));
+    if !is_youtube || opts.flat_playlist {
+        return first;
+    }
+    let mut last_err = match first {
+        Ok(info) => return Ok(info),
+        Err(e) if is_bot_wall(&e) => e,
+        Err(e) => return Err(e),
+    };
+    // Each fallback gets a bounded slice so the whole chain stays
+    // inside the caller's patience (extension probe timeout 90 s).
+    let attempt_timeout = opts.timeout.min(Duration::from_secs(15));
+    for client in YOUTUBE_FALLBACK_CLIENTS {
+        let mut attempt = opts.clone();
+        attempt.timeout = attempt_timeout;
+        attempt.extractor_args = Some(format!("youtube:player_client={client}"));
+        match run_probe_once(ytdlp, url, &attempt) {
+            Ok(info) => return Ok(info),
+            Err(e) if is_bot_wall(&e) => last_err = e,
+            Err(e) => return Err(e),
+        }
+    }
+    // Last resort: the user's own signed-in browser session. Only
+    // when consent was given (fallback_browser set) and no explicit
+    // cookie mode already ran.
+    if opts.cookies == CookiesMode::None {
+        if let Some(browser) = &opts.fallback_browser {
+            if SUPPORTED_BROWSERS.contains(&browser.to_ascii_lowercase().as_str()) {
+                let mut attempt = opts.clone();
+                attempt.timeout = attempt_timeout.max(Duration::from_secs(20));
+                attempt.extractor_args = None;
+                attempt.cookies = CookiesMode::Browser(browser.clone());
+                match run_probe_once(ytdlp, url, &attempt) {
+                    Ok(info) => return Ok(info),
+                    Err(e) => last_err = e,
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+/// Runs one probe attempt with a fixed argument array, scrubbed
+/// environment and a hard timeout. On timeout the whole process
+/// tree is killed. No shell is involved.
+fn run_probe_once(ytdlp: &Path, url: &str, opts: &ProbeOptions) -> Result<MediaInfo, MediaError> {
     validate_media_url(url)?;
     validate_cookies(&opts.cookies)?;
     if let Some(proxy) = &opts.proxy {
@@ -640,7 +771,7 @@ mod tests {
             assert!(validate_media_url(bad).is_err(), "{bad}");
         }
         for good in [
-            "https://www.youtube.com/watch?v=abc",
+            "https://vimeo.com/12345",
             "http://example.com:8080/v?x=1",
             "https://8.8.8.8/v",
         ] {
@@ -702,7 +833,7 @@ mod tests {
             ..ProbeOptions::default()
         };
         let started = Instant::now();
-        let result = run_probe(&script, "https://www.youtube.com/watch?v=x", &opts);
+        let result = run_probe(&script, "https://vimeo.com/12345", &opts);
         let elapsed = started.elapsed();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(
@@ -817,5 +948,87 @@ mod tests {
         assert_eq!(kept.len(), 100);
         assert!(kept.ends_with(b"END"));
         assert!(overflow);
+    }
+
+    #[test]
+    fn youtube_args_include_ejs_and_client_fallback() {
+        let opts = ProbeOptions {
+            js_runtime: Some(PathBuf::from("/opt/deno")),
+            extractor_args: Some("youtube:player_client=tv".into()),
+            ..ProbeOptions::default()
+        };
+        let args = build_probe_args("https://www.youtube.com/watch?v=x", &opts);
+        assert!(args.windows(2).any(|w| w == ["--remote-components", "ejs:github"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--extractor-args", "youtube:player_client=tv"]));
+        // Non-YouTube never fetches the remote component.
+        let args = build_probe_args("https://www.dailymotion.com/video/x", &opts);
+        assert!(!args.iter().any(|a| a == "--remote-components"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn youtube_bot_wall_walks_fallback_chain_to_cookies() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("getrix-yt-fallback-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-yt-dlp");
+        // Bot-wall unless cookies-from-browser is present.
+        std::fs::write(&script, "#!/bin/sh\ncase \"$*\" in *cookies-from-browser*) echo '{\"id\":\"ok\",\"formats\":[]}';; *) echo 'ERROR: Sign in to confirm you are not a bot' >&2; exit 1;; esac\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let opts = ProbeOptions {
+            timeout: Duration::from_secs(10),
+            fallback_browser: Some("brave".into()),
+            ..ProbeOptions::default()
+        };
+        let info = run_probe(&script, "https://www.youtube.com/watch?v=x", &opts)
+            .expect("cookie fallback succeeds");
+        assert_eq!(info.id.as_deref(), Some("ok"));
+        // Without consent, the chain ends at the bot-wall error.
+        let opts = ProbeOptions { timeout: Duration::from_secs(10), ..ProbeOptions::default() };
+        let err = run_probe(&script, "https://www.youtube.com/watch?v=x", &opts).unwrap_err();
+        assert_eq!(err.kind(), Some(ErrorKind::LoginRequired));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn youtube_host_matching_is_suffix_exact() {
+        for host in [
+            "youtube.com",
+            "www.youtube.com",
+            "m.youtube.com",
+            "music.youtube.com",
+            "youtu.be",
+            "www.youtube-nocookie.com",
+            "youtubekids.com",
+            "rr1---sn-x.googlevideo.com",
+            "YouTube.COM.",
+        ] {
+            assert!(is_youtube_host(host), "{host}");
+        }
+        for host in [
+            "notyoutube.com",
+            "youtube.com.evil.example",
+            "evil-youtube.com",
+            "vimeo.com",
+            "pwnyoutube.com",
+        ] {
+            assert!(!is_youtube_host(host), "{host}");
+        }
+    }
+
+    #[test]
+    fn play_safe_gate_matches_flavor() {
+        // The same URL is accepted in `full` and hard-rejected in
+        // `play-safe`; whichever flavor this test binary was built
+        // with, the entry point must agree with it.
+        let result = validate_media_url("https://www.youtube.com/watch?v=abc");
+        #[cfg(feature = "play-safe")]
+        assert!(result.is_err(), "play-safe must reject YouTube");
+        #[cfg(not(feature = "play-safe"))]
+        assert!(result.is_ok(), "full must accept YouTube: {result:?}");
+        // Non-YouTube media stays accepted in both flavors.
+        assert!(validate_media_url("https://vimeo.com/12345").is_ok());
     }
 }

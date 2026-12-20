@@ -142,7 +142,7 @@ export function probeErrorView(code?: string, message?: string): ProbeErrorView 
       return {
         title: "Sign-in needed",
         detail:
-          "YouTube is asking to confirm you're not a bot. Sign in to YouTube in this browser, then retry — or open Getrix and use browser cookies there.",
+          "YouTube is asking to confirm you're not a bot. Sign in to YouTube in this browser and enable \"Send cookies\" in the Getrix extension settings, then retry.",
         retryable: true,
         openApp: true,
       };

@@ -1075,7 +1075,7 @@ fn inspect_torrent(p: &Value) -> Result<Value, DmError> {
         let hash = dm_torrent::magnet::v1_infohash(&uri)
             .map_err(|e| DmError::new("invalid_torrent", e.to_string()))?;
         return Ok(
-            json!({"kind":"magnet", "infohash_v1":hex_hash(&hash), "metadata_available":false, "downloads_enabled":cfg!(any(target_os = "linux", target_os = "macos", windows))}),
+            json!({"kind":"magnet", "infohash_v1":hex_hash(&hash), "metadata_available":false, "downloads_enabled":cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows))}),
         );
     }
     let encoded = p
@@ -1107,7 +1107,7 @@ fn inspect_torrent(p: &Value) -> Result<Value, DmError> {
     }
     Ok(
         json!({"kind":"metainfo","infohash_v1":hex_hash(&hash),"metadata_available":true,
-        "downloads_enabled":cfg!(any(target_os = "linux", target_os = "macos", windows)),"name":meta.name,"total_size":meta.total_size.to_string(),
+        "downloads_enabled":cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)),"name":meta.name,"total_size":meta.total_size.to_string(),
         "piece_length":meta.piece_length.to_string(),"piece_count":meta.pieces.len(),
         "file_count":meta.files.len(),"files_truncated":files.len()!=meta.files.len(),"files":files}),
     )
@@ -1210,7 +1210,7 @@ fn dispatch_inner(
             if magnet.len() > 65_536 {
                 return Err(invalid("magnet is too long"));
             }
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             {
                 let meta = manager.resolve_magnet_preview(&magnet)?;
                 let mut used = 0usize;
@@ -1233,7 +1233,7 @@ fn dispatch_inner(
                     "files_truncated":files.len()!=meta.files.len(),"files":files}),
                 )
             }
-            #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
             {
                 let _ = magnet;
                 Err(DmError::new(
@@ -1247,12 +1247,12 @@ fn dispatch_inner(
             let mut payload = p.clone();
             payload["url"] = json!(magnet);
             let params = parse_add_params(&payload)?;
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             return Ok(json!(manager.add_torrent(
                 dm_torrent::TorrentSource::Magnet(params.url.clone()),
                 &params
             )?));
-            #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
             return Err(DmError::new(
                 "torrent_unavailable",
                 "Torrent backend unsupported on this platform",
@@ -1272,11 +1272,11 @@ fn dispatch_inner(
             let mut payload = p.clone();
             payload["url"] = json!("torrent:file");
             let params = parse_add_params(&payload)?;
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             return Ok(json!(
                 manager.add_torrent(dm_torrent::TorrentSource::Metainfo(raw), &params)?
             ));
-            #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
             return Err(DmError::new(
                 "torrent_unavailable",
                 "Torrent backend unsupported on this platform",
@@ -1334,9 +1334,9 @@ fn dispatch_inner(
         | "torrent_set_files"
         | "torrent_set_limits"
         | "torrent_set_sequential" => {
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             return manager.torrent_command(&req_str(p, "id")?, cmd, p);
-            #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
             return Err(DmError::new(
                 "torrent_unavailable",
                 "Torrent backend unsupported on this platform",
@@ -2530,7 +2530,22 @@ fn authorize(caller: Caller, cmd: &str, p: &Value) -> Result<(), DmError> {
                 "media_probe" => {
                     // A07: preset-only; no cookie_header/cookies_file/
                     // cookies_mode/browser/proxy/output_dir/format ids.
-                    keys_subset(p, &["url", "preset", "open_picker"], cmd)?;
+                    // Sole exception: `browser_cookies` is a bare browser
+                    // NAME (enum below), sent only when the user enabled
+                    // "Send cookies" in the extension; the app uses it
+                    // for yt-dlp --cookies-from-browser as a local,
+                    // last-resort YouTube bot-check fallback. No cookie
+                    // values cross this boundary.
+                    keys_subset(p, &["url", "preset", "open_picker", "browser_cookies"], cmd)?;
+                    if let Some(browser) = p.get("browser_cookies") {
+                        match browser.as_str() {
+                            Some(
+                                "brave" | "chrome" | "chromium" | "edge" | "firefox"
+                                | "opera" | "vivaldi",
+                            ) => {}
+                            _ => return Err(invalid("unknown browser_cookies")),
+                        }
+                    }
                     check_http_url(p, "url")?;
                     if let Some(preset) = p.get("preset") {
                         match preset.as_str() {

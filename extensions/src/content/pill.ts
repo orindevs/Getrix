@@ -18,6 +18,7 @@ import { hostOf } from "../shared/filters";
 import { isAllowlisted } from "../shared/siteAllowlist";
 import { buildMenuRows, probeErrorView, type ProbeInfo } from "../shared/probeMenu";
 import { countPlaylistVideos, isPlaylistPage } from "../shared/playlist";
+import { isYouTubeNonVideoPage, isYouTubeVideoPage } from "../shared/youtube";
 
 // Injected by build.mjs (docs/05 section 11.4 channels).
 declare const __CHANNEL__: "store" | "direct";
@@ -62,8 +63,8 @@ function applyTheme(): void {
         ["--gx-panel-hover", "rgba(232,124,46,.12)"],
         ["--gx-line", "rgba(120,90,60,.28)"],
         ["--gx-ink", "#2b2118"],
-        ["--gx-accent", "#d96a1e"],
-        ["--gx-accent-2", "#f2a541"],
+        ["--gx-accent", "#b57a45"],
+        ["--gx-accent-2", "#c98a4b"],
         ["--gx-ok", "#4c7a3f"],
         ["--gx-err", "#c0452f"],
         ["--gx-muted", "#7a6a58"],
@@ -76,8 +77,8 @@ function applyTheme(): void {
         ["--gx-panel-hover", "rgba(232,124,46,.16)"],
         ["--gx-line", "rgba(245,239,230,.16)"],
         ["--gx-ink", "#f5efe6"],
-        ["--gx-accent", "#e87c2e"],
-        ["--gx-accent-2", "#f2a541"],
+        ["--gx-accent", "#c98a4b"],
+        ["--gx-accent-2", "#c98a4b"],
         ["--gx-ok", "#7fb069"],
         ["--gx-err", "#e06c5a"],
         ["--gx-muted", "#a89f92"],
@@ -95,8 +96,8 @@ shadow.innerHTML = `
   .pill {
     position: absolute; display: inline-flex; align-items: stretch;
     pointer-events: auto; border-radius: 999px; overflow: visible;
-    background: var(--gx-panel); backdrop-filter: blur(14px) saturate(1.3);
-    -webkit-backdrop-filter: blur(14px) saturate(1.3);
+    background: var(--gx-panel); backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
     border: 1px solid var(--gx-line); box-shadow: var(--gx-shadow);
     color: var(--gx-ink);
     font: 600 12.5px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif;
@@ -124,7 +125,7 @@ shadow.innerHTML = `
   .chip {
     display: inline-flex; align-items: center; justify-content: center;
     width: 20px; height: 20px; border-radius: 50%; color: #fff; flex: none;
-    background: linear-gradient(135deg, var(--gx-accent-2), var(--gx-accent));
+    background: var(--gx-accent);
   }
   .menu {
     position: absolute; top: calc(100% + 8px); right: 0; width: 284px;
@@ -160,8 +161,8 @@ shadow.innerHTML = `
   .tab {
     position: fixed; top: 76px; right: 16px; pointer-events: auto;
     display: none; padding: 7px 14px 7px 8px; border-radius: 999px;
-    background: var(--gx-panel); backdrop-filter: blur(14px) saturate(1.3);
-    -webkit-backdrop-filter: blur(14px) saturate(1.3);
+    background: var(--gx-panel); backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
     border: 1px solid var(--gx-line); box-shadow: var(--gx-shadow);
     color: var(--gx-ink);
     font: 600 12.5px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif;
@@ -185,14 +186,14 @@ shadow.innerHTML = `
   .menu button.row .lbl { display: inline-flex; align-items: center; gap: 8px; }
   .menu button.row .dot {
     width: 6px; height: 6px; border-radius: 50%; flex: none;
-    background: linear-gradient(135deg, var(--gx-accent-2), var(--gx-accent));
+    background: var(--gx-accent);
   }
   .menu .actions { display: flex; gap: 6px; padding: 6px 4px 4px; }
   .menu .actions button {
     justify-content: center; font-weight: 600; border: 1px solid var(--gx-line);
   }
   .menu .actions button.primary {
-    background: linear-gradient(135deg, var(--gx-accent-2), var(--gx-accent));
+    background: var(--gx-accent);
     color: #fff; border-color: transparent;
   }
   .menu .skel { height: 34px; border-radius: 10px; margin: 4px 2px;
@@ -361,6 +362,9 @@ async function sendPreset(preset: string): Promise<void> {
 
 function showPill(video: HTMLVideoElement): void {
   if (!pillAllowed()) return;
+  // YouTube homepage/search/channel: no button at all — there is no
+  // single video to download (sidebar thumbnails included).
+  if (isYouTubeNonVideoPage(location.href)) return;
   // One button per page: when the page-level tab is (or is about to
   // be) the entry point, never also show the hover pill — that was
   // the duplicate "Download video" over player + sidebar.
@@ -671,8 +675,13 @@ function hasMediaSignals(): boolean {
 }
 
 function syncTab(): void {
-  const show = CHANNEL === "direct" && pillAllowed() && pageSupport === "yes";
+  const show =
+    CHANNEL === "direct" &&
+    pillAllowed() &&
+    pageSupport === "yes" &&
+    !isYouTubeNonVideoPage(location.href);
   tabBtn.style.display = show ? "inline-flex" : "none";
+  if (show) positionTab();
   if (show && visible) hidePill();
   if (!show) {
     tabMenuEl.classList.remove("open");
@@ -684,6 +693,11 @@ async function evaluateSupport(): Promise<void> {
   if (CHANNEL !== "direct") {
     // Store channel keeps the curated short list (docs/05 §11.4).
     pageSupport = isAllowlisted(location.href) ? "yes" : "no";
+    syncTab();
+    return;
+  }
+  if (isYouTubeNonVideoPage(location.href)) {
+    pageSupport = "no";
     syncTab();
     return;
   }
@@ -730,6 +744,65 @@ function queueSupportEval(): void {
   wrap("replaceState");
   addEventListener("popstate", queueSupportEval);
 }
+
+// --- player anchoring ---------------------------------------------------
+// The page-level button sits ON the video player (top-right inside
+// it), following scroll/resize/fullscreen — not in a far screen
+// corner. Non-player pages keep the corner fallback.
+
+function playerRect(): DOMRect | null {
+  const candidates = [
+    document.querySelector("#movie_player"),
+    document.querySelector(".html5-video-player"),
+    document.querySelector("ytd-player"),
+    ...document.querySelectorAll("video"),
+  ];
+  let best: DOMRect | null = null;
+  for (const el of candidates) {
+    if (!el) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < 240 || r.height < 135) continue;
+    if (!best || r.width * r.height > best.width * best.height) best = r;
+  }
+  return best;
+}
+
+function positionTab(): void {
+  if (tabBtn.style.display === "none") return;
+  const rect = playerRect();
+  const onPlayer =
+    rect && rect.bottom > 60 && rect.top < innerHeight - 40 && rect.right > 80;
+  if (onPlayer && rect) {
+    const top = Math.max(8, rect.top + 12);
+    const right = Math.max(8, innerWidth - rect.right + 12);
+    tabBtn.style.top = `${top}px`;
+    tabBtn.style.right = `${right}px`;
+    tabMenuEl.style.top = `${top + 46}px`;
+    tabMenuEl.style.right = `${right}px`;
+  } else if (isYouTubeVideoPage(location.href)) {
+    // Player scrolled away: hide rather than float over unrelated UI.
+    tabBtn.style.display = "none";
+    tabMenuEl.classList.remove("open");
+  } else {
+    tabBtn.style.top = "76px";
+    tabBtn.style.right = "16px";
+    tabMenuEl.style.top = "122px";
+    tabMenuEl.style.right = "16px";
+  }
+}
+
+addEventListener("scroll", () => positionTab(), { passive: true, capture: true });
+addEventListener("resize", () => positionTab(), { passive: true });
+document.addEventListener("fullscreenchange", () => positionTab());
+// SPA player swaps / theatre mode: cheap periodic re-anchor.
+setInterval(() => {
+  if (pageSupport === "yes" && pillAllowed()) {
+    if (tabBtn.style.display === "none" && !isYouTubeNonVideoPage(location.href)) {
+      tabBtn.style.display = "inline-flex";
+    }
+    positionTab();
+  }
+}, 700);
 
 // --- probe-driven format menu (docs/05 §11.5) --------------------------
 
