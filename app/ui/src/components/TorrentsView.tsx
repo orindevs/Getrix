@@ -6,6 +6,8 @@ import { useStore } from "../lib/store";
 import { errText, getTransport } from "../lib/transport";
 import { Button } from "./Button";
 import { TorrentDetail } from "./TorrentDetail";
+import { FileTypeIcon } from "./FileTypeIcon";
+import { EmptyIllustration } from "./EmptyState";
 
 type TorrentPreview = {
   kind: "magnet" | "metainfo";
@@ -244,7 +246,7 @@ export function TorrentsView() {
               <div className="skel" style={{ width: "64%" }} />
               <div className="skel" style={{ width: "70%", height: 3 }} />
             </div>
-          ) : !preview ? <div className="torrent-empty"><span className="torrent-empty-icon" aria-hidden="true">↗</span><strong>Nothing to inspect yet</strong><span>Enter a magnet link or choose a torrent file to see its details here.</span></div> : <div className="torrent-result">
+          ) : !preview ? <div className="torrent-empty"><EmptyIllustration variant="torrent" /><strong>Nothing to inspect yet</strong><span>Enter a magnet link or choose a torrent file to see its details here.</span></div> : <div className="torrent-result">
             <div className="torrent-result-top"><span className="torrent-kind">{preview.kind === "magnet" ? "Magnet link" : "Torrent file"}</span><strong>{preview.name ?? "Magnet identified"}</strong></div>
             <dl className="torrent-facts"><div><dt>Infohash (v1)</dt><dd className="mono torrent-hash">{preview.infohash_v1}</dd></div>{preview.total_size !== undefined ? <div><dt>Total size</dt><dd className="mono">{byteLabel(preview.total_size)}</dd></div> : null}{preview.file_count !== undefined ? <div><dt>Files</dt><dd className="mono">{preview.file_count}</dd></div> : null}</dl>
             {preview.metadata_available ? <><h3 className="torrent-files-title">Files</h3>{priorities.length > 0 ? <div className="torrent-choice"><Button type="button" size="sm" disabled={busy} onClick={() => setPriorities((old) => old.map(() => "normal"))}>Select all</Button><Button type="button" size="sm" disabled={busy} onClick={() => setPriorities((old) => old.map(() => "skip"))}>Select none</Button></div> : null}<TorrentFileTree files={preview.files ?? []} priorities={priorities} busy={busy} onChange={(position, priority) => setPriorities((old) => old.map((p, n) => n === position ? priority : p))} />{preview.files_truncated || priorities.length === 0 ? <p className="muted-note">Preview truncated; not all files are shown. Selection is unavailable; downloading selects all files.</p> : <p className="muted-note">Skipped files may still be allocated, and shared pieces can write into them.</p>}</> : busy ? (
@@ -263,9 +265,21 @@ export function TorrentsView() {
         <div className="torrent-panel-head"><h2 id="torrent-jobs-heading">Your torrents</h2></div>
         {stale ? <p className="muted-note" role="status">Download updates are unavailable; the loaded torrent list may be out of date.</p> : null}
         {incomplete ? <p className="muted-note">Only torrents in the loaded portion of downloads are shown.</p> : null}
-        {torrents.length === 0 ? <p className="muted-note">{stale || incomplete ? "No torrents in the loaded data." : "No torrents yet."}</p> : <ul className="torrent-files torrent-job-list">{torrents.map((row) => <li key={row.id}>
-          <div className="torrent-job-info"><strong>{row.name}</strong><span>{row.torrent?.state === "seeding" ? "Seeding" : row.state === "paused" ? "Paused" : row.torrent?.state === "checking" ? "Checking" : row.state}</span><span className="mono torrent-stats"><span>{formatBytes(row.downloaded)} / {formatBytes(row.size)}</span><span>↓ {formatSpeed(row.torrent?.down_speed)}</span><span>↑ {formatSpeed(row.torrent?.up_speed)}</span><span>{row.torrent?.peers ?? "—"} peers</span></span><progress max={1} value={row.progress ?? undefined} aria-label={`Progress for ${row.name}`} /></div>
-          <div className="torrent-job-actions"><Button size="sm" onClick={() => setDetail({ id: row.id, name: row.name })}>Details</Button><Button size="sm" disabled={stale || busyIds.includes(row.id)} onClick={() => void runAction(row.state === "paused" ? "resume" : "pause", row.id)}>{row.state === "paused" ? "Resume" : "Pause"}</Button><Button size="sm" disabled={stale || busyIds.includes(row.id)} onClick={() => remove(row.id, false)}>Remove</Button><Button size="sm" disabled={stale || busyIds.includes(row.id)} onClick={() => remove(row.id, true)}>Delete files</Button></div>
+        {torrents.length === 0 ? (
+          <div className="empty-state empty-state--filter">
+            <EmptyIllustration variant="torrent" />
+            <div className="es-title">{stale || incomplete ? "No torrents in the loaded data" : "No torrents yet"}</div>
+            <p className="es-text">Add a magnet link or .torrent file and it will appear here at download-row density.</p>
+            <div className="es-actions"><Button variant="primary" onClick={() => setAddOpen(true)}>Add torrent</Button></div>
+          </div>
+        ) : <ul className="torrent-files torrent-job-list">{torrents.map((row) => <li key={row.id} className="job-card">
+          <FileTypeIcon name={row.name} source="torrent" />
+          <div className="torrent-job-info name-stack">
+            <div className="name-line"><span className="name" title={row.name}>{row.name}</span></div>
+            <div className="sub-line"><span className="sub-text">{row.torrent?.state === "seeding" ? "Seeding" : row.state === "paused" ? "Paused" : row.torrent?.state === "checking" ? "Checking" : row.state} · {formatBytes(row.downloaded)} of {formatBytes(row.size)}{row.progress !== null ? ` · ${Math.round(row.progress * 100)}%` : ""} · ↓ {formatSpeed(row.torrent?.down_speed)} · ↑ {formatSpeed(row.torrent?.up_speed)} · {row.torrent?.peers ?? "—"} peers</span></div>
+            <div className="progress row-progress" role="progressbar" aria-valuenow={row.progress === null ? undefined : Math.round(row.progress * 100)} aria-valuemin={0} aria-valuemax={100} aria-label={`Progress for ${row.name}`}>{row.progress !== null ? <div className={`progress-fill ${row.state === "paused" ? "is-paused" : row.state === "completed" ? "is-completed" : row.state === "failed" ? "is-failed" : ""}`} style={{ transform: `scaleX(${row.progress})` }} /> : null}</div>
+          </div>
+          <div className="torrent-job-actions"><Button size="sm" onClick={() => setDetail({ id: row.id, name: row.name })}>Details</Button><Button size="sm" variant={row.state === "paused" ? "primary" : "secondary"} disabled={stale || busyIds.includes(row.id)} onClick={() => void runAction(row.state === "paused" ? "resume" : "pause", row.id)}>{row.state === "paused" ? "Resume" : "Pause"}</Button><Button size="sm" disabled={stale || busyIds.includes(row.id)} onClick={() => remove(row.id, false)}>Remove</Button><Button size="sm" disabled={stale || busyIds.includes(row.id)} onClick={() => remove(row.id, true)}>Delete files</Button></div>
         </li>)}</ul>}
       </section>
     </div>

@@ -36,6 +36,9 @@ const STEPS = [
   "Finish",
 ] as const;
 const TOTAL_STEPS = STEPS.length;
+/* P6: short visible labels under each progress segment (full names stay in
+   the step count + aria labels). */
+const STEP_SHORT_LABELS = ["Welcome", "Folder", "Browser", "Media", "Permissions", "Finish"] as const;
 
 type BrowserKey =
   | "chrome" | "firefox" | "firefox_flatpak" | "firefox_snap"
@@ -549,7 +552,9 @@ export function Onboarding() {
               aria-label={`Go to step ${i + 1}: ${label}`}
               aria-current={i === step ? "step" : undefined}
               onClick={() => setStep(i)}
-            />
+            >
+              <span className="ob-segment-label" aria-hidden="true">{STEP_SHORT_LABELS[i]}</span>
+            </button>
           ))}
         </div>
 
@@ -833,7 +838,11 @@ export function Onboarding() {
         <p className="ob-visually-hidden" role="status" aria-live="polite">{liveSummary}</p>
 
         <div className="ob-chrome ob-foot">
-          <Button variant="ghost" onClick={finish}>{t("common.skip")}</Button>
+          {step < TOTAL_STEPS - 1 ? (
+            <Button variant="ghost" onClick={finish} aria-label="Skip setup entirely and go to downloads">
+              Skip setup
+            </Button>
+          ) : <span />}
           <span className="ob-foot-nav">
             {step > 0 ? (
               <Button variant="ghost" onClick={back}>{t("common.back")}</Button>

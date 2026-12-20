@@ -1,3 +1,6 @@
+/* P7 (2026-12-20): light variants darkened ~4 L points — on paper they now
+   measure blue 5.49, green 5.42, purple 5.59, rose 5.73, teal 5.16
+   (teal was 4.40, the rest failed 4.5 on paper-2); light ink on each >= 5.39. */
 /* Accent preset tokens (docs/08). Kept in a token file so the colour
    literals below are declarations, not stray values in component styles. */
 /* Accent presets: html[data-accent] outranks the :root/[data-theme] token
@@ -8,7 +11,7 @@ html[data-accent="blue"] {
   --color-accent-2: oklch(72% 0.12 250); --color-focus: oklch(76% 0.14 255);
 }
 html[data-theme="light"][data-accent="blue"] {
-  --color-accent: oklch(54% 0.17 255); --color-accent-ink: oklch(98% 0.01 255);
+  --color-accent: oklch(50% 0.17 255); --color-accent-ink: oklch(98% 0.01 255);
   --color-accent-2: oklch(47% 0.12 250);
 }
 html[data-accent="green"] {
@@ -16,7 +19,7 @@ html[data-accent="green"] {
   --color-accent-2: oklch(74% 0.12 150); --color-focus: oklch(76% 0.14 150);
 }
 html[data-theme="light"][data-accent="green"] {
-  --color-accent: oklch(52% 0.15 150); --color-accent-ink: oklch(98% 0.01 150);
+  --color-accent: oklch(48% 0.15 150); --color-accent-ink: oklch(98% 0.01 150);
   --color-accent-2: oklch(46% 0.12 150);
 }
 html[data-accent="purple"] {
@@ -24,7 +27,7 @@ html[data-accent="purple"] {
   --color-accent-2: oklch(74% 0.12 300); --color-focus: oklch(76% 0.14 300);
 }
 html[data-theme="light"][data-accent="purple"] {
-  --color-accent: oklch(55% 0.16 300); --color-accent-ink: oklch(98% 0.01 300);
+  --color-accent: oklch(51% 0.16 300); --color-accent-ink: oklch(98% 0.01 300);
   --color-accent-2: oklch(47% 0.12 300);
 }
 html[data-accent="rose"] {
@@ -32,7 +35,7 @@ html[data-accent="rose"] {
   --color-accent-2: oklch(74% 0.12 15); --color-focus: oklch(76% 0.14 15);
 }
 html[data-theme="light"][data-accent="rose"] {
-  --color-accent: oklch(55% 0.18 15); --color-accent-ink: oklch(98% 0.01 15);
+  --color-accent: oklch(51% 0.18 15); --color-accent-ink: oklch(98% 0.01 15);
   --color-accent-2: oklch(47% 0.12 15);
 }
 html[data-accent="teal"] {
@@ -40,6 +43,6 @@ html[data-accent="teal"] {
   --color-accent-2: oklch(74% 0.10 190); --color-focus: oklch(76% 0.12 190);
 }
 html[data-theme="light"][data-accent="teal"] {
-  --color-accent: oklch(52% 0.13 190); --color-accent-ink: oklch(98% 0.01 190);
+  --color-accent: oklch(48% 0.13 190); --color-accent-ink: oklch(98% 0.01 190);
   --color-accent-2: oklch(46% 0.11 190);
 }

@@ -3,13 +3,14 @@ import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { memo, useEffect, useMemo, useRef, type KeyboardEvent, type MouseEvent } from "react";
 import { toast } from "sonner";
-import { formatBytes, formatEta, formatSpeed } from "../lib/format";
+import { formatBytes, formatEta, formatSpeed, hostOf } from "../lib/format";
 import { useStore } from "../lib/store";
 import { plainError } from "../lib/plainError";
 import { getTransport } from "../lib/transport";
 import { useEasedNumber } from "../lib/useEasedNumber";
 import type { ViewDownload } from "../lib/types";
 import { IconButton } from "./Button";
+import { FileTypeIcon } from "./FileTypeIcon";
 import { DotsIcon, FolderIcon, OpenIcon, PauseIcon, PlayIcon, RetryIcon, TrashIcon } from "./icons";
 import { DownloadMenuItems, stateLabel } from "./RowMenu";
 import { useTranslation } from "react-i18next";
@@ -81,6 +82,22 @@ const RowView = memo(function RowView({ d, selected, checked, advanced, queueNam
     d.state === "failed" && d.error
       ? `${plainError(d.error).title} — ${plainError(d.error).detail}`
       : undefined;
+  // P2 second metadata line: state · received/size · percent · host,
+  // so a row answers "what, how far, from where" without opening details.
+  // The numeric columns on the right keep size/speed/ETA; this line is
+  // progress + provenance, truncated as one unit.
+  const host = hostOf(d.final_url ?? d.url);
+  const metaParts = [
+    stateLabel(d),
+    d.size !== null && d.state !== "completed"
+      ? `${formatBytes(d.downloaded)} of ${formatBytes(d.size)}`
+      : d.downloaded > 0 && d.state !== "completed"
+        ? `${formatBytes(d.downloaded)} received`
+        : null,
+    d.progress !== null && d.state !== "completed" ? `${Math.round(d.progress * 100)}%` : null,
+    host || null,
+    !advanced && categoryName ? categoryName : null,
+  ].filter(Boolean) as string[];
 
   return (
     <ContextMenu.Root>
@@ -101,6 +118,8 @@ const RowView = memo(function RowView({ d, selected, checked, advanced, queueNam
           onDoubleClick={() => onDoubleClick(d)}
         >
           <div className="name-cell" role="gridcell">
+            <FileTypeIcon name={d.filename ?? d.name} source={d.source} />
+            <div className="name-stack">
             <div className="name-line">
               <span className="name"><Highlighted text={d.name} terms={terms} /></span>
               {advanced && d.connections > 1 ? <span className="badge">×{d.connections}</span> : null}
@@ -110,10 +129,11 @@ const RowView = memo(function RowView({ d, selected, checked, advanced, queueNam
               {resumable ? <span className="badge" title="Can resume from existing bytes">{t("table.resumable")}</span> : null}
             </div>
             <div className="sub-line">
-              <div className="progress" role="progressbar" aria-valuenow={d.progress === null ? undefined : Math.round(d.progress * 100)} aria-valuemin={0} aria-valuemax={100} aria-label={t("table.progress", { name: d.name })}>
-                {d.progress !== null ? <div className={fillCls} style={{ transform: `scaleX(${d.progress})` }} /> : null}
-              </div>
-              <span className={`sub-text ${d.state === "failed" ? "is-error" : ""}`} title={failTitle}>{stateLabel(d)}</span>
+              <span className={`sub-text ${d.state === "failed" ? "is-error" : ""}`} title={failTitle ?? metaParts.join(" · ")}>{metaParts.join(" · ")}</span>
+            </div>
+            <div className="progress row-progress" role="progressbar" aria-valuenow={d.progress === null ? undefined : Math.round(d.progress * 100)} aria-valuemin={0} aria-valuemax={100} aria-label={t("table.progress", { name: d.name })}>
+              {d.progress !== null ? <div className={fillCls} style={{ transform: `scaleX(${d.progress})` }} /> : null}
+            </div>
             </div>
           </div>
           <div className="cell-num r" role="gridcell">{formatBytes(d.size)}</div>

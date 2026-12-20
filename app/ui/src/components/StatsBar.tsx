@@ -12,7 +12,14 @@ function splitUnit(s: string): [string, string] {
   return i < 0 ? [s, ""] : [s.slice(0, i), s.slice(i + 1)];
 }
 
-export function StatTrio() {
+/**
+ * P1: the old StatTrio band + Toolbar row merged into one slim strip.
+ * Stats ride inline as muted hairline chips next to the bulk actions,
+ * freeing roughly a full row of vertical space for the download list.
+ * Same numbers, same honesty rules (unknown totals render as "—" via
+ * the formatters), same actions and sort menu as before.
+ */
+function StatChips() {
   const { t } = useTranslation();
   const downloads = useStore((s) => s.downloads);
   const total = useStore((s) => s.total);
@@ -43,19 +50,19 @@ export function StatTrio() {
   const [leftNum, leftUnit] = splitUnit(formatBytes(stats.left));
 
   return (
-    <div className="stattrio" aria-label={t("status.totals")}>
-      <div className="stat">
-        <div className="stat-label">{t("status.speed")}</div>
-        <div className="stat-value">{speedNum}<span className="stat-unit">{speedUnit}</span></div>
-      </div>
-      <div className="stat">
-        <div className="stat-label">{t("status.remaining")}</div>
-        <div className="stat-value">{leftNum}<span className="stat-unit">{leftUnit}</span></div>
-      </div>
-      <div className="stat">
-        <div className="stat-label">{t("status.next_eta")}</div>
-        <div className="stat-value">{formatEta(stats.nextEta)}</div>
-      </div>
+    <div className="stat-chips" aria-label={t("status.totals")}>
+      <span className="stat-chip">
+        <span className="stat-chip-label">{t("status.speed")}</span>
+        <span className="stat-chip-value">{speedNum}{speedUnit ? <span className="stat-chip-unit">{speedUnit}</span> : null}</span>
+      </span>
+      <span className="stat-chip">
+        <span className="stat-chip-label">{t("status.remaining")}</span>
+        <span className="stat-chip-value">{leftNum}{leftUnit ? <span className="stat-chip-unit">{leftUnit}</span> : null}</span>
+      </span>
+      <span className="stat-chip">
+        <span className="stat-chip-label">{t("status.next_eta")}</span>
+        <span className="stat-chip-value">{formatEta(stats.nextEta)}</span>
+      </span>
     </div>
   );
 }
@@ -88,7 +95,7 @@ interface ToolbarProps {
   onRemove: () => void;
 }
 
-export function Toolbar({ sort, sortDir, onSort, onRemove }: ToolbarProps) {
+export function StatToolbar({ sort, sortDir, onSort, onRemove }: ToolbarProps) {
   const { t } = useTranslation();
   const downloads = useStore((s) => s.downloads);
   const checkedIds = useStore((s) => s.checkedIds);
@@ -103,7 +110,7 @@ export function Toolbar({ sort, sortDir, onSort, onRemove }: ToolbarProps) {
   const removeTarget = checkedIds.length > 0 ? checkedIds.length : selectedId ? 1 : 0;
 
   return (
-    <div className="toolbar">
+    <div className="toolbar toolbar--slim">
       <Button size="sm" disabled={!hasActive || bulkAction !== null} title={bulkAction ? t("toolbar.bulk_busy") : undefined} onClick={() => void pauseAll()}>
         <PauseIcon width={16} height={16} /> {t("toolbar.pause_all")}
       </Button>
@@ -114,6 +121,8 @@ export function Toolbar({ sort, sortDir, onSort, onRemove }: ToolbarProps) {
         <TrashIcon width={16} height={16} /> {t("toolbar.remove")}{removeTarget > 1 ? ` (${removeTarget})` : ""}
       </Button>
       {limited ? <span className="limited">{t("toolbar.limited")}</span> : null}
+      <span className="toolbar-divider" aria-hidden="true" />
+      <StatChips />
       <div className="spacer" />
       <DropdownMenu.Root>
         <DropdownMenu.Trigger asChild>

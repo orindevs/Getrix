@@ -1,4 +1,5 @@
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
+import { useState } from "react";
 import { toast } from "sonner";
 import { useStore } from "../lib/store";
 import { errText } from "../lib/transport";
@@ -91,6 +92,84 @@ function MainMenu() {
   );
 }
 
+/**
+ * P10: search filter chips. Each chip is just a token in the existing
+ * query language (App.tsx parseQuery: type:/status:/size:), so chips,
+ * typed operators and saved filters all stay one mechanism. Clicking a
+ * chip sets that group's token (replacing any sibling), clicking the
+ * active chip clears it; plain terms and other operators are preserved.
+ */
+const FILTER_CHIP_GROUPS: { label: string; key: string; chips: { label: string; token: string }[] }[] = [
+  {
+    label: "Type",
+    key: "type",
+    chips: [
+      { label: "Video", token: "type:video" },
+      { label: "Audio", token: "type:audio" },
+      { label: "Image", token: "type:image" },
+      { label: "Archive", token: "type:archive" },
+      { label: "App", token: "type:app" },
+    ],
+  },
+  {
+    label: "State",
+    key: "status",
+    chips: [
+      { label: "Downloading", token: "status:downloading" },
+      { label: "Queued", token: "status:queued" },
+      { label: "Paused", token: "status:paused" },
+      { label: "Completed", token: "status:completed" },
+      { label: "Failed", token: "status:failed" },
+    ],
+  },
+  {
+    label: "Size",
+    key: "size",
+    chips: [
+      { label: "> 100 MB", token: "size:>100mb" },
+      { label: "> 1 GB", token: "size:>1gb" },
+      { label: "< 100 MB", token: "size:<100mb" },
+    ],
+  },
+];
+
+function toggleChipToken(query: string, key: string, token: string): string {
+  const tokens = query.trim().split(/\s+/).filter(Boolean);
+  const wasActive = tokens.some((tok) => tok.toLowerCase() === token);
+  const rest = tokens.filter((tok) => !new RegExp(`^${key}:`, "i").test(tok));
+  return (wasActive ? rest : [...rest, token]).join(" ");
+}
+
+function SearchFilterChips() {
+  const searchQuery = useStore((s) => s.searchQuery);
+  const setSearchQuery = useStore((s) => s.setSearchQuery);
+  const tokens = searchQuery.trim().split(/\s+/).filter(Boolean).map((tok) => tok.toLowerCase());
+  return (
+    <div className="search-chips" role="group" aria-label="Search filters">
+      {FILTER_CHIP_GROUPS.map((group) => (
+        <span className="search-chip-group" key={group.key}>
+          <span className="search-chip-group-label" aria-hidden="true">{group.label}</span>
+          {group.chips.map((chip) => {
+            const active = tokens.includes(chip.token);
+            return (
+              <button
+                key={chip.token}
+                type="button"
+                className={`search-chip${active ? " is-active" : ""}`}
+                aria-pressed={active}
+                title={chip.token}
+                onClick={() => setSearchQuery(toggleChipToken(searchQuery, group.key, chip.token))}
+              >
+                {chip.label}
+              </button>
+            );
+          })}
+        </span>
+      ))}
+    </div>
+  );
+}
+
 export function TopBar() {
   const { t } = useTranslation();
   const searchQuery = useStore((s) => s.searchQuery);
@@ -100,32 +179,45 @@ export function TopBar() {
   const openAdd = useStore((s) => s.openAdd);
   const clipboardUrl = useStore((s) => s.clipboardUrl);
   const isMac = /Mac/i.test(navigator.platform);
+  const view = useStore((s) => s.view);
+  const [searchFocused, setSearchFocused] = useState(false);
 
   const trimmedQuery = searchQuery.trim();
   const querySaved = trimmedQuery !== "" && savedFilters.some((f) => f.query === trimmedQuery);
+  // Chips float under the search box (no topbar height change) while the
+  // search is focused or a query is active, so applied filters stay
+  // visible; only in the list views the query actually filters.
+  const chipsOpen = (view === "downloads" || view === "history") && (searchFocused || trimmedQuery !== "");
 
   return (
     <header className="topbar">
       {!isMac ? <MainMenu /> : null}
       <Wordmark />
-      <div className="search-wrap topbar-search">
-        <SearchIcon />
-        <input
-          id="topbar-search"
-          className="input"
-          type="search"
-          placeholder={t("toolbar.search_hint")}
-          aria-label={t("toolbar.search")}
-          title={t("toolbar.search_help")}
-          value={searchQuery}
-          onChange={(e) => setSearchQuery(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Escape") {
-              setSearchQuery("");
-              (e.target as HTMLInputElement).blur();
-            }
-          }}
-        />
+      <div
+        className="search-anchor topbar-search"
+        onFocus={() => setSearchFocused(true)}
+        onBlur={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setSearchFocused(false); }}
+      >
+        <div className="search-wrap">
+          <SearchIcon />
+          <input
+            id="topbar-search"
+            className="input"
+            type="search"
+            placeholder={t("toolbar.search_hint")}
+            aria-label={t("toolbar.search")}
+            title={t("toolbar.search_help")}
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                setSearchQuery("");
+                (e.target as HTMLInputElement).blur();
+              }
+            }}
+          />
+        </div>
+        {chipsOpen ? <SearchFilterChips /> : null}
       </div>
       {trimmedQuery !== "" && !querySaved ? (
         <Button

@@ -1,5 +1,5 @@
 import * as Tabs from "@radix-ui/react-tabs";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
 import { toast } from "sonner";
 import { clockTime, dateTime, formatBytes, formatEta, formatSpeed, hostOf, orDash } from "../lib/format";
 import { useStore } from "../lib/store";
@@ -9,7 +9,7 @@ import { plainError } from "../lib/plainError";
 import { errText, getTransport } from "../lib/transport";
 import type { RuleRow, ViewDownload } from "../lib/types";
 import { Button, IconButton } from "./Button";
-import { CopyIcon, FolderIcon, OpenIcon, PauseIcon, PlayIcon, RetryIcon, XIcon } from "./icons";
+import { ChevronDownIcon, CopyIcon, FolderIcon, OpenIcon, PauseIcon, PlayIcon, RetryIcon, XIcon } from "./icons";
 import { stateLabel } from "./RowMenu";
 import { SegmentLanes } from "./SegmentLanes";
 import { SpeedGraph } from "./SpeedGraph";
@@ -35,6 +35,49 @@ export function DlRow({ label, value, plain, error }: { label: string; value: st
   );
 }
 
+
+// P3: persisted panel width + collapsed sections. Width drives the
+// shell grid via the existing --details-w token (App untouched); the
+// shell--nodetails 0px column and the <=900px bottom sheet still win.
+const WIDTH_KEY = "getrix.detailsWidth";
+const COLLAPSED_KEY = "getrix.detailsCollapsed";
+const WIDTH_MIN = 280;
+const WIDTH_MAX = 560;
+const WIDTH_DEFAULT = 330;
+
+function clampWidth(w: number): number {
+  return Math.min(WIDTH_MAX, Math.max(WIDTH_MIN, Math.round(w)));
+}
+function loadWidth(): number {
+  try {
+    const raw = Number(localStorage.getItem(WIDTH_KEY));
+    return Number.isFinite(raw) && raw > 0 ? clampWidth(raw) : WIDTH_DEFAULT;
+  } catch { return WIDTH_DEFAULT; }
+}
+function loadCollapsed(): Record<string, boolean> {
+  try {
+    const parsed: unknown = JSON.parse(localStorage.getItem(COLLAPSED_KEY) ?? "{}");
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, boolean>) : {};
+  } catch { return {}; }
+}
+
+/** Collapsible overview section: hairline header button, chevron turns,
+ *  body unmounts when closed. State persists across downloads/sessions. */
+function DetailSection({ id, title, open, onToggle, children }: {
+  id: string; title: string; open: boolean; onToggle: (id: string) => void; children: ReactNode;
+}) {
+  return (
+    <section className="details-section" aria-label={title}>
+      <button type="button" className="details-section-head" aria-expanded={open}
+        aria-controls={`details-section-${id}`} onClick={() => onToggle(id)}>
+        <span>{title}</span>
+        <ChevronDownIcon width={14} height={14} className={open ? "details-chevron is-open" : "details-chevron"} />
+      </button>
+      {open ? <div id={`details-section-${id}`}>{children}</div> : null}
+    </section>
+  );
+}
+
 export function DetailsPanel({ download, onClose }: { download: ViewDownload; onClose: () => void }) {
   const allSegments = useStore((s) => s.segments);
   const segments = useMemo(() => allSegments.filter((segment) => segment.download_id === download.id), [allSegments, download.id]);
@@ -47,7 +90,60 @@ export function DetailsPanel({ download, onClose }: { download: ViewDownload; on
   const pause = useStore((s) => s.pause);
   const resume = useStore((s) => s.resume);
   const [tab, setTab] = useState("overview");
+  const [width, setWidth] = useState<number>(loadWidth);
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>(loadCollapsed);
+  const dragRef = useRef<{ startX: number; startW: number; lastW: number } | null>(null);
   const t = getTransport();
+
+  useEffect(() => {
+    document.documentElement.style.setProperty("--details-w", `${width}px`);
+  }, [width]);
+
+  const persistWidth = (w: number) => {
+    try { localStorage.setItem(WIDTH_KEY, String(clampWidth(w))); } catch { /* private mode */ }
+  };
+  const applyWidth = (w: number, persist: boolean) => {
+    const next = clampWidth(w);
+    setWidth(next);
+    if (persist) persistWidth(next);
+  };
+  const onHandlePointerDown = (e: PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    dragRef.current = { startX: e.clientX, startW: width, lastW: width };
+    e.currentTarget.setPointerCapture(e.pointerId);
+    e.preventDefault();
+  };
+  const onHandlePointerMove = (e: PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag) return;
+    // Panel sits on the right: dragging its left edge left widens it.
+    drag.lastW = clampWidth(drag.startW - (e.clientX - drag.startX));
+    applyWidth(drag.lastW, false);
+  };
+  const endDrag = () => {
+    if (!dragRef.current) return;
+    persistWidth(dragRef.current.lastW);
+    dragRef.current = null;
+  };
+  const onHandleKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    const step = e.shiftKey ? 48 : 16;
+    switch (e.key) {
+      case "ArrowLeft": e.preventDefault(); applyWidth(width + step, true); break;
+      case "ArrowRight": e.preventDefault(); applyWidth(width - step, true); break;
+      case "Home": e.preventDefault(); applyWidth(WIDTH_MIN, true); break;
+      case "End": e.preventDefault(); applyWidth(WIDTH_MAX, true); break;
+    }
+  };
+  const toggleSection = (id: string) => {
+    setCollapsed((prev) => {
+      const next = { ...prev, [id]: !prev[id] };
+      try { localStorage.setItem(COLLAPSED_KEY, JSON.stringify(next)); } catch { /* private mode */ }
+      return next;
+    });
+  };
+  const section = (id: string, title: string, children: ReactNode) => (
+    <DetailSection id={id} title={title} open={!collapsed[id]} onToggle={toggleSection}>{children}</DetailSection>
+  );
 
   const run = (fn: () => Promise<unknown>) => () => fn().catch((e) => { const p = plainError(e); toast.error(p.title, { description: p.detail }); });
 
@@ -81,6 +177,24 @@ export function DetailsPanel({ download, onClose }: { download: ViewDownload; on
 
   return (
     <aside className="details" aria-label="Download details">
+      <div
+        className="details-resize"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize details panel"
+        aria-valuemin={WIDTH_MIN}
+        aria-valuemax={WIDTH_MAX}
+        aria-valuenow={width}
+        aria-valuetext={`${width} pixels wide`}
+        tabIndex={0}
+        title="Drag to resize · double-click to reset"
+        onPointerDown={onHandlePointerDown}
+        onPointerMove={onHandlePointerMove}
+        onPointerUp={endDrag}
+        onPointerCancel={endDrag}
+        onKeyDown={onHandleKeyDown}
+        onDoubleClick={() => applyWidth(WIDTH_DEFAULT, true)}
+      />
       <div className="details-head">
         <div style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
           <div style={{ flex: 1, minWidth: 0 }}>
@@ -103,32 +217,44 @@ export function DetailsPanel({ download, onClose }: { download: ViewDownload; on
         </Tabs.List>
 
         <Tabs.Content value="overview" className="tabs-content">
-          <dl className="dl">
-            <div className="dl-row">
-              <dt>Status</dt>
-              <dd className="is-plain"><span className={`state-text ${download.state === "failed" ? "is-failed" : download.state === "completed" ? "is-completed" : ""}`}>{stateLabel(download)}</span></dd>
-            </div>
-            <DlRow label="Size" value={formatBytes(download.size)} />
-            <DlRow label="Received" value={`${formatBytes(download.downloaded)}${download.progress === null ? "" : ` (${Math.round(download.progress * 100)}%)`}`} />
-            {isActive ? <DlRow label="Speed" value={formatSpeed(download.speedBps)} /> : null}
-            {isActive ? <DlRow label="Time left" value={formatEta(download.etaSeconds)} /> : null}
-            <DlRow label="Configured connections" value={orDash(download.connections)} />
-            <DlRow label="Speed limit" value={download.speed_limit_bps == null ? "—" : download.speed_limit_bps > 0 ? formatSpeed(download.speed_limit_bps) : "None"} />
-            <DlRow label="Save path" value={orDash(download.save_path)} />
-            <DlRow label="URL" value={privateUrlSummary(download.url)} />
-            {download.final_url && download.final_url !== download.url ? <DlRow label="Final URL" value={privateUrlSummary(download.final_url)} /> : null}
-            <DlRow label="Queue" value={queueName} />
-            <DlRow label="Category" value={categoryName} />
-            <DlRow label="Priority" value={orDash(download.priority)} />
-            <DlRow label="Source" value={orDash(download.source)} />
-            <DlRow label="Added" value={dateTime(download.created_at)} />
-            {download.etag ? <DlRow label="ETag" value={download.etag} /> : null}
-            {download.checksum_expected ? <DlRow label="Expected checksum" value={download.checksum_expected} /> : null}
-            {download.checksum_actual ? <DlRow label="Actual checksum" value={download.checksum_actual} /> : null}
-            {download.state === "failed" && download.error ? (
-              <DlRow label="Error" value={`${plainError(download.error).title} — ${plainError(download.error).detail}`} error />
-            ) : null}
-          </dl>
+          {section("transfer", "Transfer", (
+            <dl className="dl">
+              <div className="dl-row">
+                <dt>Status</dt>
+                <dd className="is-plain"><span className={`state-text ${download.state === "failed" ? "is-failed" : download.state === "completed" ? "is-completed" : ""}`}>{stateLabel(download)}</span></dd>
+              </div>
+              <DlRow label="Size" value={formatBytes(download.size)} />
+              <DlRow label="Received" value={`${formatBytes(download.downloaded)}${download.progress === null ? "" : ` (${Math.round(download.progress * 100)}%)`}`} />
+              {isActive ? <DlRow label="Speed" value={formatSpeed(download.speedBps)} /> : null}
+              {isActive ? <DlRow label="Time left" value={formatEta(download.etaSeconds)} /> : null}
+              <DlRow label="Configured connections" value={orDash(download.connections)} />
+              <DlRow label="Speed limit" value={download.speed_limit_bps == null ? "—" : download.speed_limit_bps > 0 ? formatSpeed(download.speed_limit_bps) : "None"} />
+            </dl>
+          ))}
+          {section("location", "Location & source", (
+            <dl className="dl">
+              <DlRow label="Save path" value={orDash(download.save_path)} />
+              <DlRow label="URL" value={privateUrlSummary(download.url)} />
+              {download.final_url && download.final_url !== download.url ? <DlRow label="Final URL" value={privateUrlSummary(download.final_url)} /> : null}
+              <DlRow label="Queue" value={queueName} />
+              <DlRow label="Category" value={categoryName} />
+              <DlRow label="Priority" value={orDash(download.priority)} />
+              <DlRow label="Source" value={orDash(download.source)} />
+              <DlRow label="Added" value={dateTime(download.created_at)} />
+            </dl>
+          ))}
+          {download.etag || download.checksum_expected || download.checksum_actual || (download.state === "failed" && download.error)
+            ? section("integrity", "Integrity", (
+              <dl className="dl">
+                {download.etag ? <DlRow label="ETag" value={download.etag} /> : null}
+                {download.checksum_expected ? <DlRow label="Expected checksum" value={download.checksum_expected} /> : null}
+                {download.checksum_actual ? <DlRow label="Actual checksum" value={download.checksum_actual} /> : null}
+                {download.state === "failed" && download.error ? (
+                  <DlRow label="Error" value={`${plainError(download.error).title} — ${plainError(download.error).detail}`} error />
+                ) : null}
+              </dl>
+            ))
+            : null}
         </Tabs.Content>
 
         <Tabs.Content value="segments" className="tabs-content">

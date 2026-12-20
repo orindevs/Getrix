@@ -11,7 +11,7 @@ import { CommandPalette } from "./components/CommandPalette";
 import { DetailsPanel } from "./components/DetailsPanel";
 import { ConfirmDialog, ShortcutsDialog } from "./components/Dialogs";
 import { DownloadTable } from "./components/DownloadTable";
-import { EmptyState } from "./components/EmptyState";
+import { EmptyState, FilterEmptyState } from "./components/EmptyState";
 import { DownloadDetailView } from "./components/DownloadDetailView";
 import { MediaView } from "./components/MediaView";
 import { TorrentsView } from "./components/TorrentsView";
@@ -20,14 +20,14 @@ import { QueuesView, RulesView } from "./components/Views";
 import { SettingsView } from "./components/SettingsView";
 import { SchedulerView } from "./components/SchedulerView";
 import { Sidebar } from "./components/Sidebar";
-import { StatTrio, Toolbar, type SortKey } from "./components/StatsBar";
+import { StatToolbar, type SortKey } from "./components/StatsBar";
 import { StatusBar } from "./components/StatusBar";
 import { TopBar } from "./components/TopBar";
 import { Button } from "./components/Button";
 import { hostOf, parseSizeInput } from "./lib/format";
 import { resolveThemePref, useStore } from "./lib/store";
 import { errText, getTransport } from "./lib/transport";
-import type { SidebarFilter, ViewDownload } from "./lib/types";
+import type { SidebarFilter, ViewDownload, ViewName } from "./lib/types";
 
 // ---------- search query language (docs/04 §4.2) ----------
 interface ParsedQuery {
@@ -158,6 +158,23 @@ function isTypingTarget(e: KeyboardEvent): boolean {
   return t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable || Boolean(t.closest("[contenteditable]"));
 }
 
+// P9: g-then-key Go menu. Second key -> sidebar view (c = scheduler,
+// s = settings, so the two s-views stay unambiguous).
+const GO_TARGETS: Record<string, { view: ViewName; label: string }> = {
+  d: { view: "downloads", label: "Downloads" },
+  h: { view: "history", label: "History" },
+  m: { view: "media", label: "Media" },
+  t: { view: "torrents", label: "Torrents" },
+  q: { view: "queues", label: "Queues" },
+  r: { view: "rules", label: "Rules" },
+  c: { view: "scheduler", label: "Scheduler" },
+  s: { view: "settings", label: "Settings" },
+};
+
+// P8: sidebar order, so the view transition slides in the direction of
+// travel through the sidebar instead of always from the same side.
+const VIEW_ORDER: ViewName[] = ["downloads", "history", "media", "torrents", "queues", "rules", "scheduler", "settings"];
+
 // Media job states that still occupy the pipeline (mirrors MediaView).
 const MEDIA_ACTIVE_STATES = new Set([
   "queued",
@@ -184,7 +201,6 @@ export default function App() {
   const ready = useStore((s) => s.ready);
   const theme = useStore((s) => s.theme);
   const setView = useStore((s) => s.setView);
-  const setSearchQuery = useStore((s) => s.setSearchQuery);
   const askConfirm = useStore((s) => s.askConfirm);
   const mediaJobs = useStore((s) => s.mediaJobs);
   const refreshMediaJobs = useStore((s) => s.refreshMediaJobs);
@@ -204,6 +220,25 @@ export default function App() {
   const [dragOver, setDragOver] = useState(false);
   const dragCount = useRef(0);
   const orderedIdsRef = useRef<string[]>([]);
+  // P9: pending "g" prefix for the Go menu (ref for the key handler,
+  // state for the hint strip, timer so a stray g never lingers).
+  const [goPending, setGoPending] = useState(false);
+  const goPendingRef = useRef(false);
+  const goTimerRef = useRef<number | undefined>(undefined);
+  // P8: current pane + slide direction (direction of travel through
+  // the sidebar; detail opens forward, closes back). Adjusted during
+  // render when the pane changes so the animation class stays stable
+  // across the frequent download-snapshot re-renders.
+  const paneKey = detailId ? `detail:${detailId}` : view;
+  const [pane, setPane] = useState<{ key: string; dir: 1 | -1 }>({ key: paneKey, dir: 1 });
+  if (pane.key !== paneKey) {
+    const dir: 1 | -1 = detailId
+      ? 1
+      : pane.key.startsWith("detail:")
+        ? -1
+        : VIEW_ORDER.indexOf(view) >= VIEW_ORDER.indexOf(pane.key as ViewName) ? 1 : -1;
+    setPane({ key: paneKey, dir });
+  }
 
   useEffect(() => {
     void init();
@@ -379,6 +414,14 @@ export default function App() {
     orderedIdsRef.current = items.map((i) => i.id);
   }, [items]);
 
+  // A pending g prefix never survives a view change (click or key).
+  useEffect(() => {
+    goPendingRef.current = false;
+    setGoPending(false);
+    window.clearTimeout(goTimerRef.current);
+  }, [view, detailId]);
+
+
   const selected = selectedId ? downloads.find((d) => d.id === selectedId) : undefined;
   const showDetails = detailsOpen && Boolean(selected) && (view === "downloads" || view === "history");
 
@@ -410,6 +453,50 @@ export default function App() {
 
   // ---------- keyboard shortcuts (docs/04 §4.3) ----------
   useEffect(() => {
+    // P9 helpers: Go-menu prefix state and j/k row movement. Row
+    // movement mirrors DownloadTable's arrow keys (same visible order,
+    // clamped, scrolls the virtualized list) without editing that file.
+    const setGo = (on: boolean) => {
+      goPendingRef.current = on;
+      setGoPending(on);
+      window.clearTimeout(goTimerRef.current);
+      if (on) {
+        goTimerRef.current = window.setTimeout(() => {
+          goPendingRef.current = false;
+          setGoPending(false);
+        }, 1500);
+      }
+    };
+    const moveRow = (delta: 1 | -1) => {
+      const ids = orderedIdsRef.current;
+      if (ids.length === 0) return;
+      const s = useStore.getState();
+      const cur = s.selectedId ? ids.indexOf(s.selectedId) : -1;
+      const next = cur < 0
+        ? (delta > 0 ? 0 : ids.length - 1)
+        : Math.min(ids.length - 1, Math.max(0, cur + delta));
+      const id = ids[next];
+      if (!id) return;
+      s.setSelected(id);
+      window.requestAnimationFrame(() => {
+        const scroller = document.querySelector<HTMLElement>(".table-scroll");
+        const row = scroller?.querySelector<HTMLElement>(".drow.is-selected");
+        if (row) {
+          row.scrollIntoView({ block: "nearest" });
+        } else if (scroller) {
+          // Target row is outside the virtual window: jump the scroller
+          // to its slot (total height / row count = row height), then
+          // settle on the freshly rendered row.
+          const inner = scroller.firstElementChild as HTMLElement | null;
+          const rowH = inner && ids.length > 0 ? inner.scrollHeight / ids.length : 0;
+          if (rowH > 0) scroller.scrollTop = Math.max(0, next * rowH - scroller.clientHeight / 2);
+          window.requestAnimationFrame(() => {
+            scroller.querySelector<HTMLElement>(".drow.is-selected")?.scrollIntoView({ block: "nearest" });
+          });
+        }
+      });
+    };
+
     const onKey = (e: KeyboardEvent) => {
       if (shortcutBlocked(e)) return;
       const s = useStore.getState();
@@ -424,6 +511,25 @@ export default function App() {
         return;
       }
       if (s.paletteOpen) return;
+
+      // P9: second key of the g-then-key Go menu. Plain keys are
+      // swallowed (matched or not, Escape cancels) so a stray g can
+      // never fall through into Delete/Space/etc.; modified keys
+      // cancel the prefix and keep their normal meaning.
+      if (goPendingRef.current) {
+        if (mod || e.altKey || isTypingTarget(e)) {
+          setGo(false);
+        } else {
+          e.preventDefault();
+          setGo(false);
+          const target = GO_TARGETS[e.key.toLowerCase()];
+          if (target) {
+            if (target.view === "downloads") s.setSidebarFilter({ kind: "all" });
+            s.setView(target.view);
+          }
+          return;
+        }
+      }
 
       // Undo last list-only removal (docs/04 §4.3 Ctrl+Z / Cmd+Z).
       if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "z" && !isTypingTarget(e)) {
@@ -474,6 +580,29 @@ export default function App() {
       if (e.altKey && e.key === "ArrowLeft") { e.preventDefault(); window.history.back(); return; }
       if (e.altKey && e.key === "ArrowRight") { e.preventDefault(); window.history.forward(); return; }
 
+      // P9: vim-style keys (plain, unmodified, never while typing —
+      // the isTypingTarget guard above already returned).
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+        const inList = !s.detailId && (s.view === "downloads" || s.view === "history");
+        if (e.key === "g") {
+          e.preventDefault();
+          setGo(true);
+          return;
+        }
+        if (inList && (e.key === "j" || e.key === "k")) {
+          e.preventDefault();
+          moveRow(e.key === "j" ? 1 : -1);
+          return;
+        }
+        if (inList && e.key === "e" && s.selectedId) {
+          // e = details: open the full detail view for the selected row
+          // (Ctrl+I still toggles the side details panel).
+          e.preventDefault();
+          s.openDownload(s.selectedId);
+          return;
+        }
+      }
+
       const target = e.target as HTMLElement | null;
       const inTable = Boolean(target?.closest(".table-scroll"));
       const sel = s.selectedId ? s.downloads.find((d) => d.id === s.selectedId) : undefined;
@@ -500,7 +629,10 @@ export default function App() {
       }
     };
     window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      window.clearTimeout(goTimerRef.current);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -612,25 +744,22 @@ export default function App() {
 
   const incompleteDownloads = total > downloads.length;
   const staleDownloads = snapshotUnavailable || snapshotListenerFailed;
+  // P5: every empty branch is illustrated with a primary CTA — All
+  // keeps the P0 drop-zone EmptyState, other filters/history/search/
+  // stale get FilterEmptyState keyed to the active filter.
   const emptyState = (() => {
     if (incompleteDownloads || staleDownloads) {
       return (
-        <div className="empty-state">
-          <div className="es-title">No matches in the loaded data</div>
-          <p className="es-text">{staleDownloads ? "Download updates are unavailable, so this result may be out of date." : "Only part of the download list is loaded; other matches may exist."}</p>
-          {searchQuery ? <div className="es-actions"><Button onClick={() => setSearchQuery("")}>Clear search</Button></div> : null}
-        </div>
+        <FilterEmptyState
+          variant="stale"
+          staleText={staleDownloads ? "Download updates are unavailable, so this result may be out of date." : "Only part of the download list is loaded; other matches may exist."}
+        />
       );
     }
     if (view === "history" && !searchQuery) {
       const noneCompleted = !incompleteDownloads && !staleDownloads && downloads.length === 0;
       if (noneCompleted || items.length === 0) {
-        return (
-          <div className="empty-state">
-            <div className="es-title">No history yet</div>
-            <p className="es-text">Completed, failed, and cancelled downloads will appear here.</p>
-          </div>
-        );
+        return <FilterEmptyState variant="history" />;
       }
     }
     if (view !== "history" && downloads.length === 0 && !searchQuery) {
@@ -639,23 +768,9 @@ export default function App() {
       return <EmptyState />;
     }
     if (searchQuery) {
-      return (
-        <div className="empty-state">
-          <div className="es-title">Nothing matches this search</div>
-          <p className="es-text">Try different terms, or search finished downloads in History.</p>
-          <div className="es-actions">
-            <Button variant="primary" onClick={() => setSearchQuery("")}>Clear search</Button>
-            {view !== "history" ? <Button onClick={() => setView("history")}>Search history instead</Button> : null}
-          </div>
-        </div>
-      );
+      return <FilterEmptyState variant="search" />;
     }
-    return (
-      <div className="empty-state">
-        <div className="es-title">No downloads here yet</div>
-        <p className="es-text">Items matching this filter will appear here.</p>
-      </div>
-    );
+    return <FilterEmptyState variant="filter" />;
   })();
 
   const tableArea = (
@@ -727,8 +842,7 @@ export default function App() {
     default:
       mainContent = (
         <>
-          <StatTrio />
-          <Toolbar sort={sortKey} sortDir={sortDir} onSort={onSort} onRemove={() => removeSelection(false)} />
+          <StatToolbar sort={sortKey} sortDir={sortDir} onSort={onSort} onRemove={() => removeSelection(false)} />
           {tableArea}
         </>
       );
@@ -743,7 +857,14 @@ export default function App() {
           <Banners />
         </div>
         <Sidebar />
-        <div className="maincol">{mainContent}</div>
+        <div className="maincol">
+          {/* P8: keyed pane so switching sidebar views (or opening a
+              detail) slides/fades the new view in; reduced-motion and
+              the Motion setting disable it in CSS. */}
+          <div key={paneKey} className={`view-pane${pane.dir < 0 ? " view-pane--back" : ""}`}>
+            {mainContent}
+          </div>
+        </div>
         {showDetails && selected ? (
           <DetailsPanel download={selected} onClose={() => setDetailsOpen(false)} />
         ) : null}
@@ -752,6 +873,16 @@ export default function App() {
       {dragOver ? (
         <div className="drop-overlay" aria-hidden="true">
           <span className="drop-label">Drop links or .torrent files to add them</span>
+        </div>
+      ) : null}
+      {goPending ? (
+        <div className="go-hint" role="status" aria-label="Go to: press d downloads, h history, m media, t torrents, q queues, r rules, c scheduler, s settings, Escape to cancel">
+          <span className="go-hint-title">Go</span>
+          {Object.entries(GO_TARGETS).map(([key, target]) => (
+            <span className="go-hint-item" key={key}>
+              <span className="kbd">{key}</span> {target.label}
+            </span>
+          ))}
         </div>
       ) : null}
       <AddDownloadDialog />

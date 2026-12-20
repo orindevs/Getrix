@@ -8,6 +8,8 @@ import { useStore } from "../lib/store";
 import type { ComponentInfo, MediaJob, MediaProbeInfo, ViewDownload } from "../lib/types";
 import { Button } from "./Button";
 import { FormatPicker, type PickerChoice } from "./FormatPicker";
+import { FileTypeIcon, fileKind } from "./FileTypeIcon";
+import { EmptyIllustration } from "./EmptyState";
 import { useTranslation } from "react-i18next";
 
 const STAGE_LABELS: Record<string, string> = {
@@ -75,6 +77,7 @@ export function MediaView() {
   // so a fast failure looked exactly like "nothing happened".
   const [probeError, setProbeError] = useState<{ title: string; detail: string } | null>(null);
   const probeSequence = useRef(0);
+  const urlInputRef = useRef<HTMLInputElement>(null);
   const [picker, setPicker] = useState<{ url: string; probe: MediaProbeInfo } | null>(null);
   const [components, setComponents] = useState<ComponentInfo[] | null>(null);
   const [componentLoading, setComponentLoading] = useState(true);
@@ -289,6 +292,7 @@ export function MediaView() {
 
       <div style={{ display: "flex", gap: 8, padding: "0 24px 16px" }}>
         <input
+          ref={urlInputRef}
           className="input mono"
           style={{ flex: 1 }}
           placeholder={t("media.paste_link")}
@@ -400,9 +404,14 @@ export function MediaView() {
       ) : null}
       {mediaJobsStatus === "unavailable" ? <div className="setup-card" role="status"><div style={{ flex: 1 }}>Media jobs are unavailable. Previously loaded jobs, if any, may be out of date; retrying automatically.</div><Button size="sm" onClick={() => void refreshMediaJobs()}>{t("common.retry")}</Button></div> : null}
       {mediaJobs.length === 0 ? (mediaJobsStatus === "ready" ? (
-        <p className="muted-note" style={{ padding: "0 24px" }}>
-          No media jobs reported for this session.
-        </p>
+        <div className="empty-state empty-state--filter">
+          <EmptyIllustration variant="media" />
+          <div className="es-title">No media jobs yet</div>
+          <p className="es-text">Paste a video or audio page link and Getrix will fetch its formats.</p>
+          <div className="es-actions">
+            <Button variant="primary" onClick={() => { urlInputRef.current?.scrollIntoView({ block: "center" }); urlInputRef.current?.focus(); }}>Paste a media link</Button>
+          </div>
+        </div>
       ) : null) : (
         <div aria-label={t("media.downloads")}>
           {mediaJobs.map((job) => (
@@ -443,10 +452,11 @@ export function MediaView() {
           ) : null}
           <ul className="local-media-list">
             {localMedia.map((d) => (
-              <li key={d.id} className="media-row">
-                <div className="media-row-main">
-                  <div className="media-row-title" title={previewPath(d)}>{d.filename}</div>
-                  <div className="media-row-sub">{formatBytes(d.size)}{d.save_path ? ` · ${d.save_path}` : ""}</div>
+              <li key={d.id} className="media-row job-card">
+                <FileTypeIcon name={d.filename} />
+                <div className="media-row-main name-stack">
+                  <div className="name-line"><span className="name" title={previewPath(d)}>{d.filename}</span></div>
+                  <div className="sub-line"><span className="sub-text">Completed · {formatBytes(d.size)}{d.save_path ? ` · ${d.save_path}` : ""}</span></div>
                 </div>
                 <Button size="sm" variant="primary" onClick={() => setPlaying(d)}>Play</Button>
               </li>
@@ -514,25 +524,30 @@ function MediaJobRow({ job, stale, onChanged }: { job: MediaJob; stale: boolean;
     }
   };
 
+  const tileKind = fileKind(job.final_path ?? job.progress.filename ?? title);
   return (
-    <div className="media-row">
-      <div className="media-row-main">
-        <div className="media-row-title" title={job.final_path ?? job.url}>{title}</div>
-        <div className="media-row-sub">
-          {stage}
-          {progressText ? ` · ${progressText}` : ""}
-          {job.state === "done" && job.final_path ? ` · ${job.final_path}` : ""}
+    <div className="media-row job-card">
+      <FileTypeIcon name={job.final_path ?? job.progress.filename ?? title} kind={tileKind === "file" ? "video" : tileKind} />
+      <div className="media-row-main name-stack">
+        <div className="name-line"><span className="name" title={job.final_path ?? job.url}>{title}</span></div>
+        <div className="sub-line">
+          <span className={`sub-text ${job.state === "failed" ? "is-error" : ""}`}>
+            {stage}
+            {progressText ? ` · ${progressText}` : ""}
+            {pct !== null && job.state !== "done" ? ` · ${pct}%` : ""}
+            {job.state === "done" && job.final_path ? ` · ${job.final_path}` : ""}
+          </span>
         </div>
         {pct !== null && job.state !== "done" ? (
           <div
-            className="media-progress"
+            className="progress row-progress"
             role="progressbar"
             aria-valuenow={Math.round(pct)}
             aria-valuemin={0}
             aria-valuemax={100}
             aria-label={`Progress: ${title}`}
           >
-            <div className="media-progress-fill" style={{ transform: `scaleX(${pct / 100})` }} />
+            <div className={`progress-fill ${job.state === "paused" ? "is-paused" : job.state === "failed" ? "is-failed" : ""}`} style={{ transform: `scaleX(${pct / 100})` }} />
           </div>
         ) : null}
         {job.state === "failed" && job.error_message ? (

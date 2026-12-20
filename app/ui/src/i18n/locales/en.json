@@ -219,6 +219,9 @@
     "toggle_mode": "Toggle Simple / Advanced",
     "select_all": "Select all",
     "navigate": "Navigate list",
+    "navigate_vim": "Next / previous download",
+    "open_details_key": "Open details for selected",
+    "go_menu": "Go to view (downloads/history/media/torrents/queues/rules/scheduler/settings)",
     "back_forward": "Back / forward",
     "this_sheet": "This sheet",
     "undo_remove": "Undo last list removal"

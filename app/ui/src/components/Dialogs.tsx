@@ -76,6 +76,9 @@ const SHORTCUT_KEYS: [string, string][] = [
   ["shortcuts.settings", "Ctrl+,"],
   ["shortcuts.select_all", "Ctrl+A"],
   ["shortcuts.navigate", "↑ ↓ PgUp PgDn Home End"],
+  ["shortcuts.navigate_vim", "j / k"],
+  ["shortcuts.open_details_key", "e"],
+  ["shortcuts.go_menu", "g then d / h / m / t / q / r / c / s"],
   ["shortcuts.back_forward", "Alt+← / Alt+→"],
   ["shortcuts.this_sheet", "?"],
 ];

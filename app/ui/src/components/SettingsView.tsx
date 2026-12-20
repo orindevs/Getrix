@@ -29,6 +29,101 @@ const SECTIONS = [
 
 type SectionId = (typeof SECTIONS)[number]["id"];
 
+/* P4: cross-section settings search index. Labels must match the SetRow
+   labels (or their `search` prop) so picking a result filters the target
+   section down to that row; keywords catch synonyms users actually type. */
+const SETTINGS_INDEX: Record<SectionId, { label: string; keywords?: string }[]> = {
+  general: [
+    { label: "Start on login", keywords: "autostart startup boot" },
+    { label: "Watch clipboard for links", keywords: "clipboard copy paste url" },
+    { label: "Auto-resume after restart", keywords: "resume interrupted restart" },
+    { label: "On complete", keywords: "finished done notify" },
+  ],
+  downloads: [
+    { label: "Default save folder", keywords: "directory path location browse" },
+    { label: "Extract ZIP files automatically", keywords: "unzip archive extract" },
+    { label: "Keep history", keywords: "retention days delete old" },
+    { label: "Max parallel downloads", keywords: "concurrent simultaneous queue" },
+    { label: "Default connections", keywords: "segments parallel threads" },
+    { label: "When all downloads finish", keywords: "shutdown sleep close done" },
+    { label: "Categories", keywords: "folders organise organize file type" },
+    { label: "Global direct download limit", keywords: "speed bandwidth throttle cap rate" },
+    { label: "Loopback API", keywords: "local api token cli" },
+    { label: "Phone dashboard", keywords: "remote mobile qr status page" },
+    { label: "Dashboard URL", keywords: "remote phone link token" },
+    { label: "Proxies", keywords: "proxy socks http" },
+    { label: "Component status", keywords: "yt-dlp ffmpeg deno media tools video" },
+    { label: "Check for updates", keywords: "yt-dlp ffmpeg deno media tools component" },
+  ],
+  torrents: [
+    { label: "Listening port", keywords: "torrent port inbound" },
+    { label: "DHT", keywords: "torrent peers discovery" },
+    { label: "Global download limit", keywords: "torrent speed bandwidth throttle" },
+    { label: "Per-torrent upload and download limits", keywords: "torrent speed upload seed" },
+  ],
+  appearance: [
+    { label: "Theme", keywords: "dark light system colour color appearance" },
+    { label: "Interface mode", keywords: "simple advanced" },
+    { label: "Motion", keywords: "animation reduced off transitions" },
+    { label: "Language", keywords: "locale translation i18n" },
+    { label: "Density", keywords: "compact comfortable row height" },
+    { label: "Accent color", keywords: "accent colour color preset swatch amber blue green purple rose teal" },
+  ],
+  notifications: [
+    { label: "Native notifications", keywords: "system alerts notify" },
+    { label: "In-app toasts", keywords: "toast popup notices" },
+    { label: "Completion sound", keywords: "audio chime beep" },
+  ],
+  browsers: [
+    { label: "Google Chrome", keywords: "browser extension" },
+    { label: "Mozilla Firefox", keywords: "browser extension" },
+    { label: "Brave", keywords: "browser extension" },
+    { label: "Vivaldi", keywords: "browser extension" },
+    { label: "Microsoft Edge", keywords: "browser extension" },
+    { label: "Opera", keywords: "browser extension" },
+    { label: "Chromium", keywords: "browser extension" },
+    { label: "Native bridge", keywords: "native messaging host extension" },
+    { label: "Extension connection", keywords: "heartbeat connected browser" },
+    { label: "Manifest status", keywords: "native messaging registration" },
+    { label: "Repair browser integration", keywords: "fix manifests register" },
+    { label: "Safari", keywords: "browser extension apple" },
+    { label: "Install extension", keywords: "browser addon load unpacked" },
+  ],
+  advanced: [
+    { label: "Keyboard shortcuts", keywords: "hotkeys keys palette" },
+    { label: "Developer options", keywords: "debug technical paths errors" },
+    { label: "Data folder", keywords: "database logs location path" },
+    { label: "Database", keywords: "sqlite backup restore" },
+    { label: "Safe mode", keywords: "troubleshooting recovery startup" },
+    { label: "Setup guide", keywords: "onboarding welcome wizard rerun" },
+    { label: "FTP retrieval", keywords: "ftp anonymous" },
+    { label: "Site capture", keywords: "archive webpage snapshot" },
+    { label: "Offline capture export", keywords: "archive export html" },
+    { label: "Export diagnostics", keywords: "support debug report json" },
+  ],
+  about: [
+    { label: "Version", keywords: "build release" },
+    { label: "Platform", keywords: "os operating system" },
+    { label: "License", keywords: "mit licence legal" },
+    { label: "Copyright", keywords: "legal about" },
+    { label: "Updates", keywords: "upgrade new version installer" },
+  ],
+};
+
+function settingsMatches(q: string): { section: SectionId; label: string }[] {
+  const needle = q.trim().toLowerCase();
+  if (!needle) return [];
+  const out: { section: SectionId; label: string }[] = [];
+  for (const sec of SECTIONS) {
+    for (const entry of SETTINGS_INDEX[sec.id]) {
+      if (`${sec.label} ${entry.label} ${entry.keywords ?? ""}`.toLowerCase().includes(needle)) {
+        out.push({ section: sec.id, label: entry.label });
+      }
+    }
+  }
+  return out;
+}
+
 function useSaved() {
   const [show, setShow] = useState(false);
   const flash = useCallback(() => {
@@ -162,29 +257,135 @@ export function SettingsView() {
   const section = (rawSection === "media" ? "downloads" : rawSection) as SectionId;
   const setView = useStore((s) => s.setView);
   const [q, setQ] = useState("");
+  // After picking a search result we keep q (so the row stays filtered
+  // into view) but show the section instead of the results list.
+  const [showResults, setShowResults] = useState(false);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const navRef = useRef<HTMLElement>(null);
+  const resultsRef = useRef<HTMLDivElement>(null);
+
+  const needle = q.trim().toLowerCase();
+  const matches = settingsMatches(q);
+  const countFor = (id: SectionId) => matches.filter((m) => m.section === id).length;
+  const visibleSections = needle
+    ? SECTIONS.filter((sec) => countFor(sec.id) > 0 || sec.id === section)
+    : SECTIONS;
+  const searching = Boolean(needle) && showResults;
+
+  const pick = (target: SectionId, label: string) => {
+    setView("settings", target);
+    setQ(label);
+    setShowResults(false);
+  };
+  const clearSearch = () => { setQ(""); setShowResults(false); };
+
+  // Roving focus in the nav: ArrowUp/Down, Home/End (buttons stay in the
+  // tab order too, so plain Tab still works).
+  const onNavKeyDown = (e: React.KeyboardEvent) => {
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
+    const items = Array.from(navRef.current?.querySelectorAll<HTMLButtonElement>("button") ?? []);
+    const idx = items.indexOf(document.activeElement as HTMLButtonElement);
+    if (idx < 0 || items.length === 0) return;
+    e.preventDefault();
+    const next = e.key === "Home" ? 0
+      : e.key === "End" ? items.length - 1
+      : (idx + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
+    items[next]?.focus();
+  };
+  const onResultsKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    const items = Array.from(resultsRef.current?.querySelectorAll<HTMLButtonElement>("button[data-result]") ?? []);
+    const idx = items.indexOf(document.activeElement as HTMLButtonElement);
+    if (idx < 0 || items.length === 0) return;
+    e.preventDefault();
+    items[(idx + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length]?.focus();
+  };
 
   return (
     <div className="settings-view">
-      <nav className="settings-nav" aria-label="Settings sections">
-        {SECTIONS.map((s) => (
+      <nav className="settings-nav" aria-label="Settings sections" ref={navRef} onKeyDown={onNavKeyDown}>
+        {visibleSections.map((sec) => (
           <button
-            key={s.id}
+            key={sec.id}
             type="button"
-            className={`side-item press ${section === s.id ? "is-selected" : ""}`}
-            aria-current={section === s.id ? "page" : undefined}
-            onClick={() => setView("settings", s.id)}
+            className={`side-item press ${section === sec.id ? "is-selected" : ""}`}
+            aria-current={section === sec.id ? "page" : undefined}
+            onClick={() => { setView("settings", sec.id); setShowResults(false); }}
           >
-            {section === s.id ? <span className="side-square" aria-hidden="true" /> : null}
-            <span className="side-label">{s.label}</span>
+            {section === sec.id ? <span className="side-square" aria-hidden="true" /> : null}
+            <span className="side-label">{sec.label}</span>
+            {needle ? <span className="side-count" aria-label={`${countFor(sec.id)} matching settings`}>{countFor(sec.id)}</span> : null}
           </button>
         ))}
+        {needle && visibleSections.length === 0 ? (
+          <p className="settings-nav-empty">No sections match.</p>
+        ) : null}
       </nav>
       <div className="settings-content" key={section}>
-        <div className="search-wrap" style={{ maxWidth: 360, marginBottom: 16 }}>
+        <div className="search-wrap settings-search">
           <SearchIcon />
-          <input className="input" placeholder="Search settings" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Search settings" />
+          <input
+            ref={searchRef}
+            className="input"
+            type="search"
+            placeholder="Search all settings"
+            value={q}
+            aria-label="Search all settings"
+            onChange={(e) => { setQ(e.target.value); setShowResults(true); }}
+            onFocus={() => { if (needle) setShowResults(true); }}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") { e.preventDefault(); clearSearch(); }
+              else if (e.key === "ArrowDown" && matches.length > 0) {
+                e.preventDefault();
+                setShowResults(true);
+                window.requestAnimationFrame(() =>
+                  resultsRef.current?.querySelector<HTMLButtonElement>("button[data-result]")?.focus());
+              } else if (e.key === "Enter" && matches.length > 0) {
+                e.preventDefault();
+                const first = matches[0]; if (first) pick(first.section, first.label);
+              }
+            }}
+          />
+          {q ? (
+            <button type="button" className="settings-search-clear" aria-label="Clear settings search"
+              onClick={() => { clearSearch(); searchRef.current?.focus(); }}>×</button>
+          ) : null}
         </div>
-        <SectionBody section={section} q={q} />
+        <p className="settings-search-status" role="status" aria-live="polite">
+          {searching
+            ? matches.length === 0
+              ? `No settings match “${q.trim()}”.`
+              : `${matches.length} matching setting${matches.length === 1 ? "" : "s"} in ${new Set(matches.map((m) => m.section)).size} section${new Set(matches.map((m) => m.section)).size === 1 ? "" : "s"}. Press Enter for the first, or ArrowDown to browse.`
+            : needle
+              ? `Showing matches for “${q.trim()}” in this section.`
+              : ""}
+        </p>
+        {searching ? (
+          matches.length === 0 ? (
+            <div className="settings-no-results">
+              <p>No settings match “{q.trim()}”.</p>
+              <Button size="sm" onClick={() => { clearSearch(); searchRef.current?.focus(); }}>Clear search</Button>
+            </div>
+          ) : (
+            <div ref={resultsRef} onKeyDown={onResultsKeyDown}>
+              {SECTIONS.filter((sec) => countFor(sec.id) > 0).map((sec) => (
+                <div key={sec.id} className="settings-result-group">
+                  <h2 className="settings-result-head">{sec.label}</h2>
+                  {matches.filter((m) => m.section === sec.id).map((m) => (
+                    <button key={`${m.section}-${m.label}`} type="button" data-result
+                      className="settings-result press"
+                      onClick={() => pick(m.section, m.label)}>
+                      <span>{m.label}</span>
+                      <span className="settings-result-section">{sec.label}</span>
+                    </button>
+                  ))}
+                </div>
+              ))}
+            </div>
+          )
+        ) : (
+          <SectionBody section={section} q={q} />
+        )}
       </div>
     </div>
   );
@@ -557,14 +758,77 @@ function TorrentSettingsSection({ q }: { q: string }) {
   </>;
 }
 
+/* P12: swatches mirror tokens.css (dark + light variants) so the preview
+   card shows the colour the preset will actually use in the current theme. */
 const ACCENT_PRESETS = [
-  { id: "default", label: "Amber", swatch: "oklch(72% 0.17 45)" },
-  { id: "blue", label: "Blue", swatch: "oklch(68% 0.14 255)" },
-  { id: "green", label: "Green", swatch: "oklch(70% 0.15 150)" },
-  { id: "purple", label: "Purple", swatch: "oklch(70% 0.14 300)" },
-  { id: "rose", label: "Rose", swatch: "oklch(70% 0.15 15)" },
-  { id: "teal", label: "Teal", swatch: "oklch(70% 0.12 190)" },
+  { id: "default", label: "Amber", swatch: "oklch(72% 0.17 45)", swatchLight: "oklch(52% 0.17 45)" },
+  { id: "blue", label: "Blue", swatch: "oklch(68% 0.14 255)", swatchLight: "oklch(50% 0.17 255)" },
+  { id: "green", label: "Green", swatch: "oklch(70% 0.15 150)", swatchLight: "oklch(48% 0.15 150)" },
+  { id: "purple", label: "Purple", swatch: "oklch(70% 0.14 300)", swatchLight: "oklch(51% 0.16 300)" },
+  { id: "rose", label: "Rose", swatch: "oklch(70% 0.15 15)", swatchLight: "oklch(51% 0.18 15)" },
+  { id: "teal", label: "Teal", swatch: "oklch(70% 0.12 190)", swatchLight: "oklch(48% 0.13 190)" },
 ] as const;
+
+function applyAccentPreview(id: string) {
+  if (id && id !== "default") document.documentElement.dataset["accent"] = id;
+  else delete document.documentElement.dataset["accent"];
+}
+
+/* Live preview: hovering or keyboard-focusing a swatch applies that accent
+   to the whole app immediately; leaving restores the saved accent. Click /
+   Enter / Space commits through the store (persisted). */
+function AccentPicker({ accent, onPick }: { accent: string; onPick: (id: string) => void }) {
+  const [preview, setPreview] = useState<string | null>(null);
+  const accentRef = useRef(accent);
+  accentRef.current = accent;
+  const isLight = document.documentElement.dataset["theme"] === "light";
+  const endPreview = useCallback(() => {
+    setPreview(null);
+    applyAccentPreview(accentRef.current);
+  }, []);
+  // Never leave a hovered-but-uncommitted accent behind on unmount.
+  useEffect(() => () => applyAccentPreview(accentRef.current), []);
+  const shown = preview ?? accent;
+  return (
+    <div>
+      <div className="accent-swatches" role="radiogroup" aria-label="Accent color"
+        onMouseLeave={endPreview}>
+        {ACCENT_PRESETS.map((preset) => {
+          const selected = accent === preset.id;
+          const color = isLight ? preset.swatchLight : preset.swatch;
+          return (
+            <button
+              key={preset.id}
+              type="button"
+              role="radio"
+              aria-checked={selected}
+              aria-label={`${preset.label} accent${selected ? " (selected)" : ""}`}
+              className={`accent-swatch press ${selected ? "is-selected" : ""} ${preview === preset.id ? "is-previewing" : ""}`}
+              onMouseEnter={() => { setPreview(preset.id); applyAccentPreview(preset.id); }}
+              onFocus={() => { setPreview(preset.id); applyAccentPreview(preset.id); }}
+              onBlur={endPreview}
+              onClick={() => { onPick(preset.id); setPreview(null); }}
+            >
+              <span className="accent-swatch-preview" aria-hidden="true" style={{ background: color }}>
+                <span className="accent-swatch-bar" />
+                <span className="accent-swatch-dot" />
+              </span>
+              <span className="accent-swatch-label">
+                {preset.label}
+                {selected ? <span className="accent-swatch-check" aria-hidden="true">✓</span> : null}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+      <p className="accent-preview-note" role="status" aria-live="polite">
+        {preview && preview !== accent
+          ? `Previewing ${ACCENT_PRESETS.find((x) => x.id === preview)?.label} — click to keep it, move away to restore ${ACCENT_PRESETS.find((x) => x.id === accent)?.label ?? "Amber"}.`
+          : `${ACCENT_PRESETS.find((x) => x.id === shown)?.label ?? "Amber"} selected. Hover or focus a swatch to preview it live.`}
+      </p>
+    </div>
+  );
+}
 
 function AppearanceSection({ q }: { q: string }) {
   const { show, flash } = useSaved();
@@ -584,7 +848,7 @@ function AppearanceSection({ q }: { q: string }) {
   return (
     <>
       <SectionHead title="Appearance" sub="Theme, interface density, and motion." saved={show} />
-      <SetRow label={t("settings.theme")} desc={t("settings.theme_desc")} q={q}>
+      <SetRow label={t("settings.theme")} desc={t("settings.theme_desc")} q={q} search="Theme dark light system">
         <RSelect label={t("settings.theme")} value={theme} onChange={(v) => { void setTheme(v as ThemePref).then(flash).catch((e) => toast.error(errText(e))); }}
           options={[
             { value: "system", label: t("settings.theme_system") },
@@ -600,7 +864,7 @@ function AppearanceSection({ q }: { q: string }) {
         <RSelect label="Motion" value={motion} onChange={(v) => { void setMotion(v as MotionPref).then(flash).catch((e) => toast.error(errText(e))); }}
           options={[{ value: "full", label: "Full" }, { value: "reduced", label: "Reduced" }, { value: "off", label: "Off" }]} />
       </SetRow>
-      <SetRow label={t("settings.language")} desc={t("settings.language_desc")} q={q}>
+      <SetRow label={t("settings.language")} desc={t("settings.language_desc")} q={q} search="Language locale">
         <select
           className="input"
           aria-label={t("settings.language")}
@@ -618,25 +882,8 @@ function AppearanceSection({ q }: { q: string }) {
         <RSelect label="Density" value={density} onChange={(v) => { void setDensity(v as DensityPref).then(flash).catch((e) => toast.error(errText(e))); }}
           options={[{ value: "comfortable", label: "Comfortable (56px)" }, { value: "compact", label: "Compact (40px)" }]} />
       </SetRow>
-      <SetRow label="Accent color" desc="Colour of buttons, progress bars, and highlights." q={q}>
-        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-          {ACCENT_PRESETS.map((p) => (
-            <button
-              key={p.id}
-              type="button"
-              className={`mode-chip ${accent === p.id ? "is-active" : ""}`}
-              aria-pressed={accent === p.id}
-              onClick={() => { void setAccent(p.id).then(flash).catch((e) => toast.error(errText(e))); }}
-            >
-              <span
-                aria-hidden="true"
-                style={{ display: "inline-block", width: 10, height: 10, borderRadius: "50%", background: p.swatch, marginRight: 6, verticalAlign: "-1px", boxShadow: "inset 0 0 0 1px rgba(0,0,0,.25)" }}
-              />
-              {p.label}
-            </button>
-          ))}
-          <Button size="sm" onClick={() => { void setAccent("default").then(flash).catch((e) => toast.error(errText(e))); }}>Reset</Button>
-        </div>
+      <SetRow wide label="Accent color" desc="Colour of buttons, progress bars, and highlights. Hover or focus a swatch to preview it across the app; click to keep it." q={q}>
+        <AccentPicker accent={accent} onPick={(id) => { void setAccent(id).then(flash).catch((e) => toast.error(errText(e))); }} />
       </SetRow>
     </>
   );
@@ -652,7 +899,7 @@ function NotificationsSection({ q }: { q: string }) {
   return (
     <>
       <SectionHead title={t("settings.notifications")} sub={t("settings.notifications_sub")} saved={show} />
-      <SetRow label={t("settings.native_notifications")} desc={t("settings.native_notifications_desc")} q={q}>
+      <SetRow label={t("settings.native_notifications")} desc={t("settings.native_notifications_desc")} q={q} search="Native notifications">
         {notifications === null ? (
           <div className="field"><span className="muted-note" role="status">Preference unavailable</span>
             <Button size="sm" disabled={privacyPreferencesBusy} onClick={() => void refreshPrivacyPreferences().catch((e) => toast.error("Could not read preferences", { description: errText(e) }))}>Retry</Button>
@@ -1173,7 +1420,7 @@ function AboutSection({ q }: { q: string }) {
       <SetRow label="License" desc="Getrix is released under the MIT licence." q={q}>
         <span className="mono">MIT</span>
       </SetRow>
-      <SetRow label={t("settings.about_copyright_label")} desc={t("settings.about_copyright_desc")} q={q}>
+      <SetRow label={t("settings.about_copyright_label")} desc={t("settings.about_copyright_desc")} q={q} search="Copyright">
         <span>{t("settings.about_copyright")}</span>
       </SetRow>
       <SetRow label="Updates" desc="Getrix updates with its installer. In-app update checks are not available yet." q={q}>
