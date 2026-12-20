@@ -16,7 +16,7 @@ import {
 import { ensureExtLanguage, extT } from "../shared/i18n";
 import { hostOf } from "../shared/filters";
 import { isAllowlisted } from "../shared/siteAllowlist";
-import { buildMenuRows, type ProbeInfo } from "../shared/probeMenu";
+import { buildMenuRows, probeErrorView, type ProbeInfo } from "../shared/probeMenu";
 import { countPlaylistVideos, isPlaylistPage } from "../shared/playlist";
 
 // Injected by build.mjs (docs/05 section 11.4 channels).
@@ -52,71 +52,98 @@ document.documentElement.appendChild(host);
 const shadow = host.attachShadow({ mode: "closed" });
 // Rim tokens, defined on the host so they inherit into the shadow
 // tree (page-provided variables must never reach the pill).
-for (const [name, value] of [
-  ["--gx-panel", "#1d1a17"],
-  ["--gx-panel-hover", "#2a2622"],
-  ["--gx-line", "#45403a"],
-  ["--gx-ink", "#f5efe6"],
-  ["--gx-accent", "#e87c2e"],
-  ["--gx-ok", "#7fb069"],
-  ["--gx-err", "#e06c5a"],
-  ["--gx-muted", "#a89f92"],
-  ["--gx-sky", "#6ea8e0"],
-] as const) {
-  host.style.setProperty(name, value);
+// Ember glass on floating chrome, solid readable menu (Qasim UI rule).
+function applyTheme(): void {
+  const light = matchMedia("(prefers-color-scheme: light)").matches;
+  const tokens: Array<[string, string]> = light
+    ? [
+        ["--gx-panel", "rgba(255,252,247,.94)"],
+        ["--gx-panel-solid", "#fffcf7"],
+        ["--gx-panel-hover", "rgba(232,124,46,.12)"],
+        ["--gx-line", "rgba(120,90,60,.28)"],
+        ["--gx-ink", "#2b2118"],
+        ["--gx-accent", "#d96a1e"],
+        ["--gx-accent-2", "#f2a541"],
+        ["--gx-ok", "#4c7a3f"],
+        ["--gx-err", "#c0452f"],
+        ["--gx-muted", "#7a6a58"],
+        ["--gx-sky", "#3d6ea5"],
+        ["--gx-shadow", "0 12px 32px rgba(60,35,10,.28)"],
+      ]
+    : [
+        ["--gx-panel", "rgba(29,26,23,.92)"],
+        ["--gx-panel-solid", "#1d1a17"],
+        ["--gx-panel-hover", "rgba(232,124,46,.16)"],
+        ["--gx-line", "rgba(245,239,230,.16)"],
+        ["--gx-ink", "#f5efe6"],
+        ["--gx-accent", "#e87c2e"],
+        ["--gx-accent-2", "#f2a541"],
+        ["--gx-ok", "#7fb069"],
+        ["--gx-err", "#e06c5a"],
+        ["--gx-muted", "#a89f92"],
+        ["--gx-sky", "#6ea8e0"],
+        ["--gx-shadow", "0 12px 32px rgba(0,0,0,.45)"],
+      ];
+  for (const [name, value] of tokens) host.style.setProperty(name, value);
 }
+applyTheme();
+matchMedia("(prefers-color-scheme: light)").addEventListener?.("change", applyTheme);
 shadow.innerHTML = `
 <style>
-  /* Hallmark · Rim · Getrix in-page pill · component scope · 2026-12-06 */
-  /* Token values are set on the host element by the script (shadow
-     isolation: page CSS variables are hostile/unpredictable here). */
+  /* Getrix in-page button + format menu: Rim ember glass pill,
+     compact, no layout shift (fixed overlay, transform/opacity only). */
   .pill {
-    position: absolute;
-    display: inline-flex;
-    align-items: stretch;
-    pointer-events: auto;
-    background: var(--gx-panel);
-    border: 1px solid var(--gx-line);
+    position: absolute; display: inline-flex; align-items: stretch;
+    pointer-events: auto; border-radius: 999px; overflow: visible;
+    background: var(--gx-panel); backdrop-filter: blur(14px) saturate(1.3);
+    -webkit-backdrop-filter: blur(14px) saturate(1.3);
+    border: 1px solid var(--gx-line); box-shadow: var(--gx-shadow);
     color: var(--gx-ink);
-    font: 500 12px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif;
-    letter-spacing: .01em;
-    visibility: hidden;
-    opacity: 1;
+    font: 600 12.5px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif;
+    letter-spacing: .01em; visibility: hidden; opacity: 1;
     transform: translateY(0) scale(1);
     transition: opacity 200ms cubic-bezier(.23,1,.32,1), transform 200ms cubic-bezier(.23,1,.32,1), visibility 0s 200ms;
-    user-select: none;
+    user-select: none; white-space: nowrap;
   }
-  /* Show/hide: visibility gates hit-testing; @starting-style gives
-     the enter animation without a hidden-at-rest default state. */
-  .pill.show {
-    visibility: visible;
-    transition: opacity 200ms cubic-bezier(.23,1,.32,1), transform 200ms cubic-bezier(.23,1,.32,1), visibility 0s;
-  }
-  @starting-style {
-    .pill.show { opacity: 0; transform: translateY(8px) scale(.98); }
-  }
+  .pill.show { visibility: visible;
+    transition: opacity 200ms cubic-bezier(.23,1,.32,1), transform 200ms cubic-bezier(.23,1,.32,1), visibility 0s; }
+  @starting-style { .pill.show { opacity: 0; transform: translateY(8px) scale(.98); } }
   .pill.no-motion { transition: none; }
-  .pill button {
+  .pill button, .tab {
     appearance: none; border: 0; background: transparent; color: inherit;
-    font: inherit; cursor: pointer; padding: 8px 12px;
+    font: inherit; cursor: pointer;
     display: inline-flex; align-items: center; gap: 8px;
   }
-  .pill button:active { transform: scale(.97); }
-  .pill button:focus-visible { outline: 2px solid var(--gx-accent); outline-offset: -2px; }
-  .pill button:disabled { color: var(--gx-muted); cursor: wait; }
-  .pill .main { padding-right: 8px; }
-  .pill .more { border-left: 1px solid var(--gx-line); padding: 8px; }
-  .pill svg { flex: none; }
-  .menu {
-    position: absolute; top: calc(100% + 4px); right: 0; min-width: 180px;
-    background: var(--gx-panel); border: 1px solid var(--gx-line); display: none;
-    max-height: 240px; overflow: auto;
+  .pill button { padding: 8px 14px; border-radius: 999px; }
+  .pill button:active, .tab:active { transform: scale(.97); }
+  .pill button:focus-visible, .tab:focus-visible, .menu button:focus-visible {
+    outline: 2px solid var(--gx-accent); outline-offset: -2px; }
+  .pill button:disabled, .tab:disabled { color: var(--gx-muted); cursor: wait; }
+  .pill .more { border-left: 1px solid var(--gx-line); padding: 8px 10px; border-radius: 0 999px 999px 0; }
+  .pill svg, .tab svg { flex: none; }
+  .chip {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 20px; height: 20px; border-radius: 50%; color: #fff; flex: none;
+    background: linear-gradient(135deg, var(--gx-accent-2), var(--gx-accent));
   }
-  .menu.open { display: block; }
-  .menu button { display: flex; width: 100%; text-align: left; padding: 8px 12px; }
+  .menu {
+    position: absolute; top: calc(100% + 8px); right: 0; width: 284px;
+    background: var(--gx-panel-solid); border: 1px solid var(--gx-line);
+    border-radius: 16px; box-shadow: var(--gx-shadow); padding: 6px;
+    display: none; max-height: min(380px, 70vh); overflow: auto;
+    color: var(--gx-ink);
+    font: 500 12.5px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  .menu.open { display: block; animation: gx-in 160ms cubic-bezier(.23,1,.32,1); }
+  @keyframes gx-in { from { opacity: 0; transform: translateY(-4px) scale(.99); } }
+  .menu button {
+    display: flex; width: 100%; text-align: left; padding: 9px 10px;
+    border-radius: 10px; appearance: none; border: 0; background: transparent;
+    color: inherit; font: inherit; cursor: pointer; box-sizing: border-box;
+  }
   .menu button:hover { background: var(--gx-panel-hover); }
   .spin {
-    width: 12px; height: 12px; border-radius: 50%;
+    width: 12px; height: 12px; border-radius: 50%; flex: none;
     border: 2px solid var(--gx-line); border-top-color: var(--gx-accent);
     animation: sp 700ms linear infinite;
   }
@@ -124,47 +151,52 @@ shadow.innerHTML = `
   .ok { color: var(--gx-ok); }
   .err { color: var(--gx-err); }
   @media (prefers-reduced-motion: reduce) {
-    .pill { transition: none; }
+    .pill, .menu.open { transition: none; animation: none; }
     .spin { animation: none; }
   }
-  /* Corner tab (docs/05 §11.5): page-level Download video button —
-     shown when the page URL is yt-dlp-extractable, no hover needed. */
+  /* Single page-level button (extractable pages): floating ember
+     glass pill below the site header — the hover pill is suppressed
+     whenever this shows, so there is never more than one button. */
   .tab {
-    position: fixed; top: 72px; right: 0; pointer-events: auto;
-    display: none; align-items: center; gap: 8px;
-    padding: 8px 12px; background: var(--gx-panel);
-    border: 1px solid var(--gx-line); border-right: 0;
+    position: fixed; top: 76px; right: 16px; pointer-events: auto;
+    display: none; padding: 7px 14px 7px 8px; border-radius: 999px;
+    background: var(--gx-panel); backdrop-filter: blur(14px) saturate(1.3);
+    -webkit-backdrop-filter: blur(14px) saturate(1.3);
+    border: 1px solid var(--gx-line); box-shadow: var(--gx-shadow);
     color: var(--gx-ink);
-    font: 500 12px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif;
-    letter-spacing: .01em; cursor: pointer;
-    transition: background-color 120ms cubic-bezier(.23,1,.32,1);
+    font: 600 12.5px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif;
+    letter-spacing: .01em; white-space: nowrap;
+    transition: background-color 120ms cubic-bezier(.23,1,.32,1), transform 120ms cubic-bezier(.23,1,.32,1);
   }
   .tab:hover { background: var(--gx-panel-hover); }
-  .tab:active { transform: scale(.97); }
-  .tab:focus-visible { outline: 2px solid var(--gx-accent); outline-offset: -2px; }
-  .tab:disabled { color: var(--gx-muted); cursor: wait; transform: none; }
-  .tab svg { color: var(--gx-accent); flex: none; }
-  .tab-menu {
-    position: fixed; top: 114px; right: 0;
-    min-width: 252px; max-height: 320px;
-  }
-  .menu .mhead { padding: 8px 12px; border-bottom: 1px solid var(--gx-line); }
+  .tab-menu { position: fixed; top: 122px; right: 16px; }
+  .menu .mhead { padding: 8px 10px 10px; border-bottom: 1px solid var(--gx-line); margin-bottom: 6px; }
   .menu .mhead .t {
-    display: block; font-weight: 600; font-size: 12px;
+    display: block; font-weight: 650; font-size: 13px;
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-    max-width: 228px;
   }
-  .menu .mhead .s { display: block; font-size: 10.5px; color: var(--gx-sky); margin-top: 2px; }
-  .menu .mhead .s.err { color: var(--gx-err); }
-  .menu button.row {
-    display: flex; width: 100%; align-items: center;
-    justify-content: space-between; gap: 12px;
-  }
+  .menu .mhead .s { display: block; font-size: 11px; color: var(--gx-muted); margin-top: 3px; }
+  .menu .mhead .s.err { color: var(--gx-err); white-space: normal; }
+  .menu button.row { align-items: center; justify-content: space-between; gap: 12px; }
   .menu button.row .hint {
-    color: var(--gx-muted); font-size: 10.5px;
-    font-variant-numeric: tabular-nums;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: var(--gx-muted); font-size: 11px; font-variant-numeric: tabular-nums;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; flex: none;
   }
+  .menu button.row .lbl { display: inline-flex; align-items: center; gap: 8px; }
+  .menu button.row .dot {
+    width: 6px; height: 6px; border-radius: 50%; flex: none;
+    background: linear-gradient(135deg, var(--gx-accent-2), var(--gx-accent));
+  }
+  .menu .actions { display: flex; gap: 6px; padding: 6px 4px 4px; }
+  .menu .actions button {
+    justify-content: center; font-weight: 600; border: 1px solid var(--gx-line);
+  }
+  .menu .actions button.primary {
+    background: linear-gradient(135deg, var(--gx-accent-2), var(--gx-accent));
+    color: #fff; border-color: transparent;
+  }
+  .menu .skel { height: 34px; border-radius: 10px; margin: 4px 2px;
+    background: var(--gx-panel-hover); opacity: .55; }
 </style>
 <div class="pill" id="pill">
   <button class="main" id="mainBtn" type="button"></button>
@@ -173,8 +205,8 @@ shadow.innerHTML = `
   </button>
   <div class="menu" id="menu" role="menu"></div>
 </div>
-<button class="tab" id="tabBtn" type="button" style="display:none">
-  <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M6 1v7M3.2 5.4 6 8.2l2.8-2.8M1.5 10.5h9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+<button class="tab" id="tabBtn" type="button" style="display:none" aria-haspopup="menu" aria-expanded="false">
+  <span class="chip"><svg width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M6 1v7M3.2 5.4 6 8.2l2.8-2.8M1.5 10.5h9" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
   <span>${T("pill.download_video")}</span>
 </button>
 <div class="menu tab-menu" id="tabMenu" role="menu"></div>`;
@@ -186,7 +218,7 @@ const menuEl = shadow.querySelector("#menu") as HTMLElement;
 const tabBtn = shadow.querySelector("#tabBtn") as HTMLElement;
 const tabMenuEl = shadow.querySelector("#tabMenu") as HTMLElement;
 
-const DOWNLOAD_ICON = `<svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M6 1v7M3.2 5.4 6 8.2l2.8-2.8M1.5 10.5h9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+const DOWNLOAD_ICON = `<span class="chip"><svg width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M6 1v7M3.2 5.4 6 8.2l2.8-2.8M1.5 10.5h9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></span>`;
 const CHECK_ICON = `<svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="m2 6.5 2.5 2.5L10 3.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 
 /** Idle label: IDM-style wording on the direct channel, brand on store. */
@@ -329,6 +361,12 @@ async function sendPreset(preset: string): Promise<void> {
 
 function showPill(video: HTMLVideoElement): void {
   if (!pillAllowed()) return;
+  // One button per page: when the page-level tab is (or is about to
+  // be) the entry point, never also show the hover pill — that was
+  // the duplicate "Download video" over player + sidebar.
+  if (CHANNEL === "direct" && (pageSupport === "yes" || isAllowlisted(location.href))) {
+    return;
+  }
   setupActionUntil = 0;
   // Player pill (docs/05 §11.2): on yt-dlp-extractable pages the pill
   // sends the PAGE URL + preset; the app probes and opens the format
@@ -635,7 +673,11 @@ function hasMediaSignals(): boolean {
 function syncTab(): void {
   const show = CHANNEL === "direct" && pillAllowed() && pageSupport === "yes";
   tabBtn.style.display = show ? "inline-flex" : "none";
-  if (!show) tabMenuEl.classList.remove("open");
+  if (show && visible) hidePill();
+  if (!show) {
+    tabMenuEl.classList.remove("open");
+    tabBtn.setAttribute("aria-expanded", "false");
+  }
 }
 
 async function evaluateSupport(): Promise<void> {
@@ -663,6 +705,9 @@ async function evaluateSupport(): Promise<void> {
 }
 
 function queueSupportEval(): void {
+  tabMenuEl.classList.remove("open");
+  tabBtn.setAttribute("aria-expanded", "false");
+  hidePill();
   if (evalTimer) clearTimeout(evalTimer);
   evalTimer = setTimeout(() => {
     pageSupport = "unknown";
@@ -703,18 +748,38 @@ function menuHead(menu: HTMLElement, title: string, sub: string, err = false): v
   menu.appendChild(head);
 }
 
-function friendlyProbeError(code?: string): string {
-  switch (code) {
-    case "no_js_runtime":
-      return T("pill.setup_tools");
-    case "components_missing":
-      return T("pill.install_tools");
-    case "app_unreachable":
-    case "timeout":
-      return T("pill.unreachable");
-    default:
-      return T("pill.fetch_fail");
+function appendErrorActions(
+  menu: HTMLElement,
+  anchor: "pill" | "tab",
+  view: ReturnType<typeof probeErrorView>,
+): void {
+  const wrap = document.createElement("div");
+  wrap.className = "actions";
+  if (view.retryable) {
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = "primary";
+    retry.textContent = T("pill.retry");
+    retry.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      void openFormatMenu(anchor);
+    });
+    wrap.appendChild(retry);
   }
+  if (view.openApp) {
+    const open = document.createElement("button");
+    open.type = "button";
+    open.textContent = T("pill.open_getrix");
+    open.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      menu.classList.remove("open");
+      void api.runtime
+        .sendMessage({ type: "open-media-route", url: location.href })
+        .catch(() => undefined);
+    });
+    wrap.appendChild(open);
+  }
+  if (wrap.childElementCount) menu.appendChild(wrap);
 }
 
 /** A6: "Download playlist (N)" row on playlist pages (docs/05 §11.2). */
@@ -726,6 +791,7 @@ function appendPlaylistRow(menu: HTMLElement): void {
   b.type = "button";
   b.className = "row";
   const label = document.createElement("span");
+  label.className = "lbl";
   label.textContent = T("pill.download_playlist");
   b.appendChild(label);
   const hint = document.createElement("span");
@@ -748,20 +814,32 @@ async function openFormatMenu(anchor: "pill" | "tab"): Promise<void> {
   const menu = anchor === "tab" ? tabMenuEl : menuEl;
   const inv = anchor === "tab" ? tabBtn : mainBtn;
   const prevHtml = inv.innerHTML;
-  inv.innerHTML = `<span class="spin"></span>`;
+  inv.innerHTML = `<span class="spin"></span><span>${T("pill.fetching")}</span>`;
   inv.setAttribute("disabled", "");
+  if (anchor === "tab") tabBtn.setAttribute("aria-expanded", "true");
   menu.innerHTML = "";
   menu.classList.add("open");
   menuHead(menu, T("pill.fetching"), `yt-dlp · ${location.hostname}`);
+  for (let i = 0; i < 3; i++) {
+    const sk = document.createElement("div");
+    sk.className = "skel";
+    menu.appendChild(sk);
+  }
   const t0 = Date.now();
+  const pageAtStart = location.href;
   try {
     const r = (await api.runtime.sendMessage({
       type: "pill-probe",
-      pageUrl: location.href,
-    })) as { ok?: boolean; code?: string; probe?: ProbeInfo } | undefined;
+      pageUrl: pageAtStart,
+    })) as
+      | { ok?: boolean; code?: string; message?: string; probe?: ProbeInfo }
+      | undefined;
+    if (location.href !== pageAtStart) return; // SPA moved on; drop stale menu
     menu.innerHTML = "";
     if (!r?.ok) {
-      menuHead(menu, T("pill.fetch_fail"), friendlyProbeError(r?.code), true);
+      const view = probeErrorView(r?.code, r?.message);
+      menuHead(menu, view.title, view.detail, true);
+      appendErrorActions(menu, anchor, view);
       appendPlaylistRow(menu);
     } else {
       const probe = r.probe ?? null;
@@ -775,8 +853,12 @@ async function openFormatMenu(anchor: "pill" | "tab"): Promise<void> {
         const b = document.createElement("button");
         b.type = "button";
         b.className = "row";
+        b.setAttribute("role", "menuitem");
         const label = document.createElement("span");
-        label.textContent = row.label;
+        label.className = "lbl";
+        const dot = document.createElement("span");
+        dot.className = "dot";
+        label.append(dot, document.createTextNode(row.label));
         b.appendChild(label);
         if (row.hint) {
           const hint = document.createElement("span");
@@ -787,6 +869,7 @@ async function openFormatMenu(anchor: "pill" | "tab"): Promise<void> {
         b.addEventListener("click", (ev) => {
           ev.stopPropagation();
           menu.classList.remove("open");
+          tabBtn.setAttribute("aria-expanded", "false");
           void sendPreset(row.preset);
         });
         menu.appendChild(b);
@@ -794,9 +877,12 @@ async function openFormatMenu(anchor: "pill" | "tab"): Promise<void> {
       appendPlaylistRow(menu);
     }
     menu.classList.add("open");
+    menu.querySelector<HTMLButtonElement>("button.row, .actions button")?.focus();
   } catch {
     menu.innerHTML = "";
-    menuHead(menu, T("pill.fetch_fail"), friendlyProbeError(), true);
+    const view = probeErrorView("app_unreachable");
+    menuHead(menu, view.title, view.detail, true);
+    appendErrorActions(menu, anchor, view);
     appendPlaylistRow(menu);
     menu.classList.add("open");
   } finally {
@@ -807,10 +893,23 @@ async function openFormatMenu(anchor: "pill" | "tab"): Promise<void> {
   }
 }
 
+function closeMenus(): void {
+  menuEl.classList.remove("open");
+  tabMenuEl.classList.remove("open");
+  tabBtn.setAttribute("aria-expanded", "false");
+}
+document.addEventListener("pointerdown", (e) => {
+  if (e.composedPath().includes(host)) return;
+  closeMenus();
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeMenus();
+});
+
 tabBtn.addEventListener("click", (e) => {
   e.stopPropagation();
   if (tabMenuEl.classList.contains("open")) {
-    tabMenuEl.classList.remove("open");
+    closeMenus();
     return;
   }
   void openFormatMenu("tab");

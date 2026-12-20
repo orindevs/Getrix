@@ -74,3 +74,34 @@ test("audio-only probe keeps audio row but skips video rows", () => {
   assert.ok(presets.includes("audio"));
   assert.equal(rows.find((r) => r.preset === "audio")?.hint, "96 kbps");
 });
+
+import { probeErrorView, sanitizeProbeMessage } from "../src/shared/probeMenu";
+
+test("probe errors never duplicate the headline (screenshot regression)", () => {
+  for (const code of [undefined, "generic", "forbidden", "login_required",
+    "no_js_runtime", "components_missing", "app_unreachable", "timeout",
+    "extractor_broken", "geo_blocked", "rate_limited", "unsupported"]) {
+    const v = probeErrorView(code, "Couldn't fetch formats");
+    assert.ok(v.title !== v.detail, code);
+    assert.ok(v.detail.length > 10, code);
+  }
+});
+
+test("bot-check maps to sign-in guidance with retry + open-app", () => {
+  const v = probeErrorView("login_required", "Sign in to confirm you're not a bot");
+  assert.match(v.title, /Sign-in/);
+  assert.match(v.detail, /Sign in to YouTube/);
+  assert.equal(v.retryable, true);
+  assert.equal(v.openApp, true);
+});
+
+test("forbidden (allowlist rejection) is explained, not generic", () => {
+  const v = probeErrorView("forbidden", "field not available: media_probe.headers");
+  assert.match(v.detail, /rejected/);
+});
+
+test("sanitize strips URLs and caps length", () => {
+  const out = sanitizeProbeMessage("see https://x.example/a?token=secret " + "y".repeat(300));
+  assert.ok(!out.includes("http"));
+  assert.ok(out.length <= 160);
+});

@@ -2223,8 +2223,8 @@ fn build_app_menu(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>
         AboutMetadata {
             name: Some("Getrix".into()),
             version: Some(env!("CARGO_PKG_VERSION").into()),
-            copyright: Some("Copyright 2026 Developed and Designed by Orin Developer".into()),
-            authors: Some(vec!["Orin Developer".into()]),
+            copyright: Some("Copyright © 2026 Orin Developers".into()),
+            authors: Some(vec!["Orin Developers".into()]),
             ..Default::default()
         }
     }

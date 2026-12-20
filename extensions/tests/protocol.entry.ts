@@ -101,3 +101,21 @@ test("disconnect rejects pending with app_unreachable", async () => {
   disconnectListener?.();
   await check;
 });
+
+test("mediaProbe payload is preset-only (A07 allowlist regression)", async () => {
+  // Extra keys made the app reject every pill probe as `forbidden`
+  // before yt-dlp ran; the builder must drop anything not named.
+  const payload = protocol.mediaProbePayload({
+    url: "https://www.youtube.com/watch?v=x",
+    open_picker: false,
+    // @ts-expect-error deliberate smuggled fields
+    headers: { Referer: "https://www.youtube.com/" },
+    cookie_header: "sid=secret",
+  });
+  assert.deepEqual(Object.keys(payload).sort(), ["open_picker", "url"]);
+  responder = (m) => ({ v: 1, id: m.id, type: "media_probe_result", payload: { probe: null } });
+  await protocol.mediaProbe({ url: "https://example.com/v", preset: "best" });
+  const last = sent[sent.length - 1]!;
+  assert.equal(last.type, "media_probe");
+  assert.deepEqual(Object.keys(last.payload).sort(), ["preset", "url"]);
+});

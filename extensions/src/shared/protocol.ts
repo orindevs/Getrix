@@ -243,9 +243,23 @@ export interface MediaProbeParams {
   url: string;
   preset?: string;
   open_picker?: boolean;
-  /** Forwarded when the user opted into cookies (C-11). */
-  cookie_header?: string;
-  headers?: Record<string, string>;
+}
+
+/**
+ * Wire payload for `media_probe`. The app's extension allowlist is
+ * preset-only (A07): any extra key (headers, cookie_header, …) is
+ * rejected as `forbidden` before yt-dlp ever runs — that regression
+ * made every pill probe fail with a generic error. Build the payload
+ * here, from named fields only, so callers cannot reintroduce it.
+ */
+export function mediaProbePayload(params: MediaProbeParams): MediaProbeParams {
+  return {
+    url: params.url,
+    ...(params.preset ? { preset: params.preset } : {}),
+    ...(params.open_picker !== undefined
+      ? { open_picker: params.open_picker }
+      : {}),
+  };
 }
 
 export interface MediaProbeResult {
@@ -284,7 +298,7 @@ export async function mediaSupported(
 
 /** Asks the app to probe a page URL with yt-dlp (docs/05 §11, docs/06 §4). */
 export function mediaProbe(params: MediaProbeParams): Promise<MediaProbeResult> {
-  return request<MediaProbeResult>("media_probe", params, 35000);
+  return request<MediaProbeResult>("media_probe", mediaProbePayload(params), 35000);
 }
 
 export interface ProbeUrlResult {

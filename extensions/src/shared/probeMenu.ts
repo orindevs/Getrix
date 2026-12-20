@@ -106,3 +106,117 @@ export function buildMenuRows(probe: ProbeInfo | null): MenuRow[] {
   rows.push({ preset: "more", label: "More formats…", hint: String(formats.length) });
   return rows;
 }
+
+export interface ProbeErrorView {
+  /** Headline (never repeated as the sub-line). */
+  title: string;
+  /** The real reason, in plain language. */
+  detail: string;
+  /** Whether a Retry row makes sense. */
+  retryable: boolean;
+  /** Whether opening Getrix (video tools / Media view) helps. */
+  openApp: boolean;
+}
+
+/** Strip URLs/secrets-ish material and cap a server message for UI. */
+export function sanitizeProbeMessage(message?: string): string {
+  if (!message) return "";
+  return message
+    .replace(/https?:\/\/\S+/gi, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 160);
+}
+
+/**
+ * Maps a probe failure code (+ app message) to menu copy. The old
+ * menu showed the generic headline twice because the default detail
+ * was the same string; here title and detail always differ and the
+ * app's real reason (sign-in/bot-check, extractor, tools missing…)
+ * is surfaced instead of hidden.
+ */
+export function probeErrorView(code?: string, message?: string): ProbeErrorView {
+  const detail = sanitizeProbeMessage(message);
+  switch (code) {
+    case "login_required":
+      return {
+        title: "Sign-in needed",
+        detail:
+          "YouTube is asking to confirm you're not a bot. Sign in to YouTube in this browser, then retry — or open Getrix and use browser cookies there.",
+        retryable: true,
+        openApp: true,
+      };
+    case "no_js_runtime":
+    case "components_missing":
+    case "no_binary":
+      return {
+        title: "Video tools not ready",
+        detail:
+          "Getrix is still downloading yt-dlp / Deno / ffmpeg, or they failed to install. Open Getrix → Settings → Video tools, then retry.",
+        retryable: true,
+        openApp: true,
+      };
+    case "app_unreachable":
+      return {
+        title: "Getrix isn't running",
+        detail: "Open the Getrix app, then retry.",
+        retryable: true,
+        openApp: false,
+      };
+    case "timeout":
+      return {
+        title: "Timed out",
+        detail: "Reading this page took too long. Check your connection and retry.",
+        retryable: true,
+        openApp: false,
+      };
+    case "extractor_broken":
+      return {
+        title: "Site changed",
+        detail:
+          "yt-dlp couldn't read this page — an update usually fixes it. Open Getrix to update video tools, then retry.",
+        retryable: true,
+        openApp: true,
+      };
+    case "geo_blocked":
+      return {
+        title: "Not available here",
+        detail: detail || "This video isn't available in your region.",
+        retryable: false,
+        openApp: false,
+      };
+    case "rate_limited":
+      return {
+        title: "Slow down",
+        detail: "The site asked us to slow down. Wait a minute and retry.",
+        retryable: true,
+        openApp: false,
+      };
+    case "unsupported":
+      return {
+        title: "Can't download this",
+        detail: detail || "This site or stream isn't supported by yt-dlp.",
+        retryable: false,
+        openApp: false,
+      };
+    case "forbidden":
+    case "invalid":
+      return {
+        title: "Couldn't fetch formats",
+        detail:
+          "Getrix rejected the extension's request — update the extension and app to the same version, then retry.",
+        retryable: true,
+        openApp: true,
+      };
+    default:
+      return {
+        title: "Couldn't fetch formats",
+        detail:
+          detail && detail !== "Couldn't fetch formats"
+            ? detail
+            : "yt-dlp couldn't read this page. Retry, or open it in Getrix for details.",
+        retryable: true,
+        openApp: true,
+      };
+  }
+}

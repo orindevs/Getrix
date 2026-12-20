@@ -41,7 +41,6 @@ import {
   NmRequestError,
 } from "../shared/protocol";
 import { ensureExtLanguage, normalizeExtLang } from "../shared/i18n";
-import { buildHeaders } from "../shared/headers";
 import type { DownloadItemLite, MediaItem } from "../shared/types";
 
 /** Memoised settings load; handlers await this, never defaults. */
@@ -88,19 +87,10 @@ function onRuntimeMessage(
             .catch(() => sendResponse({ ok: false, code: "app_error" }));
           return true;
         }
-        void (async () => {
-          const settings = await settingsReady;
-          const headers = await buildHeaders(msg.pageUrl!, {
-            referer: msg.pageUrl,
-            settings,
-          }).catch(() => ({}) as Record<string, string>);
-          return mediaProbe({
-            url: msg.pageUrl!,
-            preset: msg.preset,
-            ...(headers.Cookie ? { cookie_header: headers.Cookie } : {}),
-            ...(Object.keys(headers).length ? { headers } : {}),
-          });
-        })()
+        // A07: media_probe is preset-only for extension callers —
+        // sending headers/cookie_header gets the whole request
+        // rejected as `forbidden` before yt-dlp ever runs.
+        void mediaProbe({ url: msg.pageUrl, preset: msg.preset })
           .then((resp) =>
             // C-11: start failure arrives inside an OK reply.
             resp?.start_error
@@ -111,6 +101,7 @@ function onRuntimeMessage(
             sendResponse({
               ok: false,
               code: e instanceof NmRequestError ? e.code : "app_error",
+              message: e instanceof Error ? e.message : undefined,
             }),
           );
         return true; // async response
@@ -127,19 +118,7 @@ function onRuntimeMessage(
       // Format-menu probe for the pill / corner tab (docs/05 §11.5):
       // metadata only — no download starts without a preset.
       if (msg.pageUrl) {
-        void (async () => {
-          const settings = await settingsReady;
-          const headers = await buildHeaders(msg.pageUrl!, {
-            referer: msg.pageUrl,
-            settings,
-          }).catch(() => ({}) as Record<string, string>);
-          return mediaProbe({
-            url: msg.pageUrl!,
-            open_picker: false,
-            ...(headers.Cookie ? { cookie_header: headers.Cookie } : {}),
-            ...(Object.keys(headers).length ? { headers } : {}),
-          });
-        })()
+        void mediaProbe({ url: msg.pageUrl, open_picker: false })
           .then((resp) =>
             sendResponse({
               ok: true,
@@ -150,6 +129,7 @@ function onRuntimeMessage(
             sendResponse({
               ok: false,
               code: e instanceof NmRequestError ? e.code : "app_error",
+              message: e instanceof Error ? e.message : undefined,
             }),
           );
         return true; // async response
