@@ -1,0 +1,2 @@
+# Getrix clippy config. Warnings are denied in CI (AGENTS.md).
+msrv = "1.89"

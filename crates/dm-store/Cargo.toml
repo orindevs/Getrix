@@ -1,0 +1,14 @@
+[package]
+name = "dm-store"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+rust-version.workspace = true
+description = "Getrix SQLite persistence: schema, migrations, queues/rules/sites/settings, FTS history (docs/02 §6)"
+
+[dependencies]
+dm-core = { path = "../dm-core" }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

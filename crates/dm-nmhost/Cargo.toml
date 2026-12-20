@@ -1,0 +1,15 @@
+[package]
+name = "dm-nmhost"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+rust-version.workspace = true
+description = "Getrix native-messaging host: extension <-> app relay with auto-start"
+
+[dependencies]
+dm-api = { path = "../dm-api" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+dm-store = { path = "../dm-store" }

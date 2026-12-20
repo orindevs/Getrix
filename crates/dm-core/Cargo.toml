@@ -1,0 +1,20 @@
+[package]
+name = "dm-core"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+rust-version.workspace = true
+description = "Getrix core types: typed errors, queues, scheduler, rules (Phase 0 scaffold)"
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+serde_json.workspace = true
+url = "2"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+fs_at = "=0.2.1"
+winapi-util = "0.1.11"

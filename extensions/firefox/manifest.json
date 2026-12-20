@@ -1,0 +1,111 @@
+{
+  "manifest_version": 3,
+  "name": "Getrix",
+  "short_name": "Getrix",
+  "version": "0.1.0",
+  "description": "Send downloads to the Getrix app: automatic takeover, download-all picker, media grabbing and an in-page video pill.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "getrix@getrix.app",
+      "strict_min_version": "128.0",
+      "data_collection_permissions": {
+        "required": [
+          "none"
+        ]
+      }
+    }
+  },
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "background": {
+    "scripts": [
+      "background/index.js"
+    ]
+  },
+  "action": {
+    "default_popup": "popup/index.html",
+    "default_title": "Getrix",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "sidebar_action": {
+    "default_title": "Getrix",
+    "default_panel": "popup/sidepanel.html",
+    "open_at_install": false
+  },
+  "options_ui": {
+    "page": "options/index.html",
+    "browser_style": true
+  },
+  "permissions": [
+    "alarms",
+    "downloads",
+    "contextMenus",
+    "storage",
+    "nativeMessaging",
+    "scripting",
+    "webRequest",
+    "clipboardWrite"
+  ],
+  "optional_permissions": [
+    "cookies",
+    "notifications"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "*://*/*"
+      ],
+      "js": [
+        "content/pill.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": true
+    }
+  ],
+  "commands": {
+    "try-page": {
+      "suggested_key": {
+        "default": "Ctrl+Shift+Y",
+        "mac": "Command+Shift+Y"
+      },
+      "description": "Try on this page with Getrix"
+    },
+    "page-links": {
+      "suggested_key": {
+        "default": "Ctrl+Shift+L",
+        "mac": "Command+Shift+L"
+      },
+      "description": "Download all links from this page with Getrix"
+    },
+    "_execute_action": {
+      "suggested_key": {
+        "default": "Ctrl+Shift+G",
+        "mac": "Command+Shift+G"
+      },
+      "description": "Open Getrix"
+    }
+  },
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "incognito": "not_allowed",
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "locales/*.json"
+      ],
+      "matches": [
+        "*://*/*"
+      ]
+    }
+  ]
+}

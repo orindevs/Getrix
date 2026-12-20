@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# Nightly real-site smoke (docs/06 section 12, docs/03 Phase 5):
+# probes ~15 extractors with yt-dlp -J and reports OK/FAIL per site.
+# REPORT ONLY: always exits 0, never blocks a commit or a release.
+# A FAIL usually means the site changed its pages; the fix is a
+# yt-dlp update (Settings > Video tools > Update), not a code change
+# here. See docs/spikes/phase5-closeout.md for the manual checklist.
+#
+# Usage: scripts/smoke-sites [yt-dlp-path]
+# Env:   GETRIX_YTDLP overrides the binary (default: yt-dlp on PATH,
+#        then the managed component under the app data dir).
+set -uo pipefail
+
+YTDLP="${1:-${GETRIX_YTDLP:-}}"
+if [ -z "$YTDLP" ]; then
+  if command -v yt-dlp >/dev/null 2>&1; then
+    YTDLP="$(command -v yt-dlp)"
+  else
+    # Managed component location (mirrors dm-api default_data_dir).
+    for base in "${XDG_DATA_HOME:-$HOME/.local/share}" "$HOME/.local/share" "$HOME/Library/Application Support"; do
+      cand="$base/getrix/components/yt-dlp"
+      if [ -d "$cand" ]; then
+        found="$(find "$cand" -maxdepth 3 -name yt-dlp -type f 2>/dev/null | head -1)"
+        [ -n "$found" ] && YTDLP="$found" && break
+      fi
+    done
+  fi
+fi
+if [ -z "$YTDLP" ] || [ ! -x "$YTDLP" ]; then
+  echo "smoke-sites: yt-dlp not found (set GETRIX_YTDLP or pass a path)"
+  echo "smoke-sites: skipping (report-only script, exit 0)"
+  exit 0
+fi
+
+echo "== smoke-sites: $YTDLP ($("$YTDLP" --version 2>/dev/null || echo unknown))"
+echo "== probes only; no downloads. FAIL = site changed, update yt-dlp."
+
+# name|url|expect (video|playlist|audio|any)
+SITES=(
+  "YouTube video|https://www.youtube.com/watch?v=aqz-KE-bpKQ|video"
+  "YouTube playlist|https://www.youtube.com/playlist?list=PLrAXtmErZgOeiKm4sgNOknv|playlist"
+  "Vimeo|https://vimeo.com/115004762|video"
+  "Dailymotion|https://www.dailymotion.com/video/x8t1m0w|any"
+  "SoundCloud audio|https://soundcloud.com/giovannisarani/mezzo-valzer|audio"
+  "Twitch clip|https://clips.twitch.tv/PluckyMildPonyKappaRoss-0abcDEF|any"
+  "TikTok|https://www.tiktok.com/@tiktok/video/7251234567890123456|any"
+  "Instagram reel|https://www.instagram.com/reel/C8abcDEF123/|any"
+  "X (Twitter)|https://x.com/Twitter/status/1600000000000000000|any"
+  "Reddit|https://www.reddit.com/r/videos/comments/abc123/test_video/|any"
+  "Bandcamp|https://example.bandcamp.com/track/test-track|any"
+  "Bilibili|https://www.bilibili.com/video/BV1xx411c7mD|video"
+  "Streamable|https://streamable.com/abc123|any"
+  "Rumble|https://rumble.com/v1abc2d-test.html|any"
+  "TED|https://www.ted.com/talks/ken_robinson_says_schools_kill_creativity|video"
+)
+
+pass=0; fail=0
+for entry in "${SITES[@]}"; do
+  IFS='|' read -r name url expect <<<"$entry"
+  # Playlist URLs probe flat (fast); single videos full. yt-dlp
+  # prints "null" and exits 0 when an extractor cannot fetch, so
+  # the JSON check below is the real verdict.
+  case "$url" in
+    *playlist*|*list=*) flags="--flat-playlist";;
+    *) flags="--no-playlist";;
+  esac
+  out="$(timeout 45 "$YTDLP" -J $flags "$url" 2>/tmp/smoke-sites.err)"
+  rc=$?
+  if [ $rc -ne 0 ]; then
+    reason="$(grep -a 'ERROR' /tmp/smoke-sites.err | head -1 | head -c 200)"
+    [ -z "$reason" ] && reason="$(head -c 200 /tmp/smoke-sites.err | tr '\n' ' ')"
+    echo "FAIL $name ($url): rc=$rc $reason"
+    fail=$((fail + 1))
+    continue
+  fi
+  # Sanity: JSON parses and carries an id or title.
+  if printf '%s' "$out" | grep -q '"id"'; then
+    echo "OK   $name"
+    pass=$((pass + 1))
+  else
+    echo "FAIL $name ($url): probe JSON without id"
+    fail=$((fail + 1))
+  fi
+done
+
+echo "smoke-sites: $pass passed, $fail failed (report-only, exit 0)"
+exit 0

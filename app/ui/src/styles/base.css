@@ -1,0 +1,29 @@
+/* App base (adapted from design/base.hallmark.css for the Tauri windows:
+   the marketing [data-slot] gradient rules are intentionally excluded —
+   docs/08 bars gradients in app UI). Load after the token files. */
+*, *::before, *::after { box-sizing: border-box; }
+html, body, #root { height: 100%; }
+html { scrollbar-color: var(--color-muted) var(--color-paper); overflow-x: clip; }
+body {
+  margin: 0; overflow-x: clip; overflow-y: hidden; background: var(--color-paper); color: var(--color-ink);
+  font-family: var(--font-body); font-size: var(--text-md); line-height: 1.45;
+  -webkit-font-smoothing: antialiased; caret-color: var(--color-accent);
+  font-variant-numeric: tabular-nums;
+}
+::selection { background: color-mix(in oklab, var(--color-accent) 35%, transparent); color: var(--color-ink); }
+:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; }
+button, input, select, textarea { font: inherit; color: inherit; }
+h1, h2, h3 { margin: 0; font-family: var(--font-display); font-weight: var(--display-weight, 500); letter-spacing: -0.03em; line-height: 1.15; text-wrap: balance; }
+p { margin: 0; }
+svg { display: block; }
+[hidden] { display: none !important; }
+.num, .figure, td.num { font-variant-numeric: tabular-nums; }
+.mono { font-family: var(--font-outlier); font-variant-numeric: tabular-nums; }
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+/* thin square scrollbars for the app chrome */
+*::-webkit-scrollbar { width: 10px; height: 10px; }
+*::-webkit-scrollbar-thumb { background: var(--color-rule); border: 2px solid var(--color-paper); }
+*::-webkit-scrollbar-track { background: transparent; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
+}

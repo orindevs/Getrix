@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# Backup zip (AGENTS rule 9, DECISIONS D014): full project minus
+# build outputs and SECRETS, plus a git bundle of the full history
+# (all branches + tags) so history survives even if the working
+# tree is lost. Upload to Google Drive, verify, delete the local zip.
+#
+# The bundle is leak-checked before archiving: it is cloned to a
+# temp dir and every path in the tree AND in all history is scanned
+# against the secret rules below; the backup fails if anything hits.
+#
+# Secret exclude list (never archived):
+#   - extensions/chrome/key.pem and any *.pem / *.key private keys
+#   - .env* files (API tokens, credentials)
+#   - discovery.json (loopback API token + port, written at runtime)
+#   - *.jks / *.keystore / *.p12 / *.pfx (signing keystores)
+#   - files with "token" or "secret" in the name (except design
+#     token CSS, which is checked by name below)
+# NOTE: the pinned Chrome extension private key lives OFFLINE,
+# outside this repo (D025). It is never archived here on purpose
+# (secrets never go to Drive). Losing it means regenerating the ID
+# and updating manifests.
+#
+# Usage: scripts/backup [output.zip]
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+OUT="${1:-/home/user/getrix-backup.zip}"
+python3 - "$OUT" <<'PY'
+import fnmatch, hashlib, os, shutil, subprocess, sys, tempfile, zipfile
+
+out = sys.argv[1]
+SKIP_DIRS = {"target", "node_modules", ".git", "dist", "dist-test",
+             ".build-temp", "test-results", "playwright-report",
+             ".hallmark", "gen", "__pycache__", ".arena"}
+SECRET_PATTERNS = ["*.pem", ".env", ".env.*", "discovery.json",
+                   "*.jks", "*.keystore", "*.p12", "*.pfx", "*.key",
+                   "tauri.signed-updater.local.json"]
+SECRET_SUBSTRINGS = ["token", "secret"]
+# Design-token CSS is source, not credentials: never excluded.
+ALLOWLIST = {"tokens.hallmark-rim.css", "tokens.light.css"}
+BUNDLE_NAME = "getrix-history.bundle"
+
+def is_secret(rel, name):
+    low = name.lower()
+    if low in ALLOWLIST:
+        return False
+    if any(fnmatch.fnmatch(low, p) for p in SECRET_PATTERNS):
+        return True
+    return any(s in low for s in SECRET_SUBSTRINGS)
+
+def run(*args, cwd=None):
+    r = subprocess.run(args, cwd=cwd, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise SystemExit(f"command failed: {' '.join(args)}\n{r.stderr}")
+    return r.stdout
+
+# --- git bundle of full history (all refs + tags) ---
+tmpdir = tempfile.mkdtemp(prefix="getrix-backup-")
+bundle_path = os.path.join(tmpdir, BUNDLE_NAME)
+try:
+    run("git", "bundle", "create", bundle_path, "--all")
+    heads = run("git", "bundle", "list-heads", bundle_path)
+    assert "refs/heads/" in heads, f"bundle has no branch: {heads!r}"
+
+    # Leak-check the bundle: clone it, scan the tree and every
+    # path that ever existed in history against the secret rules.
+    clone_dir = os.path.join(tmpdir, "clone")
+    run("git", "clone", "--quiet", bundle_path, clone_dir)
+    bundle_leaks = []
+    for root, dirs, names in os.walk(clone_dir):
+        dirs[:] = [d for d in dirs if d != ".git"]
+        for name in names:
+            if is_secret(name, name):
+                bundle_leaks.append(os.path.relpath(os.path.join(root, name), clone_dir))
+    hist = run("git", "-C", clone_dir, "log", "--all",
+               "--pretty=format:", "--name-only")
+    for path in sorted(set(hist.splitlines())):
+        path = path.strip()
+        if path and is_secret(path, os.path.basename(path)):
+            bundle_leaks.append(f"history:{path}")
+    assert not bundle_leaks, f"SECRETS IN BUNDLE: {sorted(set(bundle_leaks))}"
+    bundle_size = os.path.getsize(bundle_path)
+finally:
+    pass
+
+files, excluded, skipped_links = [], [], []
+for root, dirs, names in os.walk("."):
+    dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not os.path.islink(os.path.join(root, d))]
+    for name in names:
+        full = os.path.join(root, name)
+        rel = full[2:] if full.startswith("./") else full
+        if os.path.islink(full) or not os.path.exists(full):
+            skipped_links.append(rel)
+            continue
+        if is_secret(rel, name):
+            excluded.append(rel)
+        else:
+            files.append(rel)
+
+files.sort()
+try:
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        for rel in files:
+            z.write(rel, rel)
+        z.write(bundle_path, BUNDLE_NAME)
+
+    # Self-verify: reopen, check count, bundle presence, secret names.
+    with zipfile.ZipFile(out) as z:
+        names = z.namelist()
+    assert len(names) == len(files) + 1, (len(names), len(files))
+    assert BUNDLE_NAME in names, "bundle missing from archive"
+    leaks = [n for n in names if n != BUNDLE_NAME and is_secret(n, os.path.basename(n))]
+    assert not leaks, f"SECRETS IN ARCHIVE: {leaks}"
+finally:
+    shutil.rmtree(tmpdir, ignore_errors=True)
+
+data = open(out, "rb").read()
+print(f"backup: {len(files)} files + git bundle ({bundle_size} bytes), {len(data)} bytes total")
+print(f"sha256: {hashlib.sha256(data).hexdigest()}")
+print("excluded secrets:", excluded or "none present")
+print("skipped broken/symlinks:", skipped_links or "none")
+print(f"written: {out}")
+PY

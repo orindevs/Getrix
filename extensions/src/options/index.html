@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="description" content="Getrix extension settings: takeover, cookies, pill and media detection.">
+<title data-i18n="opt.title">Getrix extension settings</title>
+<link rel="stylesheet" href="../shared/pages.css">
+</head>
+<body class="options">
+  <h1 data-i18n="opt.h1">Extension settings</h1>
+  <p data-i18n="opt.intro">These settings live in the browser extension. The Getrix app has its own Settings window for queues, categories and download defaults.</p>
+
+  <h2 data-i18n="opt.takeover">Takeover</h2>
+  <div class="field-row">
+    <div class="txt">
+      <div class="t" data-i18n="opt.takeover_on">Take over browser downloads</div>
+      <div class="d" data-i18n="opt.takeover_d">Move downloads into Getrix as they start. Hold <span class="kbd">Alt</span> and click a link to keep that one in the browser.</div>
+    </div>
+    <input type="checkbox" class="switch" id="takeoverEnabled" aria-label="Take over browser downloads">
+  </div>
+  <div class="field-row">
+    <div class="txt">
+      <div class="t" data-i18n="opt.cookies">Send cookies</div>
+      <div class="d" data-i18n="opt.cookies_d">Forward the site’s cookies with each takeover so login-gated files work. Cookies are sent only to Getrix on your machine, never logged. Requires the cookies permission.</div>
+    </div>
+    <input type="checkbox" class="switch" id="sendCookies" aria-label="Send cookies">
+  </div>
+  <div class="field-row">
+    <div class="txt">
+      <div class="t" data-i18n="opt.ua">Send user-agent</div>
+      <div class="d" data-i18n="opt.ua_d">Forward your browser’s user-agent string with downloads.</div>
+    </div>
+    <input type="checkbox" class="switch" id="sendUserAgent" aria-label="Send user-agent">
+  </div>
+  <div class="field-row">
+    <div class="txt">
+      <div class="t" data-i18n="opt.min_size">Minimum size to take over</div>
+      <div class="d" data-i18n="opt.min_size_d">Smaller downloads stay in the browser. 0 = take over everything.</div>
+    </div>
+    <span class="row">
+      <input type="number" id="minSizeMb" min="0" step="1" style="width:72px" aria-label="Minimum size in megabytes">
+      <span class="muted small">MB</span>
+    </span>
+  </div>
+  <div class="field-row">
+    <div class="txt">
+      <div class="t" data-i18n="opt.deny_ext">Never take over these extensions</div>
+      <div class="d" data-i18n="opt.deny_ext_d">Comma-separated, without dots. Example: torrent, nzb</div>
+    </div>
+    <input type="text" id="denyExtensions" style="width:200px" placeholder="torrent, nzb" aria-label="Denied extensions">
+  </div>
+
+  <h2 data-i18n="opt.sites">Per-site behaviour</h2>
+  <p class="small" data-i18n="opt.sites_d">Sites set to “Keep in browser” are never taken over. The in-page pill is hidden there too.</p>
+  <div id="siteList"></div>
+  <div class="row" style="margin-top:10px">
+    <input type="text" id="siteHost" class="grow" placeholder="example.com" aria-label="Site host">
+    <select id="siteMode" aria-label="Site mode">
+      <option value="bypass" data-i18n="opt.site_keep">Keep in browser</option>
+      <option value="takeover" data-i18n="opt.site_take">Take over</option>
+    </select>
+    <button class="btn" id="siteAdd" type="button" data-i18n="opt.site_add">Add site</button>
+  </div>
+
+  <h2 data-i18n="opt.pill">In-page pill</h2>
+  <div class="field-row">
+    <div class="txt">
+      <div class="t" data-i18n="opt.pill_on">Show the pill on videos</div>
+      <div class="d" data-i18n="opt.pill_d">A small Getrix button floats over a video while you hover it.</div>
+    </div>
+    <input type="checkbox" class="switch" id="pillEnabled" aria-label="Show the pill on videos">
+  </div>
+  <div class="field-row">
+    <div class="txt"><div class="t" data-i18n="opt.pill_corner">Pill corner</div></div>
+    <select id="pillCorner" aria-label="Pill corner">
+      <option value="top-right" data-i18n="opt.pill_tr">Top right</option>
+      <option value="top-left" data-i18n="opt.pill_tl">Top left</option>
+      <option value="bottom-right" data-i18n="opt.pill_br">Bottom right</option>
+      <option value="bottom-left" data-i18n="opt.pill_bl">Bottom left</option>
+    </select>
+  </div>
+  <div class="field-row">
+    <div class="txt">
+      <div class="t" data-i18n="opt.pill_min">Minimum video length</div>
+      <div class="d" data-i18n="opt.pill_min_d">Only show the pill on videos at least this long. 0 = any length.</div>
+    </div>
+    <span class="row">
+      <input type="number" id="pillMinDuration" min="0" step="5" style="width:72px" aria-label="Minimum video length in seconds">
+      <span class="muted small">sec</span>
+    </span>
+  </div>
+
+  <h2 data-i18n="opt.media">Media detection</h2>
+  <div class="field-row">
+    <div class="txt">
+      <div class="t" data-i18n="opt.detect">Detect media on pages</div>
+      <div class="d" data-i18n="opt.detect_d">Notice videos, audio and large files the page loads so you can grab them from the picker.</div>
+    </div>
+    <input type="checkbox" class="switch" id="mediaDetectEnabled" aria-label="Detect media on pages">
+  </div>
+  <div class="field-row">
+    <div class="txt">
+      <div class="t" data-i18n="opt.badge">Badge on the toolbar icon</div>
+      <div class="d" data-i18n="opt.badge_d">Choose what the toolbar icon badge shows.</div>
+    </div>
+    <select id="badgeMode" aria-label="Badge mode">
+      <option value="media" data-i18n="opt.badge_media">Media on this tab</option>
+      <option value="active" data-i18n="opt.badge_active">Active downloads</option>
+      <option value="both" data-i18n="opt.badge_both">Active, else media total</option>
+      <option value="off" data-i18n="opt.badge_off">Off</option>
+    </select>
+  </div>
+  <div class="field-row">
+    <div class="txt">
+      <div class="t" data-i18n="opt.notify_fail">Notify when takeover fails</div>
+      <div class="d" data-i18n="opt.notify_d">If Getrix can’t be reached mid-download, the browser keeps the download and you get a notification.</div>
+    </div>
+    <input type="checkbox" class="switch" id="notifyOnTakeoverFailure" aria-label="Notify when takeover fails">
+  </div>
+
+  <h2 data-i18n="opt.connection">Connection</h2>
+  <p class="small" id="connStatus" data-i18n="opt.conn_status">Not tested yet.</p>
+  <div class="row">
+    <button class="btn" id="testBtn" type="button" data-i18n="opt.test">Test connection</button>
+    <button class="btn" id="openAppBtn" type="button" data-i18n="opt.open_app">Open Getrix</button>
+  </div>
+  <p class="small" style="margin-top:10px" data-i18n="opt.conn_help">
+    The extension talks to the app through a native-messaging host
+    (com.getrix.host). If the connection fails, open
+    Getrix → Settings → Browsers → Repair: the app rewrites
+    its manifests on every launch and can re-register them on demand.
+    Flatpak Firefox works through a wrapper the app writes; Snap Firefox
+    and Flatpak Chrome have limits explained in Getrix → Settings → Browsers.
+  </p>
+
+  <h2 data-i18n="opt.privacy">Privacy</h2>
+  <div class="field-row">
+    <div class="txt">
+      <div class="t" data-i18n="opt.privacy_sent">What leaves the browser</div>
+      <div class="d" data-i18n="opt.privacy_sent_d">With each download: the URL and, only if you enable them, cookies, user-agent and referer. Everything goes to the Getrix app on this machine — never to a server.</div>
+    </div>
+  </div>
+  <div class="field-row">
+    <div class="txt">
+      <div class="t" data-i18n="opt.privacy_no_track">No tracking</div>
+      <div class="d" data-i18n="opt.privacy_no_track_d">No analytics, no telemetry, no third-party requests, no remote code. Page content is always treated as hostile.</div>
+    </div>
+  </div>
+  <div class="field-row">
+    <div class="txt">
+      <div class="t" data-i18n="opt.privacy_perms">Permissions</div>
+      <div class="d" data-i18n="opt.privacy_perms_d">Every permission is justified in the bundled PERMISSIONS.md and in the store listing.</div>
+    </div>
+  </div>
+
+  <h2 data-i18n="opt.about">About</h2>
+  <div class="field-row">
+    <div class="txt">
+      <div class="t" data-i18n="opt.about_version">Version</div>
+    </div>
+    <span class="muted small" id="aboutVersion">—</span>
+  </div>
+  <div class="field-row">
+    <div class="txt">
+      <div class="t" data-i18n="opt.about_channel">Channel</div>
+    </div>
+    <span class="muted small" id="aboutChannel">—</span>
+  </div>
+  <p class="small muted" data-i18n="opt.about_note">Getrix is a local-first download manager: this extension only talks to the app on this machine.</p>
+
+  <h2>Reset</h2>
+  <div class="row">
+    <button class="btn" id="resetBtn" type="button" data-i18n="opt.reset">Restore defaults</button>
+    <span class="muted small" id="savedNote"></span>
+  </div>
+
+  <script src="options.js"></script>
+</body>
+</html>

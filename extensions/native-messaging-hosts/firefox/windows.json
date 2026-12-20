@@ -1,0 +1,7 @@
+{
+  "name": "com.getrix.host",
+  "description": "Getrix native messaging host",
+  "path": "C:\\Program Files\\Getrix\\dm-nmhost.exe",
+  "type": "stdio",
+  "allowed_extensions": ["getrix@getrix.app"]
+}

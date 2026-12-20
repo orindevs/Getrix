@@ -1,0 +1,823 @@
+// Content script (docs/05 section 5): the in-page pill over <video>
+// elements, the Alt-click takeover bypass, and media reporting.
+// The pill lives in a CLOSED shadow root so page CSS/JS cannot reach
+// or restyle it. Motion: 200ms --ease-out opacity/transform only
+// (Emil review: no layout properties, no scale(0), reduced-motion
+// respected).
+
+import { api } from "../shared/platform";
+import {
+  currentSettings,
+  loadSettings,
+  onSettingsChanged,
+  wireSettingsListener,
+  type ExtensionSettings,
+} from "../shared/settings";
+import { ensureExtLanguage, extT } from "../shared/i18n";
+import { hostOf } from "../shared/filters";
+import { isAllowlisted } from "../shared/siteAllowlist";
+import { buildMenuRows, type ProbeInfo } from "../shared/probeMenu";
+import { countPlaylistVideos, isPlaylistPage } from "../shared/playlist";
+
+// Injected by build.mjs (docs/05 section 11.4 channels).
+declare const __CHANNEL__: "store" | "direct";
+const CHANNEL: string =
+  typeof __CHANNEL__ !== "undefined" ? __CHANNEL__ : "direct";
+
+const HOST_ATTR = "data-getrix-pill-host";
+let settings: ExtensionSettings = currentSettings();
+
+function T(key: string): string {
+  return extT(settings.language || "en", key);
+}
+let siteDisabled = false;
+
+function refreshSiteDisabled(): void {
+  siteDisabled = settings.siteOverrides[hostOf(location.href)] === "bypass";
+}
+
+function pillAllowed(): boolean {
+  if (!settings.pillEnabled || siteDisabled) return false;
+  // Per-site pill pause from the popup (A3) — takeover keeps working.
+  return !settings.pillOffHosts?.includes(hostOf(location.href));
+}
+
+// --- pill DOM (closed shadow) ------------------------------------------
+
+const host = document.createElement("div");
+host.setAttribute(HOST_ATTR, "");
+host.style.cssText =
+  "position:fixed;z-index:2147483647;left:0;top:0;width:0;height:0;pointer-events:none;";
+document.documentElement.appendChild(host);
+const shadow = host.attachShadow({ mode: "closed" });
+// Rim tokens, defined on the host so they inherit into the shadow
+// tree (page-provided variables must never reach the pill).
+for (const [name, value] of [
+  ["--gx-panel", "#1d1a17"],
+  ["--gx-panel-hover", "#2a2622"],
+  ["--gx-line", "#45403a"],
+  ["--gx-ink", "#f5efe6"],
+  ["--gx-accent", "#e87c2e"],
+  ["--gx-ok", "#7fb069"],
+  ["--gx-err", "#e06c5a"],
+  ["--gx-muted", "#a89f92"],
+  ["--gx-sky", "#6ea8e0"],
+] as const) {
+  host.style.setProperty(name, value);
+}
+shadow.innerHTML = `
+<style>
+  /* Hallmark · Rim · Getrix in-page pill · component scope · 2026-12-06 */
+  /* Token values are set on the host element by the script (shadow
+     isolation: page CSS variables are hostile/unpredictable here). */
+  .pill {
+    position: absolute;
+    display: inline-flex;
+    align-items: stretch;
+    pointer-events: auto;
+    background: var(--gx-panel);
+    border: 1px solid var(--gx-line);
+    color: var(--gx-ink);
+    font: 500 12px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif;
+    letter-spacing: .01em;
+    visibility: hidden;
+    opacity: 1;
+    transform: translateY(0) scale(1);
+    transition: opacity 200ms cubic-bezier(.23,1,.32,1), transform 200ms cubic-bezier(.23,1,.32,1), visibility 0s 200ms;
+    user-select: none;
+  }
+  /* Show/hide: visibility gates hit-testing; @starting-style gives
+     the enter animation without a hidden-at-rest default state. */
+  .pill.show {
+    visibility: visible;
+    transition: opacity 200ms cubic-bezier(.23,1,.32,1), transform 200ms cubic-bezier(.23,1,.32,1), visibility 0s;
+  }
+  @starting-style {
+    .pill.show { opacity: 0; transform: translateY(8px) scale(.98); }
+  }
+  .pill.no-motion { transition: none; }
+  .pill button {
+    appearance: none; border: 0; background: transparent; color: inherit;
+    font: inherit; cursor: pointer; padding: 8px 12px;
+    display: inline-flex; align-items: center; gap: 8px;
+  }
+  .pill button:active { transform: scale(.97); }
+  .pill button:focus-visible { outline: 2px solid var(--gx-accent); outline-offset: -2px; }
+  .pill button:disabled { color: var(--gx-muted); cursor: wait; }
+  .pill .main { padding-right: 8px; }
+  .pill .more { border-left: 1px solid var(--gx-line); padding: 8px; }
+  .pill svg { flex: none; }
+  .menu {
+    position: absolute; top: calc(100% + 4px); right: 0; min-width: 180px;
+    background: var(--gx-panel); border: 1px solid var(--gx-line); display: none;
+    max-height: 240px; overflow: auto;
+  }
+  .menu.open { display: block; }
+  .menu button { display: flex; width: 100%; text-align: left; padding: 8px 12px; }
+  .menu button:hover { background: var(--gx-panel-hover); }
+  .spin {
+    width: 12px; height: 12px; border-radius: 50%;
+    border: 2px solid var(--gx-line); border-top-color: var(--gx-accent);
+    animation: sp 700ms linear infinite;
+  }
+  @keyframes sp { to { transform: rotate(360deg); } }
+  .ok { color: var(--gx-ok); }
+  .err { color: var(--gx-err); }
+  @media (prefers-reduced-motion: reduce) {
+    .pill { transition: none; }
+    .spin { animation: none; }
+  }
+  /* Corner tab (docs/05 §11.5): page-level Download video button —
+     shown when the page URL is yt-dlp-extractable, no hover needed. */
+  .tab {
+    position: fixed; top: 72px; right: 0; pointer-events: auto;
+    display: none; align-items: center; gap: 8px;
+    padding: 8px 12px; background: var(--gx-panel);
+    border: 1px solid var(--gx-line); border-right: 0;
+    color: var(--gx-ink);
+    font: 500 12px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif;
+    letter-spacing: .01em; cursor: pointer;
+    transition: background-color 120ms cubic-bezier(.23,1,.32,1);
+  }
+  .tab:hover { background: var(--gx-panel-hover); }
+  .tab:active { transform: scale(.97); }
+  .tab:focus-visible { outline: 2px solid var(--gx-accent); outline-offset: -2px; }
+  .tab:disabled { color: var(--gx-muted); cursor: wait; transform: none; }
+  .tab svg { color: var(--gx-accent); flex: none; }
+  .tab-menu {
+    position: fixed; top: 114px; right: 0;
+    min-width: 252px; max-height: 320px;
+  }
+  .menu .mhead { padding: 8px 12px; border-bottom: 1px solid var(--gx-line); }
+  .menu .mhead .t {
+    display: block; font-weight: 600; font-size: 12px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    max-width: 228px;
+  }
+  .menu .mhead .s { display: block; font-size: 10.5px; color: var(--gx-sky); margin-top: 2px; }
+  .menu .mhead .s.err { color: var(--gx-err); }
+  .menu button.row {
+    display: flex; width: 100%; align-items: center;
+    justify-content: space-between; gap: 12px;
+  }
+  .menu button.row .hint {
+    color: var(--gx-muted); font-size: 10.5px;
+    font-variant-numeric: tabular-nums;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+</style>
+<div class="pill" id="pill">
+  <button class="main" id="mainBtn" type="button"></button>
+  <button class="more" id="moreBtn" type="button" aria-label="${T("pill.choose_source")}" style="display:none">
+    <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true"><path d="M1.5 3.5 5 7l3.5-3.5" stroke="currentColor" stroke-width="1.5"/></svg>
+  </button>
+  <div class="menu" id="menu" role="menu"></div>
+</div>
+<button class="tab" id="tabBtn" type="button" style="display:none">
+  <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M6 1v7M3.2 5.4 6 8.2l2.8-2.8M1.5 10.5h9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+  <span>${T("pill.download_video")}</span>
+</button>
+<div class="menu tab-menu" id="tabMenu" role="menu"></div>`;
+
+const pillEl = shadow.querySelector("#pill") as HTMLElement;
+const mainBtn = shadow.querySelector("#mainBtn") as HTMLButtonElement;
+const moreBtn = shadow.querySelector("#moreBtn") as HTMLButtonElement;
+const menuEl = shadow.querySelector("#menu") as HTMLElement;
+const tabBtn = shadow.querySelector("#tabBtn") as HTMLElement;
+const tabMenuEl = shadow.querySelector("#tabMenu") as HTMLElement;
+
+const DOWNLOAD_ICON = `<svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M6 1v7M3.2 5.4 6 8.2l2.8-2.8M1.5 10.5h9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+const CHECK_ICON = `<svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="m2 6.5 2.5 2.5L10 3.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+
+/** Idle label: IDM-style wording on the direct channel, brand on store. */
+function idleLabel(): string {
+  return `${DOWNLOAD_ICON} ${CHANNEL === "direct" ? T("pill.download_video") : "Getrix"}`;
+}
+
+function setMainLabel(html: string, cls = ""): void {
+  mainBtn.innerHTML = html;
+  mainBtn.className = `main ${cls}`;
+}
+
+// --- pill state ---------------------------------------------------------
+
+let activeVideo: HTMLVideoElement | null = null;
+let idleTimer: ReturnType<typeof setTimeout> | null = null;
+let leaveTimer: ReturnType<typeof setTimeout> | null = null;
+let visible = false;
+/** While > now, the next main-button click opens the app's video tools (A8). */
+let setupActionUntil = 0;
+
+function clearTimers(): void {
+  if (idleTimer) clearTimeout(idleTimer);
+  if (leaveTimer) clearTimeout(leaveTimer);
+  idleTimer = null;
+  leaveTimer = null;
+}
+
+function armIdleHide(): void {
+  clearTimers();
+  // Idle hides the pill after 3s without pointer activity (spec §5).
+  idleTimer = setTimeout(() => hidePill(), 3000);
+}
+
+function positionPill(): void {
+  if (!activeVideo || !visible) return;
+  const rect = activeVideo.getBoundingClientRect();
+  const w = pillEl.offsetWidth || 120;
+  const h = pillEl.offsetHeight || 32;
+  const gap = 8;
+  let x = rect.right - w - gap;
+  let y = rect.top + gap;
+  switch (settings.pillCorner) {
+    case "top-left":
+      x = rect.left + gap;
+      break;
+    case "bottom-right":
+      y = rect.bottom - h - gap;
+      break;
+    case "bottom-left":
+      x = rect.left + gap;
+      y = rect.bottom - h - gap;
+      break;
+    default:
+      break;
+  }
+  host.style.left = `${Math.max(0, x)}px`;
+  host.style.top = `${Math.max(0, y)}px`;
+}
+
+interface SourceInfo {
+  url: string;
+  label: string;
+}
+
+function collectSources(video: HTMLVideoElement): SourceInfo[] {
+  const out: SourceInfo[] = [];
+  const seen = new Set<string>();
+  const push = (url: string, label: string) => {
+    if (!url || url.startsWith("blob:") || url.startsWith("data:")) return;
+    if (seen.has(url)) return;
+    seen.add(url);
+    out.push({ url, label });
+  };
+  push(video.currentSrc, T("pill.current_source"));
+  push(video.src, "Source");
+  video.querySelectorAll("source[src]").forEach((s, i) => {
+    const el = s as HTMLSourceElement;
+    const type = el.type ? el.type.split(";")[0] : "";
+    push(el.src, type ? `Source ${i + 1} · ${type}` : `Source ${i + 1}`);
+  });
+  return out;
+}
+
+const PRESETS: Array<{ id: string; label: string }> = [
+  { id: "best", label: T("pill.best") },
+  { id: "1080p", label: "1080p" },
+  { id: "720p", label: "720p" },
+  { id: "audio", label: T("pill.audio_only") },
+  { id: "more", label: T("pill.more_formats") },
+];
+
+async function sendPreset(preset: string): Promise<void> {
+  setMainLabel(`<span class="spin"></span> Sending`);
+  mainBtn.disabled = true;
+  try {
+    const res = (await api.runtime.sendMessage({
+      type: "pill-preset",
+      pageUrl: location.href,
+      preset,
+    })) as { ok?: boolean; code?: string } | undefined;
+    if (res?.ok) {
+      // "More formats" opens the app's format picker, not a download.
+      const label =
+        preset === "more"
+          ? `${CHECK_ICON} ${T("pill.opening_formats")}`
+          : `${CHECK_ICON} Sent`;
+      setMainLabel(label, "ok");
+      setTimeout(() => {
+        mainBtn.disabled = false;
+        if (visible) setMainLabel(`${idleLabel()}`);
+      }, preset === "more" ? 2000 : 1200);
+    } else if (res?.code === "no_js_runtime") {
+      // docs/05 §11.3: say what to do instead of failing silently —
+      // and make the hint actionable: clicking while it shows opens
+      // the app's video tools (A8).
+      setupActionUntil = Date.now() + 8000;
+      setMainLabel(T("pill.setup_tools"), "err");
+      mainBtn.disabled = false;
+      setTimeout(() => {
+        if (Date.now() >= setupActionUntil) {
+          setupActionUntil = 0;
+          if (visible) setMainLabel(`${idleLabel()}`);
+          armIdleHide();
+        }
+      }, 8200);
+    } else {
+      throw new Error("not sent");
+    }
+  } catch {
+    setMainLabel(`✕ Not sent`, "err");
+    setTimeout(() => {
+      mainBtn.disabled = false;
+      if (visible) setMainLabel(`${idleLabel()}`);
+    }, 1600);
+  }
+  // Hold the pill while the actionable setup hint is showing (A8).
+  if (setupActionUntil <= Date.now()) armIdleHide();
+}
+
+function showPill(video: HTMLVideoElement): void {
+  if (!pillAllowed()) return;
+  setupActionUntil = 0;
+  // Player pill (docs/05 §11.2): on yt-dlp-extractable pages the pill
+  // sends the PAGE URL + preset; the app probes and opens the format
+  // menu. Support comes from the page-level check (§11.5) with the
+  // bundled short list as an instant fallback while it resolves.
+  // Store channel never gets here on YouTube (exclude_matches), and
+  // its allowlist has no YouTube hosts either.
+  const sitePill =
+    CHANNEL === "direct" && (pageSupport === "yes" || isAllowlisted(location.href));
+  const sources = sitePill ? [] : collectSources(video);
+  if (!sitePill && sources.length === 0) return;
+  if (
+    settings.pillMinDurationSec > 0 &&
+    Number.isFinite(video.duration) &&
+    video.duration < settings.pillMinDurationSec
+  ) {
+    return;
+  }
+  const rect = video.getBoundingClientRect();
+  if (rect.width < 140 || rect.height < 80) return;
+
+  activeVideo = video;
+  setMainLabel(`${idleLabel()}`);
+  menuEl.classList.remove("open");
+  menuEl.innerHTML = "";
+  if (sitePill) {
+    moreBtn.style.display = "";
+    for (const preset of PRESETS) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = preset.label;
+      b.addEventListener("click", (e) => {
+        e.stopPropagation();
+        menuEl.classList.remove("open");
+        void sendPreset(preset.id);
+      });
+      menuEl.appendChild(b);
+    }
+  } else if (sources.length > 1) {
+    moreBtn.style.display = "";
+    for (const src of sources) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = src.label;
+      b.addEventListener("click", (e) => {
+        e.stopPropagation();
+        menuEl.classList.remove("open");
+        void sendUrl(src.url);
+      });
+      menuEl.appendChild(b);
+    }
+  } else {
+    moreBtn.style.display = "none";
+  }
+
+  if (matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    pillEl.classList.add("no-motion");
+  }
+  visible = true;
+  pillEl.classList.add("show");
+  positionPill();
+  armIdleHide();
+}
+
+function hidePill(): void {
+  visible = false;
+  activeVideo = null;
+  menuEl.classList.remove("open");
+  pillEl.classList.remove("show");
+  clearTimers();
+}
+
+async function sendUrl(url: string): Promise<void> {
+  setMainLabel(`<span class="spin"></span> Sending`);
+  mainBtn.disabled = true;
+  try {
+    const res = (await api.runtime.sendMessage({
+      type: "pill-download",
+      url,
+      pageUrl: location.href,
+    })) as { ok?: boolean } | undefined;
+    if (res?.ok) {
+      setMainLabel(`${CHECK_ICON} Sent`, "ok");
+      setTimeout(() => {
+        mainBtn.disabled = false;
+        if (visible) setMainLabel(`${idleLabel()}`);
+      }, 1200);
+    } else {
+      throw new Error("not sent");
+    }
+  } catch {
+    setMainLabel(`✕ Not sent`, "err");
+    setTimeout(() => {
+      mainBtn.disabled = false;
+      if (visible) setMainLabel(`${idleLabel()}`);
+    }, 1600);
+  }
+  armIdleHide();
+}
+
+mainBtn.addEventListener("click", (e) => {
+  e.stopPropagation();
+  // A8: while the setup hint is showing, a click opens the app's
+  // video tools instead of firing the normal download action.
+  if (setupActionUntil > Date.now()) {
+    setupActionUntil = 0;
+    void api.runtime.sendMessage({ type: "open-media-route" }).catch(() => undefined);
+    setMainLabel(idleLabel());
+    armIdleHide();
+    return;
+  }
+  if (!activeVideo) return;
+  if (
+    CHANNEL === "direct" &&
+    (pageSupport === "yes" || isAllowlisted(location.href))
+  ) {
+    // IDM moment: live yt-dlp probe → format menu (docs/05 §11.5).
+    void openFormatMenu("pill");
+    return;
+  }
+  const sources = collectSources(activeVideo);
+  const first = sources[0];
+  if (first) void sendUrl(first.url);
+});
+moreBtn.addEventListener("click", (e) => {
+  e.stopPropagation();
+  menuEl.classList.toggle("open");
+});
+pillEl.addEventListener("pointerenter", () => {
+  clearTimers();
+  armIdleHide();
+});
+pillEl.addEventListener("pointerleave", () => {
+  clearTimers();
+  leaveTimer = setTimeout(() => hidePill(), 350);
+});
+
+// --- video observation --------------------------------------------------
+
+const observed = new WeakSet<Element>();
+const reported = new Set<string>();
+
+function reportMedia(el: HTMLMediaElement, kind: "video" | "audio"): void {
+  const url = el.currentSrc || el.src;
+  if (!url || url.startsWith("blob:") || url.startsWith("data:")) return;
+  if (reported.has(url)) return;
+  reported.add(url);
+  try {
+    const r = api.runtime.sendMessage({
+      type: "media-found",
+      items: [{ url, kind, pageUrl: location.href }],
+    });
+    if (r && typeof r.catch === "function") r.catch(() => undefined);
+  } catch {
+    /* background asleep — webRequest detection still covers it */
+  }
+}
+
+function observeMedia(el: HTMLMediaElement): void {
+  if (observed.has(el)) return;
+  observed.add(el);
+  const kind = el.tagName === "VIDEO" ? "video" : "audio";
+  el.addEventListener("loadedmetadata", () => reportMedia(el, kind));
+  el.addEventListener("playing", () => reportMedia(el, kind));
+  if (kind === "video") {
+    const video = el as HTMLVideoElement;
+    video.addEventListener("pointerenter", () => {
+      clearTimers();
+      showPill(video);
+    });
+    video.addEventListener("pointermove", () => {
+      if (visible && activeVideo === video) {
+        positionPill();
+        armIdleHide();
+      }
+    });
+    video.addEventListener("pointerleave", () => {
+      clearTimers();
+      leaveTimer = setTimeout(() => {
+        if (activeVideo === video) hidePill();
+      }, 350);
+    });
+  }
+}
+
+function scanRoot(root: Document | ShadowRoot): void {
+  root.querySelectorAll("video, audio").forEach((el) => {
+    observeMedia(el as HTMLMediaElement);
+    const sr = (el as Element).shadowRoot;
+    if (sr) watchRoot(sr);
+  });
+}
+
+const watchedRoots = new WeakSet<object>();
+function watchRoot(root: Document | ShadowRoot): void {
+  if (watchedRoots.has(root)) return;
+  watchedRoots.add(root);
+  const mo = new MutationObserver((mutations) => {
+    for (const m of mutations) {
+      m.addedNodes.forEach((node) => {
+        if (node.nodeType !== 1) return;
+        const el = node as Element;
+        if (el.tagName === "VIDEO" || el.tagName === "AUDIO") {
+          observeMedia(el as HTMLMediaElement);
+        }
+        scanRoot(el.getRootNode() as ShadowRoot);
+        el.querySelectorAll?.("video, audio").forEach((v) =>
+          observeMedia(v as HTMLMediaElement),
+        );
+        if (el.shadowRoot) watchRoot(el.shadowRoot);
+      });
+    }
+  });
+  mo.observe(root, { childList: true, subtree: true });
+}
+
+scanRoot(document);
+watchRoot(document);
+
+// Reposition while scrolling; hide when the video leaves the viewport.
+addEventListener(
+  "scroll",
+  () => {
+    if (!visible || !activeVideo) return;
+    if (!activeVideo.isConnected) {
+      hidePill();
+      return;
+    }
+    const r = activeVideo.getBoundingClientRect();
+    if (r.bottom < 0 || r.top > innerHeight) {
+      hidePill();
+      return;
+    }
+    positionPill();
+  },
+  { passive: true, capture: true },
+);
+addEventListener("resize", () => positionPill(), { passive: true });
+
+// --- Alt-click bypass ---------------------------------------------------
+
+document.addEventListener(
+  "click",
+  (e) => {
+    if (!e.altKey) return;
+    const target = e.target as Element | null;
+    const a = target?.closest?.("a[href]") as HTMLAnchorElement | null;
+    if (!a) return;
+    try {
+      const r = api.runtime.sendMessage({
+        type: "alt-bypass",
+        url: a.href,
+      });
+      if (r && typeof r.catch === "function") r.catch(() => undefined);
+    } catch {
+      /* background asleep */
+    }
+  },
+  true,
+);
+
+// --- settings -----------------------------------------------------------
+
+void (async () => {
+  wireSettingsListener();
+  settings = await loadSettings();
+  await ensureExtLanguage(settings.language);
+  refreshSiteDisabled();
+  syncTab();
+  void evaluateSupport();
+  onSettingsChanged((s) => {
+    settings = s;
+    void ensureExtLanguage(s.language);
+    refreshSiteDisabled();
+    if (!pillAllowed()) hidePill();
+    syncTab();
+    queueSupportEval();
+  });
+})();
+
+// --- page support + corner tab (docs/05 §11.5) -------------------------
+
+type PageSupport = "unknown" | "yes" | "no";
+let pageSupport: PageSupport = "unknown";
+let supportToken = 0;
+let evalTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** Local signals that the page is worth a live yt-dlp check. */
+function hasMediaSignals(): boolean {
+  if (document.querySelector("video, audio")) return true;
+  if (
+    document.querySelector(
+      'meta[property="og:video"], meta[property="og:video:url"], meta[name="twitter:player"]',
+    )
+  ) {
+    return true;
+  }
+  for (const s of document.querySelectorAll('script[type="application/ld+json"]')) {
+    if ((s.textContent ?? "").includes("VideoObject")) return true;
+  }
+  return false;
+}
+
+function syncTab(): void {
+  const show = CHANNEL === "direct" && pillAllowed() && pageSupport === "yes";
+  tabBtn.style.display = show ? "inline-flex" : "none";
+  if (!show) tabMenuEl.classList.remove("open");
+}
+
+async function evaluateSupport(): Promise<void> {
+  if (CHANNEL !== "direct") {
+    // Store channel keeps the curated short list (docs/05 §11.4).
+    pageSupport = isAllowlisted(location.href) ? "yes" : "no";
+    syncTab();
+    return;
+  }
+  const token = ++supportToken;
+  const live = hasMediaSignals();
+  try {
+    const r = (await api.runtime.sendMessage({
+      type: "page-supported",
+      url: location.href,
+      live,
+    })) as { supported?: boolean } | undefined;
+    if (token !== supportToken) return;
+    pageSupport = r?.supported ? "yes" : "no";
+  } catch {
+    if (token !== supportToken) return;
+    pageSupport = "no";
+  }
+  syncTab();
+}
+
+function queueSupportEval(): void {
+  if (evalTimer) clearTimeout(evalTimer);
+  evalTimer = setTimeout(() => {
+    pageSupport = "unknown";
+    syncTab();
+    void evaluateSupport();
+  }, 400);
+}
+
+// SPA navigations (pushState/popstate) re-run the support check.
+{
+  const wrap = (name: "pushState" | "replaceState"): void => {
+    const orig = history[name];
+    history[name] = function (this: History, ...args: Parameters<History["pushState"]>) {
+      const ret = orig.apply(this, args);
+      queueSupportEval();
+      return ret;
+    } as History["pushState"];
+  };
+  wrap("pushState");
+  wrap("replaceState");
+  addEventListener("popstate", queueSupportEval);
+}
+
+// --- probe-driven format menu (docs/05 §11.5) --------------------------
+
+let probing = false;
+
+function menuHead(menu: HTMLElement, title: string, sub: string, err = false): void {
+  const head = document.createElement("div");
+  head.className = "mhead";
+  const t = document.createElement("span");
+  t.className = "t";
+  t.textContent = title;
+  const s = document.createElement("span");
+  s.className = err ? "s err" : "s";
+  s.textContent = sub;
+  head.append(t, s);
+  menu.appendChild(head);
+}
+
+function friendlyProbeError(code?: string): string {
+  switch (code) {
+    case "no_js_runtime":
+      return T("pill.setup_tools");
+    case "components_missing":
+      return T("pill.install_tools");
+    case "app_unreachable":
+    case "timeout":
+      return T("pill.unreachable");
+    default:
+      return T("pill.fetch_fail");
+  }
+}
+
+/** A6: "Download playlist (N)" row on playlist pages (docs/05 §11.2). */
+function appendPlaylistRow(menu: HTMLElement): void {
+  if (!isPlaylistPage(location.href)) return;
+  const n = countPlaylistVideos(document);
+  if (n < 1) return;
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = "row";
+  const label = document.createElement("span");
+  label.textContent = T("pill.download_playlist");
+  b.appendChild(label);
+  const hint = document.createElement("span");
+  hint.className = "hint";
+  hint.textContent = String(n);
+  b.appendChild(hint);
+  b.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    menu.classList.remove("open");
+    void api.runtime
+      .sendMessage({ type: "pill-playlist" })
+      .catch(() => undefined);
+  });
+  menu.appendChild(b);
+}
+
+async function openFormatMenu(anchor: "pill" | "tab"): Promise<void> {
+  if (probing) return;
+  probing = true;
+  const menu = anchor === "tab" ? tabMenuEl : menuEl;
+  const inv = anchor === "tab" ? tabBtn : mainBtn;
+  const prevHtml = inv.innerHTML;
+  inv.innerHTML = `<span class="spin"></span>`;
+  inv.setAttribute("disabled", "");
+  menu.innerHTML = "";
+  menu.classList.add("open");
+  menuHead(menu, T("pill.fetching"), `yt-dlp · ${location.hostname}`);
+  const t0 = Date.now();
+  try {
+    const r = (await api.runtime.sendMessage({
+      type: "pill-probe",
+      pageUrl: location.href,
+    })) as { ok?: boolean; code?: string; probe?: ProbeInfo } | undefined;
+    menu.innerHTML = "";
+    if (!r?.ok) {
+      menuHead(menu, T("pill.fetch_fail"), friendlyProbeError(r?.code), true);
+      appendPlaylistRow(menu);
+    } else {
+      const probe = r.probe ?? null;
+      const secs = ((Date.now() - t0) / 1000).toFixed(1);
+      menuHead(
+        menu,
+        probe?.title?.trim() || document.title || location.hostname,
+        `${probe?.extractor ?? location.hostname} · yt-dlp · ${secs}s`,
+      );
+      for (const row of buildMenuRows(probe)) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "row";
+        const label = document.createElement("span");
+        label.textContent = row.label;
+        b.appendChild(label);
+        if (row.hint) {
+          const hint = document.createElement("span");
+          hint.className = "hint";
+          hint.textContent = row.hint;
+          b.appendChild(hint);
+        }
+        b.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          menu.classList.remove("open");
+          void sendPreset(row.preset);
+        });
+        menu.appendChild(b);
+      }
+      appendPlaylistRow(menu);
+    }
+    menu.classList.add("open");
+  } catch {
+    menu.innerHTML = "";
+    menuHead(menu, T("pill.fetch_fail"), friendlyProbeError(), true);
+    appendPlaylistRow(menu);
+    menu.classList.add("open");
+  } finally {
+    probing = false;
+    inv.innerHTML = prevHtml;
+    inv.removeAttribute("disabled");
+    if (anchor === "pill") armIdleHide();
+  }
+}
+
+tabBtn.addEventListener("click", (e) => {
+  e.stopPropagation();
+  if (tabMenuEl.classList.contains("open")) {
+    tabMenuEl.classList.remove("open");
+    return;
+  }
+  void openFormatMenu("tab");
+});
+tabBtn.addEventListener("pointerenter", () => clearTimers());
+tabMenuEl.addEventListener("pointerenter", () => clearTimers());
+tabMenuEl.addEventListener("pointerleave", () => {
+  clearTimers();
+  leaveTimer = setTimeout(() => tabMenuEl.classList.remove("open"), 350);
+});

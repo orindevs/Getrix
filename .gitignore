@@ -1,0 +1,33 @@
+/target
+**/target
+node_modules/
+dist/
+app/ui/dist/*
+!app/ui/dist/.gitkeep
+.env
+*.part
+*.part.meta
+/components/
+.DS_Store
+.hallmark/
+app/src-tauri/gen/
+extensions/chrome/key.pem
+extensions/dist/
+extensions/dist-zips/
+extensions/dist-test/
+extensions/node_modules/
+
+extensions/.build-temp/
+test-results/
+playwright-report/
+
+__pycache__/
+
+# Local distributor-only updater configuration and signing material.
+app/src-tauri/tauri.signed-updater.local.json
+*.key
+*.key.pub
+
+# Staged bundled media tools (scripts/fetch-media-tools.*)
+app/src-tauri/resources/media-tools/*
+!app/src-tauri/resources/media-tools/README.md

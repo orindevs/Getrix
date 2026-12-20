@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Full local gate (docs/12): formatting, clippy, workspace tests,
+# cargo deny/audit when installed, extension typecheck+tests, UI
+# typecheck. Run before every commit.
+# The Tauri shell (app/src-tauri) is checked separately where WebKit
+# deps exist — see docs/PLATFORM_STATUS.md.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+if ! command -v cargo >/dev/null 2>&1 && [ -x "$HOME/.arena/cargo/bin/cargo" ]; then
+  export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.arena/rustup}"
+  export CARGO_HOME="${CARGO_HOME:-$HOME/.arena/cargo}"
+  export PATH="$HOME/.arena/cargo/bin:$PATH"
+fi
+if ! command -v node >/dev/null 2>&1 && [ -x /tmp/node22/bin/node ]; then
+  export PATH="/tmp/node22/bin:$PATH"
+fi
+
+step() { echo "== $1"; }
+
+step "cargo fmt"
+cargo fmt --all --check
+
+step "cargo clippy (warnings denied)"
+cargo clippy --workspace --all-targets -- -D warnings
+
+step "cargo test --workspace"
+cargo test --workspace
+
+step "cargo deny + audit (when installed, docs/12 rule 2)"
+if command -v cargo-deny >/dev/null 2>&1 || cargo deny --version >/dev/null 2>&1; then
+  cargo deny check
+  cargo deny --manifest-path app/src-tauri/Cargo.toml --config deny.toml check
+else
+  echo "cargo-deny not installed — skipping (install: cargo install cargo-deny)"
+fi
+if command -v cargo-audit >/dev/null 2>&1 || cargo audit --version >/dev/null 2>&1; then
+  cargo audit
+  cargo audit --file app/src-tauri/Cargo.lock
+else
+  echo "cargo-audit not installed — skipping (install: cargo install cargo-audit)"
+fi
+
+step "extensions: typecheck + unit tests"
+if [ ! -d extensions/node_modules ]; then
+  echo "extensions/node_modules missing — run: cd extensions && npm install" >&2
+  exit 1
+fi
+(cd extensions && npx tsc --noEmit && npm test)
+
+step "app/ui: typecheck"
+if [ ! -d app/ui/node_modules ]; then
+  echo "app/ui/node_modules missing — run: cd app/ui && npm install" >&2
+  exit 1
+fi
+(cd app/ui && npm run typecheck)
+
+echo "check: all green"

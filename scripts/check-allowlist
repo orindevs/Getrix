@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Regenerate the app-side yt-dlp site allowlist and fail if the
+# committed file changed unreviewed (docs/05 section 11.1, docs/12).
+# The generator also validates the extension short list stays a
+# subset of the full extractor list.
+# Requires yt-dlp importable by python3 (CI pins yt-dlp==2026.12.06;
+# locally: pip install yt-dlp, or point PYTHON at a venv python).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+PY="${PYTHON:-python3}"
+if ! "$PY" -c "import yt_dlp" >/dev/null 2>&1; then
+  echo "yt-dlp not importable by $PY — install: pip install yt-dlp==2026.12.06" >&2
+  exit 1
+fi
+
+"$PY" extensions/scripts/generate-allowlist.py
+
+fail=0
+for f in crates/dm-media/src/site_allowlist.rs; do
+  [ -f "$f" ] || continue
+  if ! git diff --quiet -- "$f"; then
+    echo "ALLOWLIST CHANGED: $f (review the diff; bump the yt-dlp pin in CI together)" >&2
+    git diff --stat -- "$f" >&2 || true
+    fail=1
+  fi
+done
+[ "$fail" -eq 0 ] && echo "allowlist: up to date"
+exit "$fail"

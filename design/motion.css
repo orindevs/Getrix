@@ -1,0 +1,19 @@
+/* Getrix motion tokens. Rules from Emil Kowalski's skills (emil-design-eng, animate), under Hallmark's Floor:
+   animate transform and opacity only, never transition: all, every animation has a reduced-motion fallback. */
+:root{
+  --ease-out:cubic-bezier(.23,1,.32,1);      /* entrances, press, hover feedback: starts fast */
+  --ease-io:cubic-bezier(.77,0,.175,1);      /* things moving on screen */
+  --ease-drawer:cubic-bezier(.32,.72,0,1);   /* sheets and drawers */
+  --dur-instant:80ms; --dur-micro:120ms; --dur-short:200ms; --dur-modal:280ms; --dur-slow:360ms;
+  --press-scale:.97; --enter-scale:.96;      /* never animate from scale(0) */
+  --motion:1;                                /* 1 full, 0.4 reduced, 0 off: set by the Motion setting */
+}
+.press{transition:transform var(--dur-micro) var(--ease-out)}
+.press:active{transform:scale(var(--press-scale))}
+@media (hover:hover){.hoverable:hover{border-color:var(--color-muted)}}
+@keyframes row-in{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+@keyframes pop-in{from{opacity:0;transform:scale(var(--enter-scale))}to{opacity:1;transform:none}}
+@keyframes lane-in{from{opacity:.35;transform:scaleX(.6)}to{opacity:1;transform:none}}
+@keyframes pin-in{from{transform:scaleY(0)}to{transform:none}}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition-duration:.01ms!important}}
+/* Keyboard-initiated actions (command palette, shortcuts, Space to pause, list navigation) get NO animation. */

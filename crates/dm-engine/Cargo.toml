@@ -1,0 +1,28 @@
+[package]
+name = "dm-engine"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+rust-version.workspace = true
+description = "Rustfetch segmented download engine: probe, dynamic splitting, leased ranges, resume (Phase 1)"
+
+[features]
+# Research-only handoff; never enable in production until recovery is verified.
+experimental-publication-proof = []
+
+[dependencies]
+dm-core = { path = "../dm-core" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", default-features = false, features = ["time"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "time"] }

@@ -1,0 +1,5 @@
+# The independent desktop lockfile includes Tauri dependencies requiring 1.94.
+# Keep the application toolchain separate from the core workspace's MSRV.
+[toolchain]
+channel = "1.94.0"
+profile = "minimal"

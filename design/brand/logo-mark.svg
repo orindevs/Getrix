@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-label="Getrix mark">
+  <!-- Orange G monogram with download-arrow notch on the Getrix tile (#030201). -->
+  <rect width="1024" height="1024" rx="176" fill="#030201"/>
+  <!-- G ring: thick stroke, open on the right -->
+  <path d="M 750 300 A 300 300 0 1 0 750 724"
+        fill="none" stroke="#F97C3D" stroke-width="168" stroke-linecap="butt"/>
+  <!-- G crossbar into the centre -->
+  <rect x="540" y="428" width="250" height="168" fill="#F97C3D"/>
+  <!-- Downward arrow notch (download cue) -->
+  <polygon points="600,596 760,596 680,760" fill="#F97C3D"/>
+</svg>

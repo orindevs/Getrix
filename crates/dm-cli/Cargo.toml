@@ -1,0 +1,19 @@
+[package]
+name = "dm-cli"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+rust-version.workspace = true
+description = "Getrix command-line client: get/resume downloads on the Phase 1 engine"
+
+[dependencies]
+dm-core = { path = "../dm-core" }
+dm-engine = { path = "../dm-engine" }
+dm-grabber = { path = "../dm-grabber" }
+url = "2"
+dm-api = { path = "../dm-api", default-features = false }
+serde_json.workspace = true
+
+[dev-dependencies]
+dm-store = { path = "../dm-store" }
+tempfile = "3"

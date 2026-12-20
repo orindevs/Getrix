@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+version = "0.1.0"
+rust-version = "1.89"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+# Low-memory dev profile for the ~4 GB dev machine (docs/02 section 9).
+# Release builds run in CI only; never build --release locally.
+[profile.dev]
+debug = 1
+
+[profile.dev.package."*"]
+opt-level = 1
+debug = 0
+
+# Local compatibility patch replaces vulnerable ringbuf 0.4; see vendor note.
+[patch.crates-io]
+librqbit-utp = { path = "vendor/librqbit-utp" }
+librqbit = { path = "vendor/librqbit" }
+librqbit-tracker-comms = { path = "vendor/librqbit-tracker-comms" }

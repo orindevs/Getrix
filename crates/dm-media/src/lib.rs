@@ -1,0 +1,49 @@
+//! yt-dlp media engine (docs/06).
+//!
+//! - [`probe`]: `yt-dlp -J` probing into typed models, 30 s timeout,
+//!   10 min cache in [`delegate::MediaManager`].
+//! - [`components`]: managed yt-dlp / Deno / ffmpeg downloads with
+//!   checksum verification and rollback (never bundled, docs/06 §2).
+//! - [`delegate`]: Delegate-mode execution — yt-dlp downloads/merges,
+//!   JSON progress lines, pause/resume/cancel with process-tree
+//!   cleanup, max 2 simultaneous jobs.
+//! - [`error`]: docs/06 §8 guided-fix taxonomy + secret redaction.
+//!
+//! Accelerated mode (docs/06 §3) is not in this milestone; Delegate is
+//! the default and fallback. The original spike surface
+//! (`probe_args`, `parse_probe`, `parse_progress_line`) is preserved.
+
+pub mod accelerated;
+pub mod components;
+pub mod delegate;
+pub mod error;
+pub mod model;
+pub mod probe;
+pub mod proc;
+pub mod site_allowlist;
+
+pub use accelerated::{is_plain_https_format, AcceleratedJob, AcceleratedParams};
+pub use components::{
+    ComponentEntry, ComponentKind, ComponentManager, InstalledComponent, UpdateStatus,
+    VersionRecord, UPDATE_CHECK_INTERVAL_SECS,
+};
+pub use delegate::{
+    DelegateJob, JobSnapshot, JobSpec, MediaManager, Stage, DEFAULT_OUTPUT_TEMPLATE,
+    DOWNLOAD_TEMPLATE, MAX_PARALLEL_JOBS, PROBE_CACHE_TTL,
+};
+pub use error::{classify, redact, ErrorKind, MediaError};
+pub use model::{
+    parse_progress_line, preset_audio_format, preset_selector, Chapter, EntryInfo, Format,
+    MediaInfo, Progress, Subtitle,
+};
+pub use probe::{
+    build_probe_args, parse_probe, probe_args, run_probe, validate_cookies, validate_media_url,
+    validate_proxy, CookiesMode, ProbeOptions,
+};
+pub use proc::scrubbed_command;
+
+/// Convenience probe with default options (30 s timeout, no auth).
+/// Kept from the original spike surface.
+pub fn probe_url(ytdlp: &std::path::Path, url: &str) -> Result<MediaInfo, MediaError> {
+    run_probe(ytdlp, url, &ProbeOptions::default())
+}

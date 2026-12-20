@@ -1,0 +1,7 @@
+{
+  "name": "com.getrix.host",
+  "description": "Getrix native messaging host",
+  "path": "/usr/lib/getrix/dm-nmhost",
+  "type": "stdio",
+  "allowed_origins": ["chrome-extension://imdbbkcepopjmgojcpmaacnbgeocbgcd/"]
+}

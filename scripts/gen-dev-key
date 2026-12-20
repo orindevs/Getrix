@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""Generate a disposable Chrome development key, never in the repository."""
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+root = Path(__file__).resolve().parent.parent
+key_dir = Path.home() / '.config' / 'getrix'
+key_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+key_dir = key_dir.resolve()
+if key_dir == root or root in key_dir.parents:
+    raise SystemExit('Refusing to place the private key inside the repository')
+os.chmod(key_dir, 0o700)
+key_path = key_dir / 'chrome-dev-key.pem'
+manifest_path = root / 'extensions/chrome/manifest.json'
+manifest = manifest_path.read_text()
+match = re.search(r'("key"\s*:\s*")([^"]+)(")', manifest)
+if not match:
+    raise SystemExit('Chrome manifest has no public key')
+old_der = base64.b64decode(match.group(2), validate=True)
+def extension_id(der):
+    return ''.join(chr(ord('a') + int(c, 16)) for c in hashlib.sha256(der).hexdigest()[:32])
+old_id = extension_id(old_der)
+# Validate all known pins before changing either the key or any source file.
+paths = [root / 'app/src-tauri/src/main.rs', root / 'extensions/native-messaging-hosts/README.md']
+paths += sorted((root / 'extensions/native-messaging-hosts/chrome').glob('*.json'))
+paths += [p for p in (root / 'scripts').iterdir() if p.is_file() and p.name != 'gen-dev-key' and old_id in p.read_text(errors='ignore')]
+contents = {p: p.read_text() for p in paths}
+if old_id not in contents[paths[0]]:
+    raise SystemExit('App Chrome ID does not match manifest key; refusing to rotate')
+# Private key is generated in its destination directory with restrictive mode.
+fd, tmp = tempfile.mkstemp(prefix='.chrome-dev-', dir=key_dir)
+os.close(fd)
+try:
+    subprocess.run(['openssl', 'genpkey', '-algorithm', 'RSA', '-pkeyopt', 'rsa_keygen_bits:2048', '-out', tmp], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    der = subprocess.check_output(['openssl', 'pkey', '-in', tmp, '-pubout', '-outform', 'DER'], stderr=subprocess.DEVNULL)
+    new_id = extension_id(der)
+    public = base64.b64encode(der).decode('ascii')
+    # Templates with placeholder IDs must also match the generated development build.
+    for p, text in contents.items():
+        text = text.replace(old_id, new_id)
+        if p.parent.name == 'chrome' and p.suffix == '.json':
+            text = text.replace('__PUBLISHED_EXTENSION_ID__', new_id)
+            json.loads(text)
+        p.write_text(text)
+    manifest_path.write_text(manifest[:match.start(2)] + public + manifest[match.end(2):])
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, key_path)
+finally:
+    if os.path.exists(tmp):
+        os.unlink(tmp)
+print(f'Development Chrome extension ID: {new_id}')
+print(f'Disposable private key: {key_path}')

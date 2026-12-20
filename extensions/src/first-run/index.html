@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="description" content="Welcome to Getrix: set up download takeover in three short steps.">
+<title data-i18n="fr.welcome">Welcome to Getrix</title>
+<link rel="stylesheet" href="../shared/pages.css">
+</head>
+<body class="firstrun">
+  <img class="hero-icon" src="../icons/icon-128.png" alt="">
+  <div class="steps" aria-hidden="true">
+    <span class="step done" id="stepBar1"></span>
+    <span class="step" id="stepBar2"></span>
+    <span class="step" id="stepBar3"></span>
+  </div>
+
+  <section id="step1">
+    <h1 data-i18n="fr.tagline">Downloads, handled by Getrix</h1>
+    <p data-i18n="fr.intro">Getrix takes over downloads: segmented transfers, pause and resume, queues, categories.</p>
+    <p><span data-i18n="fr.hold">Hold</span> <span class="kbd">Alt</span> <span data-i18n="fr.and_click">and click any link to keep that one
+    download in the browser. Right-click anything for “Download with
+    Getrix”, and hover a video for the in-page pill.</span></p>
+    <div class="row" style="justify-content:flex-end;margin-top:16px">
+      <button class="btn primary" id="toStep2" type="button" data-i18n="fr.continue">Continue</button>
+    </div>
+  </section>
+
+  <section id="step2" class="hidden">
+    <h1 data-i18n="fr.cookies_h">Optional: cookies</h1>
+    <p data-i18n="fr.cookies_body">Some files sit behind a login. If you allow it, the extension
+    forwards the site’s cookies to the Getrix app on this machine so
+    those downloads work. Cookies are never logged or sent anywhere
+    else, and you can turn this off any time.</p>
+    <p class="small" id="cookieResult" data-i18n="fr.cookies_default">The cookies permission is off by default.</p>
+    <div class="row" style="justify-content:flex-end;margin-top:16px">
+      <button class="btn ghost" id="skipCookies" type="button" data-i18n="fr.not_now">Not now</button>
+      <button class="btn" id="allowCookies" type="button" data-i18n="fr.allow_cookies">Allow cookies</button>
+      <button class="btn primary hidden" id="toStep3" type="button" data-i18n="fr.continue">Continue</button>
+    </div>
+  </section>
+
+  <section id="step3" class="hidden">
+    <h1 data-i18n="fr.connect_h">Connect to the app</h1>
+    <p data-i18n="fr.connect_body">The extension talks to Getrix through a small native-messaging
+    host. If Getrix isn’t installed yet, this step will fail. That is
+    fine: it connects automatically once the app runs.</p>
+    <p class="small" id="connResult" data-i18n="fr.not_tested">Not tested yet.</p>
+    <div class="row" style="justify-content:flex-end;margin-top:16px">
+      <button class="btn" id="testConn" type="button" data-i18n="fr.test">Test connection</button>
+      <button class="btn" id="repairBtn" type="button" data-i18n="fr.repair">Repair connection</button>
+      <button class="btn" id="openApp" type="button" data-i18n="fr.open_getrix">Open Getrix</button>
+      <button class="btn primary" id="finishBtn" type="button" data-i18n="fr.finish">Finish</button>
+    </div>
+  </section>
+
+  <script src="first-run.js"></script>
+</body>
+</html>

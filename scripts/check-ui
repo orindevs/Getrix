@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Design gates (docs/12 rule 2): Hallmark sloplint, then Playwright
+# + axe. Chromium only, one worker.
+# Owner-run on a desktop: installs the Chromium browser build on
+# first run, then runs app/ui/tests against the Vite dev server
+# (mock transport, no Tauri shell needed). Output stays short:
+# one line per test plus a summary.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT/app/ui"
+
+if ! command -v node >/dev/null 2>&1 && [ -x /tmp/node22/bin/node ]; then
+  export PATH="/tmp/node22/bin:$PATH"
+fi
+
+if [ ! -d node_modules ]; then
+  echo "== npm install"
+  npm install
+fi
+
+echo "== sloplint (Hallmark design gate; FAILs block, WARNs report)"
+SLOPLINT="$ROOT/.agents/skills/hallmark/scripts/sloplint.mjs"
+if [ -f "$SLOPLINT" ]; then
+  node "$SLOPLINT" "$ROOT/app/ui/src" "$ROOT/extensions/src"
+else
+  echo "sloplint not found at $SLOPLINT — skipping (run from a full repo checkout)"
+fi
+
+echo "== playwright install chromium (cached after first run)"
+npx playwright install chromium
+
+echo "== playwright test (chromium, 1 worker)"
+npx playwright test
+
+echo "check-ui: all green"

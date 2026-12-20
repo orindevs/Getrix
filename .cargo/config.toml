@@ -1,0 +1,7 @@
+# Low-RAM settings for the ~4 GB dev machine (docs/02 section 9, AGENTS.md).
+# Release and cross-platform builds run in GitHub Actions.
+[build]
+jobs = 2
+incremental = true
+# Uncomment on the dev machine if installed (do not commit a machine-specific linker):
+# rustc-wrapper = "sccache"

@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="description" content="Getrix picker: choose links and media from the current page to download.">
+<title data-i18n="pick.title">Getrix picker: download from page</title>
+<link rel="stylesheet" href="../shared/pages.css">
+</head>
+<body class="picker">
+  <div class="row spread">
+    <div>
+      <h1 id="pickerTitle" data-i18n="pick.heading">Download from page</h1>
+      <p class="small mono" id="pageUrl" style="margin:0"></p>
+    </div>
+    <div class="seg" role="group" data-i18n-aria="pick.picker_mode" aria-label="Picker mode">
+      <button type="button" id="modeLinks" aria-pressed="true" data-i18n="pick.links">Links</button>
+      <button type="button" id="modeMedia" aria-pressed="false" data-i18n="pick.media">Media</button>
+    </div>
+  </div>
+
+  <div class="toolbar">
+    <input type="search" id="filterText" data-i18n-placeholder="pick.filter_ph" placeholder="Filter by name or URL…" style="width:220px" data-i18n-aria="pick.filter" aria-label="Filter">
+    <span class="sep"></span>
+    <div class="chips" id="kindChips"></div>
+    <span class="sep"></span>
+    <label class="row small"><input type="checkbox" class="switch" id="sameDomain"> <span data-i18n="pick.same_domain">Same domain</span></label>
+    <label class="row small"><input type="checkbox" class="switch" id="dedupeToggle" checked> <span data-i18n="pick.dedupe">Dedupe</span></label>
+    <label class="row small"><span data-i18n="pick.min_size">Min size</span>
+      <select id="minSize" data-i18n-aria="pick.min_size_label" aria-label="Minimum size">
+        <option value="0" data-i18n="pick.any">Any</option>
+        <option value="1048576">1 MB</option>
+        <option value="10485760">10 MB</option>
+        <option value="104857600">100 MB</option>
+        <option value="1073741824">1 GB</option>
+      </select>
+    </label>
+  </div>
+
+  <div class="toolbar">
+    <button class="btn" id="selAll" type="button" data-i18n="pick.select_all">Select all</button>
+    <button class="btn" id="selNone" type="button" data-i18n="pick.none">None</button>
+    <button class="btn" id="selInvert" type="button" data-i18n="pick.invert">Invert</button>
+    <span class="muted small grow" id="probeNote" data-i18n="pick.sizes_probe">Sizes probe in the background.</span>
+  </div>
+
+  <div id="supportedBar" class="supported-bar hidden">
+    <span class="small" data-i18n="pick.page_media">This page can be downloaded with format choices.</span>
+    <button class="btn primary" id="supportedBtn" type="button" data-i18n="pick.choose_formats">Choose formats in Getrix</button>
+  </div>
+
+  <div id="rows"></div>
+  <p class="muted small hidden" id="emptyNote"></p>
+
+  <footer class="picker-foot">
+    <span class="mono" id="selSummary">0 selected</span>
+    <span class="progress-line grow" id="progressLine"></span>
+    <button class="btn primary" id="downloadBtn" type="button" data-i18n="pick.download">Download</button>
+    <button class="btn ghost" id="closeBtn" type="button" data-i18n="pick.close">Close</button>
+  </footer>
+
+  <script src="picker.js"></script>
+</body>
+</html>

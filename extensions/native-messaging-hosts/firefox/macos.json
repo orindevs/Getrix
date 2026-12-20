@@ -1,0 +1,7 @@
+{
+  "name": "com.getrix.host",
+  "description": "Getrix native messaging host",
+  "path": "/Applications/Getrix.app/Contents/MacOS/dm-nmhost",
+  "type": "stdio",
+  "allowed_extensions": ["getrix@getrix.app"]
+}

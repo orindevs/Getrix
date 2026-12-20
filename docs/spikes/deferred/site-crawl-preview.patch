@@ -1,0 +1,3151 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index b0288c3..ce15275 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -732,6 +732,7 @@ name = "dm-grabber"
+ version = "0.1.0"
+ dependencies = [
+  "reqwest 0.12.28",
++ "robotxt",
+  "scraper",
+  "thiserror 2.0.21",
+  "url",
+@@ -2868,6 +2869,15 @@ dependencies = [
+  "libc",
+ ]
+ 
++[[package]]
++name = "robotxt"
++version = "0.7.0"
++dependencies = [
++ "bstr",
++ "thiserror 2.0.21",
++ "url",
++]
++
+ [[package]]
+ name = "rsqlite-vfs"
+ version = "0.2.0"
+diff --git a/Cargo.toml b/Cargo.toml
+index 731e50b..e5a4fc9 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,6 +1,7 @@
+ [workspace]
+ resolver = "2"
+ members = ["crates/*"]
++exclude = ["vendor/robotxt"]
+ 
+ [workspace.package]
+ edition = "2021"
+diff --git a/crates/dm-grabber/Cargo.toml b/crates/dm-grabber/Cargo.toml
+index f5adc84..ab91a7b 100644
+--- a/crates/dm-grabber/Cargo.toml
++++ b/crates/dm-grabber/Cargo.toml
+@@ -11,3 +11,4 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking",
+ url = "2"
+ thiserror.workspace = true
+ scraper = { version = "=0.24.0", default-features = false }
++robotxt = { path = "../../vendor/robotxt", default-features = false, features = ["parser"] }
+diff --git a/crates/dm-grabber/src/crawl.rs b/crates/dm-grabber/src/crawl.rs
+new file mode 100644
+index 0000000..c2231bb
+--- /dev/null
++++ b/crates/dm-grabber/src/crawl.rs
+@@ -0,0 +1,412 @@
++//! In-memory, same-origin preview crawler experiment. Not integrated in Getrix.
++//! It does not save or rewrite files, support domain scope or
++//! enforce an on-wire byte limit. Never expose it as the finished site grabber.
++use crate::{
++    frontier::{Frontier, FrontierError, Limits},
++    html,
++    net::{FetchError, FetchHop, Fetcher, Page},
++};
++use std::{
++    collections::HashSet,
++    time::{Duration, Instant},
++};
++use url::Url;
++
++const MAX_PAGES: usize = 128;
++const MAX_BYTES: u64 = 16 * 1024 * 1024;
++const MAX_RESPONSE: usize = 1024 * 1024;
++const MAX_REDIRECTS: usize = 5;
++
++#[derive(Clone, Copy, Debug)]
++pub struct PreviewLimits {
++    pub pages: usize,
++    pub depth: u16,
++    pub total_body_bytes: u64,
++    pub response_body_bytes: usize,
++    pub delay: Duration,
++    pub respect_robots: bool,
++}
++#[derive(Debug, thiserror::Error)]
++pub enum CrawlError {
++    #[error("invalid preview limits")]
++    Invalid,
++    #[error("frontier error: {0}")]
++    Frontier(#[from] FrontierError),
++    #[error("fetch failed: {0}")]
++    Fetch(#[from] FetchError),
++    #[error("redirect leaves the starting origin or exceeds the limit")]
++    Redirect,
++    #[error("robots policy is unavailable, malformed, or requires too long a delay")]
++    Robots,
++}
++
++/// A successful, fully collected preview; all bodies are held in memory.
++pub struct Preview {
++    pub pages: Vec<Page>,
++    pub requested: usize,
++    pub body_bytes: u64,
++}
++
++/// Fetch a bounded, same-origin preview, serially. Redirects undergo the same
++/// scope and SSRF checks and the same delay as ordinary requests. No result is
++/// returned on error. Optional robots are checked on every same-origin hop;
++/// this preview provides no disk IO.
++pub fn preview(start: Url, limits: PreviewLimits) -> Result<Preview, CrawlError> {
++    let fetcher = Fetcher::new()?;
++    preview_with(start, limits, |url, cap, scope| {
++        fetcher.fetch_one(url, cap, scope)
++    })
++}
++
++pub(crate) fn preview_with<F>(
++    start: Url,
++    limits: PreviewLimits,
++    mut fetch: F,
++) -> Result<Preview, CrawlError>
++where
++    F: FnMut(Url, usize, &dyn Fn(&Url) -> bool) -> Result<FetchHop, FetchError>,
++{
++    if limits.pages == 0
++        || limits.pages > MAX_PAGES
++        || limits.depth > 16
++        || limits.total_body_bytes == 0
++        || limits.total_body_bytes > MAX_BYTES
++        || limits.response_body_bytes == 0
++        || limits.response_body_bytes > MAX_RESPONSE
++        || limits.delay > Duration::from_secs(60)
++    {
++        return Err(CrawlError::Invalid);
++    }
++    let mut frontier = Frontier::new(
++        start.clone(),
++        Limits {
++            max_pages: limits.pages,
++            max_depth: limits.depth,
++            max_bytes: limits.total_body_bytes,
++        },
++    )?;
++    let mut pages = Vec::new();
++    let mut visited = HashSet::new();
++    let mut last_request: Option<Instant> = None;
++    let mut requested = 0;
++    let mut body_bytes = 0u64;
++    let mut delay = limits.delay;
++    let mut robots = None;
++    if limits.respect_robots {
++        let mut url = start.join("/robots.txt").map_err(|_| CrawlError::Invalid)?;
++        let mut seen_robots = HashSet::new();
++        let mut result = None;
++        for hop in 0..=MAX_REDIRECTS {
++            url.set_fragment(None);
++            if !frontier.allows(&url) || !seen_robots.insert(url.clone()) {
++                return Err(CrawlError::Robots);
++            }
++            wait_for_delay(&mut last_request, delay);
++            requested += 1;
++            let cap = (limits.total_body_bytes as usize).min(robotxt::BYTE_LIMIT);
++            let response = fetch(url, cap, &|target| frontier.allows(target))?;
++            // Measure the next delay from completion, not before DNS resolution:
++            // a slow lookup must not shorten the interval between requests.
++            last_request = Some(Instant::now());
++            match response {
++                FetchHop::Redirect(next) if hop < MAX_REDIRECTS => url = next,
++                FetchHop::Redirect(_) => return Err(CrawlError::Robots),
++                FetchHop::Page(page) => {
++                    if page.body.len() > cap {
++                        return Err(CrawlError::Robots);
++                    }
++                    body_bytes = page.body.len() as u64;
++                    frontier.account_external(body_bytes)?;
++                    if page.status == reqwest::StatusCode::OK {
++                        std::str::from_utf8(&page.body).map_err(|_| CrawlError::Robots)?;
++                        result = Some(robotxt::Robots::parse(&page.body, "Getrix"));
++                    } else if page.status.as_u16() == 404 || page.status.as_u16() == 410 {
++                        result = Some(robotxt::Robots::allow_all());
++                    } else {
++                        return Err(CrawlError::Robots);
++                    }
++                    break;
++                }
++            }
++        }
++        let policy = result.ok_or(CrawlError::Robots)?;
++        if let Some(site_delay) = policy.crawl_delay() {
++            if site_delay > Duration::from_secs(60) {
++                return Err(CrawlError::Robots);
++            }
++            delay = delay.max(site_delay);
++        }
++        robots = Some(policy);
++    }
++    while let Some((item, remaining)) = frontier.next_page()? {
++        let mut url = item.url;
++        let mut body_length = 0;
++        for hop in 0..=MAX_REDIRECTS {
++            url.set_fragment(None);
++            if !frontier.allows(&url) {
++                return Err(CrawlError::Redirect);
++            }
++            if robots
++                .as_ref()
++                .is_some_and(|policy| !policy.is_url_allowed(&url))
++            {
++                break;
++            }
++            if !visited.insert(url.clone()) {
++                break;
++            }
++            wait_for_delay(&mut last_request, delay);
++            requested += 1;
++            let cap = limits.response_body_bytes.min(remaining as usize);
++            let response = fetch(url, cap, &|target| frontier.allows(target))?;
++            // Measure the next delay from completion, not before DNS resolution:
++            // a slow lookup must not shorten the interval between requests.
++            last_request = Some(Instant::now());
++            match response {
++                FetchHop::Redirect(next) if hop < MAX_REDIRECTS => url = next,
++                FetchHop::Redirect(_) => return Err(CrawlError::Redirect),
++                FetchHop::Page(page) => {
++                    body_length = page.body.len() as u64;
++                    // A malicious test adapter must not be able to bypass the budget.
++                    if body_length > remaining || body_length > limits.response_body_bytes as u64 {
++                        return Err(CrawlError::Frontier(FrontierError::Budget));
++                    }
++                    if page.status.is_success()
++                        && page.content_type.as_deref().is_some_and(|ct| {
++                            ct.split(';')
++                                .next()
++                                .unwrap_or("")
++                                .trim()
++                                .eq_ignore_ascii_case("text/html")
++                        })
++                    {
++                        if let Ok(urls) = html::discover(&page.body, &page.url) {
++                            for discovered in urls {
++                                frontier.discover(&page.url, item.depth, discovered.as_str());
++                            }
++                        }
++                    }
++                    pages.push(page);
++                    break;
++                }
++            }
++        }
++        frontier.finish(body_length)?;
++        body_bytes += body_length;
++    }
++    Ok(Preview {
++        pages,
++        requested,
++        body_bytes,
++    })
++}
++
++fn wait_for_delay(last_request: &mut Option<Instant>, delay: Duration) {
++    if let Some(last) = *last_request {
++        if let Some(wait) = delay.checked_sub(last.elapsed()) {
++            std::thread::sleep(wait);
++        }
++    }
++    *last_request = Some(Instant::now());
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use reqwest::StatusCode;
++    fn config() -> PreviewLimits {
++        PreviewLimits {
++            pages: 4,
++            depth: 1,
++            total_body_bytes: 1024,
++            response_body_bytes: 512,
++            delay: Duration::ZERO,
++            respect_robots: false,
++        }
++    }
++    fn page(url: Url, body: &str) -> FetchHop {
++        FetchHop::Page(Page {
++            url,
++            status: StatusCode::OK,
++            content_type: Some("text/html; charset=utf-8".into()),
++            body: body.as_bytes().to_vec(),
++        })
++    }
++    #[test]
++    fn breadth_first_scope_depth_dedup_and_body_budget() {
++        let start = Url::parse("https://example.org/").unwrap();
++        let got = preview_with(start, config(), |url, cap, scope| {
++            assert!(scope(&url));
++            let body = match url.path() {
++                "/" => "<a href='/a'>a</a><a href='/b#x'>b</a><a href='https://evil.org/'>x</a>",
++                "/a" => "<a href='/deep'>deep</a><a href='/b'>b</a>",
++                _ => "ok",
++            };
++            assert!(body.len() <= cap);
++            Ok(page(url, body))
++        })
++        .unwrap();
++        assert_eq!(
++            got.pages.iter().map(|p| p.url.path()).collect::<Vec<_>>(),
++            ["/", "/a", "/b"]
++        );
++        assert_eq!(got.requested, 3);
++        assert_eq!(
++            got.body_bytes as usize,
++            got.pages.iter().map(|p| p.body.len()).sum()
++        );
++    }
++    #[test]
++    fn redirects_respect_scope_limit_and_already_seen_urls() {
++        let start = Url::parse("https://example.org/").unwrap();
++        let err = preview_with(start.clone(), config(), |_, _, _| {
++            Ok(FetchHop::Redirect(Url::parse("http://127.0.0.1/").unwrap()))
++        });
++        assert!(matches!(err, Err(CrawlError::Redirect)));
++        let got = preview_with(start.clone(), config(), |url, _, _| {
++            Ok(FetchHop::Redirect(url))
++        })
++        .unwrap();
++        assert_eq!((got.requested, got.pages.len()), (1, 0));
++        let err = preview_with(start, config(), |url, _, _| {
++            let n = url
++                .path()
++                .trim_start_matches('/')
++                .parse::<usize>()
++                .unwrap_or(0)
++                + 1;
++            Ok(FetchHop::Redirect(url.join(&format!("/{n}")).unwrap()))
++        });
++        assert!(matches!(err, Err(CrawlError::Redirect)));
++    }
++    #[test]
++    fn robots_obeyed_for_each_page_and_redirect_and_charged_to_budget() {
++        let start = Url::parse("https://example.org/").unwrap();
++        let rules = "User-Agent: Getrix\nDisallow: /private\nAllow: /private/open\n";
++        let mut seen = Vec::new();
++        let got = preview_with(start, PreviewLimits { respect_robots: true, ..config() }, |url, _, _| {
++            seen.push(url.path().to_string());
++            match url.path() {
++                "/robots.txt" => Ok(page(url, rules)),
++                "/" => Ok(page(url, "<a href='/private'>x</a><a href='/private/open'>y</a><a href='/redir'>r</a>")),
++                "/redir" => Ok(FetchHop::Redirect(url.join("/private/secret").unwrap())),
++                _ => Ok(page(url, "allowed")),
++            }
++        }).unwrap();
++        assert_eq!(seen, ["/robots.txt", "/", "/private/open", "/redir"]);
++        assert_eq!(got.requested, 4);
++        assert_eq!(
++            got.body_bytes as usize,
++            rules.len() + got.pages.iter().map(|p| p.body.len()).sum::<usize>()
++        );
++    }
++    #[test]
++    fn robots_missing_allows_but_disallowed_root_is_not_fetched() {
++        let start = Url::parse("https://example.org/").unwrap();
++        for status in [404, 410] {
++            let mut count = 0;
++            let got = preview_with(
++                start.clone(),
++                PreviewLimits {
++                    respect_robots: true,
++                    ..config()
++                },
++                |url, _, _| {
++                    count += 1;
++                    if url.path() == "/robots.txt" {
++                        Ok(FetchHop::Page(Page {
++                            url,
++                            status: StatusCode::from_u16(status).unwrap(),
++                            content_type: None,
++                            body: vec![],
++                        }))
++                    } else {
++                        Ok(page(url, "ok"))
++                    }
++                },
++            )
++            .unwrap();
++            assert_eq!((count, got.pages.len()), (2, 1));
++        }
++        let mut count = 0;
++        let got = preview_with(
++            start,
++            PreviewLimits {
++                respect_robots: true,
++                ..config()
++            },
++            |url, _, _| {
++                count += 1;
++                assert_eq!(url.path(), "/robots.txt");
++                Ok(page(url, "User-Agent: Getrix\nDisallow: /\n"))
++            },
++        )
++        .unwrap();
++        assert_eq!((count, got.pages.len()), (1, 0));
++    }
++
++    #[test]
++    fn robots_errors_and_excessive_delay_fail_closed() {
++        let start = Url::parse("https://example.org/").unwrap();
++        for status in [206, 401, 403, 429, 500] {
++            let got = preview_with(
++                start.clone(),
++                PreviewLimits {
++                    respect_robots: true,
++                    ..config()
++                },
++                |url, _, _| {
++                    Ok(FetchHop::Page(Page {
++                        url,
++                        status: StatusCode::from_u16(status).unwrap(),
++                        content_type: None,
++                        body: vec![],
++                    }))
++                },
++            );
++            assert!(matches!(got, Err(CrawlError::Robots)), "{status}");
++        }
++        let got = preview_with(
++            start.clone(),
++            PreviewLimits {
++                respect_robots: true,
++                ..config()
++            },
++            |url, _, _| Ok(page(url, "User-Agent: Getrix\nCrawl-delay: 61\n")),
++        );
++        assert!(matches!(got, Err(CrawlError::Robots)));
++        let got = preview_with(
++            start,
++            PreviewLimits {
++                respect_robots: true,
++                ..config()
++            },
++            |url, _, _| {
++                Ok(FetchHop::Page(Page {
++                    url,
++                    status: StatusCode::OK,
++                    content_type: None,
++                    body: vec![0xff],
++                }))
++            },
++        );
++        assert!(matches!(got, Err(CrawlError::Robots)));
++    }
++
++    #[test]
++    fn caps_fail_closed_even_if_adapter_misbehaves() {
++        let start = Url::parse("https://example.org/").unwrap();
++        let err = preview_with(
++            start,
++            PreviewLimits {
++                total_body_bytes: 2,
++                ..config()
++            },
++            |url, _, _| Ok(page(url, "abc")),
++        );
++        assert!(matches!(
++            err,
++            Err(CrawlError::Frontier(FrontierError::Budget))
++        ));
++    }
++}
+diff --git a/crates/dm-grabber/src/frontier.rs b/crates/dm-grabber/src/frontier.rs
+index 6c74be0..82cac44 100644
+--- a/crates/dm-grabber/src/frontier.rs
++++ b/crates/dm-grabber/src/frontier.rs
+@@ -83,6 +83,15 @@ impl Frontier {
+         }
+         Ok(next.map(|item| (item, self.limits.max_bytes - self.bytes)))
+     }
++    /// Charge a bounded auxiliary response (for example robots.txt) while no
++    /// page is in flight. This counts retained body bytes, not wire traffic.
++    pub fn account_external(&mut self, bytes: u64) -> Result<(), FrontierError> {
++        if self.in_flight || bytes > self.limits.max_bytes - self.bytes {
++            return Err(FrontierError::Budget);
++        }
++        self.bytes += bytes;
++        Ok(())
++    }
+     /// Account actual response bytes even for failed fetches. The caller must
+     /// not fetch beyond the budget provided by `next_page`.
+     pub fn finish(&mut self, bytes: u64) -> Result<(), FrontierError> {
+diff --git a/crates/dm-grabber/src/lib.rs b/crates/dm-grabber/src/lib.rs
+index 88c45c4..563fb6a 100644
+--- a/crates/dm-grabber/src/lib.rs
++++ b/crates/dm-grabber/src/lib.rs
+@@ -5,3 +5,5 @@ pub mod net;
+ pub mod frontier;
+ 
+ pub mod html;
++
++pub mod crawl;
+diff --git a/crates/dm-grabber/src/net.rs b/crates/dm-grabber/src/net.rs
+index 83ff426..2c3fa00 100644
+--- a/crates/dm-grabber/src/net.rs
++++ b/crates/dm-grabber/src/net.rs
+@@ -194,7 +194,7 @@ impl Fetcher {
+         Err(FetchError::Redirect)
+     }
+ 
+-    fn fetch_one_inner(
++    pub(crate) fn fetch_one_inner(
+         &self,
+         mut url: Url,
+         max_bytes: usize,
+@@ -224,6 +224,7 @@ impl Fetcher {
+             return Err(FetchError::Rejected);
+         }
+         let mut builder = Client::builder()
++            .user_agent(concat!("Getrix/", env!("CARGO_PKG_VERSION")))
+             .no_proxy()
+             .redirect(Policy::none())
+             .connect_timeout(Duration::from_secs(5))
+@@ -436,6 +437,92 @@ mod tests {
+         ));
+         assert_eq!(count.load(Ordering::SeqCst), 4);
+     }
++    #[test]
++    fn preview_crawls_loopback_fixture_and_blocks_private_redirect() {
++        use crate::crawl::{preview_with, CrawlError, PreviewLimits};
++        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
++        listener.set_nonblocking(true).unwrap();
++        let addr = listener.local_addr().unwrap();
++        let requests = Arc::new(AtomicUsize::new(0));
++        let seen = requests.clone();
++        std::thread::spawn(move || {
++            let until = std::time::Instant::now() + Duration::from_secs(3);
++            while std::time::Instant::now() < until {
++                match listener.accept() {
++                    Ok((mut socket, _)) => {
++                        seen.fetch_add(1, Ordering::SeqCst);
++                        let mut input = [0u8; 2048];
++                        let n = socket.read(&mut input).unwrap_or(0);
++                        let request = String::from_utf8_lossy(&input[..n]);
++                        let (status, body, extra) = if request.starts_with("GET /robots.txt ") {
++                            ("200 OK", "User-agent: Getrix\nDisallow: /safe\n", "")
++                        } else if request.starts_with("GET /redirect ") {
++                            ("302 Found", "", "Location: http://127.0.0.2/private\r\n")
++                        } else if request.starts_with("GET /safe ") {
++                            ("200 OK", "<a href='/deeper'>deep</a>", "")
++                        } else if request.starts_with("GET /bad ") {
++                            ("200 OK", "<a href='/redirect'>redirect</a>", "")
++                        } else {
++                            (
++                                "200 OK",
++                                "<a href='/safe'>safe</a><a href='/safe#again'>again</a>",
++                                "",
++                            )
++                        };
++                        let response = format!("HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{body}", body.len());
++                        let _ = socket.write_all(response.as_bytes());
++                    }
++                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
++                        std::thread::sleep(Duration::from_millis(2))
++                    }
++                    Err(_) => break,
++                }
++            }
++        });
++        let fetcher = Fetcher::new().unwrap();
++        let resolver = |_: &str, port: u16| Ok(vec![SocketAddr::new(addr.ip(), port)]);
++        let test_allow = |ip| ip == IpAddr::V4(Ipv4Addr::LOCALHOST);
++        let limits = PreviewLimits {
++            pages: 4,
++            depth: 1,
++            total_body_bytes: 4096,
++            response_body_bytes: 2048,
++            delay: Duration::from_millis(10),
++            respect_robots: false,
++        };
++        let root = Url::parse(&format!("http://fixture.invalid:{}/", addr.port())).unwrap();
++        let t = std::time::Instant::now();
++        let result = preview_with(root.clone(), limits, |url, cap, scope| {
++            fetcher.fetch_one_inner(url, cap, scope, &resolver, test_allow)
++        })
++        .unwrap();
++        assert_eq!(
++            result
++                .pages
++                .iter()
++                .map(|p| p.url.path())
++                .collect::<Vec<_>>(),
++            ["/", "/safe"]
++        );
++        assert_eq!(result.requested, 2);
++        assert!(t.elapsed() >= Duration::from_millis(10));
++        let result = preview_with(root.join("/bad").unwrap(), limits, |url, cap, scope| {
++            fetcher.fetch_one_inner(url, cap, scope, &resolver, test_allow)
++        });
++        assert!(matches!(result, Err(CrawlError::Redirect)));
++        let robots_limits = PreviewLimits {
++            respect_robots: true,
++            ..limits
++        };
++        let result = preview_with(root, robots_limits, |url, cap, scope| {
++            fetcher.fetch_one_inner(url, cap, scope, &resolver, test_allow)
++        })
++        .unwrap();
++        assert_eq!(result.requested, 2); // robots, then root; /safe is denied
++        assert_eq!(result.pages.len(), 1);
++        assert_eq!(requests.load(Ordering::SeqCst), 6);
++    }
++
+     #[test]
+     fn rejects_non_http_credentials_and_invalid_caps() {
+         let fetch = Fetcher::new().unwrap();
+diff --git a/docs/DECISIONS.md b/docs/DECISIONS.md
+index 139f9a0..c606b42 100644
+--- a/docs/DECISIONS.md
++++ b/docs/DECISIONS.md
+@@ -652,3 +652,32 @@ more memory than the input. CSS, srcset, character-set conversion, complete
+ browser behavior, HTML sanitization, offline rewriting and integration are not
+ implemented. A discovered URL is never permission to fetch: callers must apply
+ scope, robots and the single-hop network checks. No app feature is enabled.
++
++### D059 — Sequential in-memory crawl preview (not app-integrated)
++Combine the guarded single-hop fetcher, exact-origin frontier and bounded HTML
++link discovery in a serial in-memory preview. Cap logical pages at 128, depth
++at 16, retained terminal response bodies at 16 MiB total and 1 MiB each;
++apply a per-request delay, cap redirects at five and recheck scope and SSRF at
++every hop. A local fake HTTP site tests depth, deduplication, delay and rejection
++of an off-origin private redirect. This is deliberately not the requested site
++grabber: it lacks robots, same-domain scope, filters, saving, offline rewriting,
++scheduling, cancellation, and app/UI integration. Limits do not count every
++network byte or DOM/parser memory, and invalid or oversized HTML is not parsed.
++
++### D060 — Optional robots policy in the crawl preview
++Add optional per-origin robots checks to the serial preview using the locally
++vendored MIT `robotxt` 0.7.0 parser. Its only patch lowers its declared Rust
++version from 1.90 to 1.89 after its upstream default-feature tests passed on
++1.89; this is not an upstream compatibility promise or a security audit. The
++preview sends a matching Getrix user-agent, fetches robots with the same
++single-hop SSRF/scope policy, charges its retained body to the total budget,
++checks the rules before every page and redirect, and applies the larger of the
++configured delay and crawl-delay. Only a full HTTP 200 robots response is
++parsed. Missing (404/410) rules allow; invalid UTF-8, network-failed, other
++HTTP responses (including 206), off-origin redirects, and delays over 60 s
++fail closed. The upstream parser deliberately ignores unrecognized or malformed
++directives, so this is not a general malformed-file rejection. Delay is measured from response completion, not before DNS.
++Mock tests and a local fake site exercise exclusions and private redirects.
++This remains an in-memory exact-origin preview, not safe disk publication or a
++production crawler; parser correctness, platform and wire-byte coverage remain
++to be independently reviewed.
+diff --git a/vendor/robotxt/CHANGELOG.md b/vendor/robotxt/CHANGELOG.md
+new file mode 100644
+index 0000000..cd1e927
+--- /dev/null
++++ b/vendor/robotxt/CHANGELOG.md
+@@ -0,0 +1,60 @@
++# Changelog
++
++All notable changes to this project will be documented in this file.
++
++The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
++and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
++
++## [0.7.0] - 2026-10-21
++
++### Added
++
++- `Agent` to choose how the crawler's name is matched: `Agent::Exact` (RFC 9309,
++  the default for a plain `&str`) or `Agent::Prefix`.
++- `Robots::is_url_allowed`, `Robots::matching_rule`, `Robots::rules`,
++  `Robots::allow_all` and `Robots::disallow_all`.
++- `Rule`, with its pattern, permission and matching.
++
++### Changed
++
++- `Robots::from_bytes` is now `Robots::parse`, and it, `Robots::from_reader`
++  and `Robots::from_access` take an `Agent` (or `&str`).
++- `Robots::is_relative_allowed` is now `Robots::is_allowed`,
++  `Robots::is_absolute_allowed` is now `Robots::is_url_allowed`, and
++  `Robots::is_always` is now `Robots::always`.
++- `Robots::from_always` is now `Robots::allow_all` and `Robots::disallow_all`.
++- `ALL_UAS` is now `ANY_AGENT`.
++- `create_url` is now `robots_url`, and `Error::WrongScheme` is now
++  `Error::UnsupportedScheme`.
++- `AccessResult::Redirect` is now `AccessResult::TooManyRedirects`.
++- `GroupBuilder::crawl_delay` takes a `Duration`.
++- User-agents are matched exactly by default, instead of by prefix.
++- Paths and patterns are normalized as RFC 9309 describes: percent-encoded
++  unreserved characters are decoded, so `/%61` and `/a` are the same path.
++- Builder output keeps the order of the user-agents and rules, includes the
++  sitemaps, and ends every line with a newline.
++- The minimum supported Rust version is 1.90, and the edition is 2024.
++
++### Removed
++
++- The `optimal` and `full` features: allowing or disallowing everything is
++  always detected.
++- `Robots::try_is_relative_allowed` and `Robots::try_is_absolute_allowed`;
++  use `Robots::matching_rule`.
++- `Robots::len` and `Robots::is_empty`; use `Robots::rules`.
++- `AccessResult::as_str`, and its `Deref` and `Display` implementations.
++- `Error::Url`, as building the `robots.txt` URL can no longer fail.
++- The `regex`, `nom` and `percent-encoding` dependencies.
++
++### Fixed
++
++- A rule cut at the 500 KiB limit no longer applies: an `Allow: /private`
++  line cut to `Allow: /` used to allow every URL.
++- Fragments are no longer matched against rules.
++- A `$` that is not the last character is literal, instead of dropping the rule.
++- Empty rules are ignored: an empty `Allow:` used to cancel `Disallow: /`.
++- Rules before the first `User-Agent` line no longer apply.
++- `/robots.txt` is allowed under `Robots::disallow_all`.
++- A stray leading `\xef`, `\xbb` or `\xbf` byte no longer corrupts the first line.
++- Patterns and user-agents with line breaks can't inject lines into built files.
++- Loading cached rules with `serde` sorts and normalizes them again.
+diff --git a/vendor/robotxt/Cargo.toml b/vendor/robotxt/Cargo.toml
+new file mode 100644
+index 0000000..c139d67
+--- /dev/null
++++ b/vendor/robotxt/Cargo.toml
+@@ -0,0 +1,125 @@
++# THIS FILE IS AUTOMATICALLY GENERATED BY CARGO
++#
++# When uploading crates to the registry Cargo will automatically
++# "normalize" Cargo.toml files for maximal compatibility
++# with all versions of Cargo and also rewrite `path` dependencies
++# to registry (e.g., crates.io) dependencies.
++#
++# If you are reading this file be aware that the original Cargo.toml
++# will likely look very different (and much more reasonable).
++# See Cargo.toml.orig for the original contents.
++
++[package]
++edition = "2024"
++rust-version = "1.89"
++name = "robotxt"
++version = "0.7.0"
++authors = ["Oleh Martsokha <o.martsokha@gmail.com>"]
++build = false
++autolib = false
++autobins = false
++autoexamples = false
++autotests = false
++autobenches = false
++description = """
++The implementation of the Robots.txt (or URL exclusion) protocol with
++the support of crawl-delay, sitemap and universal match extensions.
++"""
++documentation = "https://docs.rs/robotxt"
++readme = "README.md"
++keywords = [
++    "robots",
++    "robot",
++    "exclusion",
++    "crawler",
++    "scraper",
++]
++categories = [
++    "asynchronous",
++    "web-programming",
++]
++license = "MIT"
++repository = "https://github.com/spire-rs/kit"
++
++[package.metadata.docs.rs]
++all-features = true
++rustdoc-args = [
++    "--cfg",
++    "docsrs",
++]
++
++[features]
++builder = []
++default = [
++    "builder",
++    "parser",
++]
++parser = ["dep:bstr"]
++serde = [
++    "dep:serde",
++    "url/serde",
++]
++
++[lib]
++name = "robotxt"
++path = "src/lib.rs"
++
++[[test]]
++name = "agents"
++path = "tests/agents.rs"
++required-features = ["parser"]
++
++[[test]]
++name = "builder"
++path = "tests/builder.rs"
++required-features = [
++    "builder",
++    "parser",
++]
++
++[[test]]
++name = "location"
++path = "tests/location.rs"
++
++[[test]]
++name = "robots"
++path = "tests/robots.rs"
++required-features = ["parser"]
++
++[[test]]
++name = "serde"
++path = "tests/serde.rs"
++required-features = [
++    "parser",
++    "serde",
++]
++
++[dependencies.bstr]
++version = "1.13"
++features = []
++optional = true
++
++[dependencies.serde]
++version = "1.0"
++features = ["derive"]
++optional = true
++
++[dependencies.thiserror]
++version = "2.0"
++features = []
++
++[dependencies.url]
++version = "2.5"
++features = []
++
++[dev-dependencies.serde_json]
++version = "1.0"
++features = []
++
++[dev-dependencies.wildcard]
++version = "0.3"
++features = []
++
++[lints.clippy.pedantic]
++level = "deny"
++priority = -1
+diff --git a/vendor/robotxt/GETRIX_PATCH.md b/vendor/robotxt/GETRIX_PATCH.md
+new file mode 100644
+index 0000000..bcf978f
+--- /dev/null
++++ b/vendor/robotxt/GETRIX_PATCH.md
+@@ -0,0 +1,8 @@
++# Local compatibility patch
++
++Vendored from the crates.io `robotxt` 0.7.0 package (MIT; see LICENSE),
++upstream https://github.com/spire-rs/kit. The crate's declared Rust version is
++lowered from 1.90 to 1.89 in Cargo.toml; source is otherwise unchanged.
++Upstream's default-feature test suite passed with Rust 1.89 using Cargo's
++`--ignore-rust-version` before this patch. This is not an upstream support
++claim or a security audit. Re-evaluate the patch and parser when updating.
+diff --git a/vendor/robotxt/LICENSE b/vendor/robotxt/LICENSE
+new file mode 100644
+index 0000000..1592d9a
+--- /dev/null
++++ b/vendor/robotxt/LICENSE
+@@ -0,0 +1,21 @@
++MIT License
++
++Copyright (c) 2023 Spire
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
+diff --git a/vendor/robotxt/README.md b/vendor/robotxt/README.md
+new file mode 100644
+index 0000000..006d1dc
+--- /dev/null
++++ b/vendor/robotxt/README.md
+@@ -0,0 +1,105 @@
++## robotxt
++
++[![Build Status][action-badge]][action-url]
++[![Crate Docs][docs-badge]][docs-url]
++[![Crate Version][crates-badge]][crates-url]
++
++**Check out other `spire` projects [here](https://github.com/spire-rs).**
++
++[action-badge]: https://img.shields.io/github/actions/workflow/status/spire-rs/kit/build.yml?branch=main&label=build&logo=github&style=flat-square
++[action-url]: https://github.com/spire-rs/kit/actions/workflows/build.yml
++[crates-badge]: https://img.shields.io/crates/v/robotxt.svg?logo=rust&style=flat-square
++[crates-url]: https://crates.io/crates/robotxt
++[docs-badge]: https://img.shields.io/docsrs/robotxt?logo=Docs.rs&style=flat-square
++[docs-url]: https://docs.rs/robotxt
++
++The implementation of the robots.txt (or URL exclusion) protocol in the Rust
++programming language, following [RFC 9309], with the support of the
++`crawl-delay` and `sitemap` extensions.
++
++### Features
++
++- `parser` to enable `robotxt::{Robots}`. **Enabled by default**.
++- `builder` to enable `robotxt::{RobotsBuilder, GroupBuilder}`. **Enabled by
++  default**.
++- `serde` to enable `serde::{Deserialize, Serialize}` implementations, allowing
++  the caching of parsed rules.
++
++### Examples
++
++- parse the rules that apply to the crawler:
++
++```rust
++use robotxt::Robots;
++
++let txt = b"
++  User-Agent: foobot
++  Disallow: *
++  Allow: /example/
++  Disallow: /example/nope.txt
++";
++
++let r = Robots::parse(txt, "foobot");
++assert!(r.is_allowed("/example/yeah.txt"));
++assert!(!r.is_allowed("/example/nope.txt"));
++assert!(!r.is_allowed("/invalid/path.txt"));
++```
++
++- match the crawler's name by prefix instead of exactly, so a `foobot` group
++  also applies to the `foobot-images` crawler:
++
++```rust
++use robotxt::{Agent, Robots};
++
++let txt = b"
++  User-Agent: foobot
++  Disallow: /
++";
++
++let r = Robots::parse(txt, Agent::Prefix("foobot-images"));
++assert!(!r.is_allowed("/"));
++```
++
++- build a new `robots.txt` file:
++
++```rust
++use std::time::Duration;
++use robotxt::RobotsBuilder;
++
++let txt = RobotsBuilder::new()
++    .header("Robots.txt: Start")
++    .group(["foobot"], |u| {
++        u.crawl_delay(Duration::from_secs(5))
++            .header("Rules for Foobot: Start")
++            .allow("/example/yeah.txt")
++            .disallow("/example/nope.txt")
++            .footer("Rules for Foobot: End")
++    })
++    .group(["barbot", "nombot"], |u| {
++        u.crawl_delay(Duration::from_secs(2))
++            .disallow("/example/yeah.txt")
++            .disallow("/example/nope.txt")
++    })
++    .sitemap("https://example.com/sitemap_1.xml".parse().unwrap())
++    .sitemap("https://example.com/sitemap_2.xml".parse().unwrap())
++    .footer("Robots.txt: End");
++
++println!("{txt}");
++```
++
++### Links
++
++- [Request for Comments: 9309][RFC 9309] on RFC-Editor.com
++- [Introduction to Robots.txt](https://developers.google.com/search/docs/crawling-indexing/robots/intro)
++  on Google.com
++- [How Google interprets Robots.txt](https://developers.google.com/search/docs/crawling-indexing/robots/robots_txt)
++  on Google.com
++- [What is Robots.txt file](https://moz.com/learn/seo/robotstxt) on Moz.com
++
++### Notes
++
++- Only `User-Agent`, `Allow`, `Disallow`, `Crawl-Delay` and `Sitemap` are
++  understood. Other lines, e.g. the non-standard `Host` or `Clean-Param`
++  directives, are ignored.
++
++[RFC 9309]: https://www.rfc-editor.org/rfc/rfc9309.html
+diff --git a/vendor/robotxt/src/build/group.rs b/vendor/robotxt/src/build/group.rs
+new file mode 100644
+index 0000000..8e58281
+--- /dev/null
++++ b/vendor/robotxt/src/build/group.rs
+@@ -0,0 +1,137 @@
++//! Building a single `User-Agent` group.
++
++use std::fmt;
++use std::time::Duration;
++
++use crate::ANY_AGENT;
++use crate::build::write_comment;
++use crate::path::normalize;
++
++/// The builder of a single `User-Agent` group.
++///
++/// See [`RobotsBuilder::group`].
++///
++/// [`RobotsBuilder::group`]: crate::RobotsBuilder::group
++#[must_use]
++#[derive(Debug, Default, Clone)]
++pub struct GroupBuilder {
++    header: Option<String>,
++    user_agents: Vec<String>,
++    crawl_delay: Option<Duration>,
++    rules: Vec<(&'static str, String)>,
++    footer: Option<String>,
++}
++
++impl GroupBuilder {
++    /// Creates the group for the user-agents, or for [`ANY_AGENT`] if there
++    /// are none. Blank, repeated and multi-line user-agents are skipped.
++    ///
++    /// [`ANY_AGENT`]: crate::ANY_AGENT
++    pub fn new<'a>(user_agents: impl IntoIterator<Item = &'a str>) -> Self {
++        let mut group = Self::default();
++        for user_agent in user_agents.into_iter().map(str::trim) {
++            let is_valid = !user_agent.is_empty() && !user_agent.contains(char::is_control);
++            if is_valid && !group.user_agents.iter().any(|ua| ua == user_agent) {
++                group.user_agents.push(user_agent.to_owned());
++            }
++        }
++
++        group
++    }
++
++    /// Sets the comment above the group, e.g. for rule notes.
++    pub fn header(mut self, header: &str) -> Self {
++        self.header = Some(header.to_owned());
++        self
++    }
++
++    /// Sets the `Crawl-Delay` of the group.
++    pub const fn crawl_delay(mut self, delay: Duration) -> Self {
++        self.crawl_delay = Some(delay);
++        self
++    }
++
++    /// Adds an `Allow` rule with the normalized pattern.
++    ///
++    /// ```rust
++    /// use robotxt::RobotsBuilder;
++    ///
++    /// let txt = RobotsBuilder::new().group(["foobot"], |u| u.allow("/"));
++    /// ```
++    pub fn allow(self, pattern: &str) -> Self {
++        self.rule("Allow", pattern)
++    }
++
++    /// Adds a `Disallow` rule with the normalized pattern.
++    ///
++    /// ```rust
++    /// use robotxt::RobotsBuilder;
++    ///
++    /// let txt = RobotsBuilder::new().group(["foobot"], |u| u.disallow("/secret.txt"));
++    /// ```
++    pub fn disallow(self, pattern: &str) -> Self {
++        self.rule("Disallow", pattern)
++    }
++
++    fn rule(mut self, directive: &'static str, pattern: &str) -> Self {
++        let pattern = pattern.trim();
++        let pattern = if pattern.is_empty() {
++            String::new()
++        } else {
++            normalize(pattern.as_bytes()).into_owned()
++        };
++
++        self.rules.push((directive, pattern));
++        self
++    }
++
++    /// Sets the comment below the group.
++    pub fn footer(mut self, footer: &str) -> Self {
++        self.footer = Some(footer.to_owned());
++        self
++    }
++}
++
++impl<'a> FromIterator<&'a str> for GroupBuilder {
++    fn from_iter<T: IntoIterator<Item = &'a str>>(iter: T) -> Self {
++        Self::new(iter)
++    }
++}
++
++impl fmt::Display for GroupBuilder {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        if let Some(header) = &self.header {
++            write_comment(f, header)?;
++        }
++
++        if self.user_agents.is_empty() {
++            writeln!(f, "User-Agent: {ANY_AGENT}")?;
++        }
++
++        for user_agent in &self.user_agents {
++            writeln!(f, "User-Agent: {user_agent}")?;
++        }
++
++        if let Some(delay) = self.crawl_delay {
++            writeln!(f, "Crawl-Delay: {}", delay.as_secs_f64())?;
++        }
++
++        // An empty `Disallow` allows every URL and ends the group.
++        if self.rules.is_empty() {
++            writeln!(f, "Disallow:")?;
++        }
++
++        for (directive, pattern) in &self.rules {
++            match pattern.as_str() {
++                "" => writeln!(f, "{directive}:")?,
++                pattern => writeln!(f, "{directive}: {pattern}")?,
++            }
++        }
++
++        if let Some(footer) = &self.footer {
++            write_comment(f, footer)?;
++        }
++
++        Ok(())
++    }
++}
+diff --git a/vendor/robotxt/src/build/mod.rs b/vendor/robotxt/src/build/mod.rs
+new file mode 100644
+index 0000000..cd2a89d
+--- /dev/null
++++ b/vendor/robotxt/src/build/mod.rs
+@@ -0,0 +1,177 @@
++//! Building `robots.txt` files.
++
++use std::fmt;
++
++use url::Url;
++
++pub use crate::build::group::GroupBuilder;
++
++mod group;
++
++/// Returns the non-empty lines of the comment text, without leading `#`.
++fn comment_lines(text: &str) -> impl Iterator<Item = &str> {
++    text.lines()
++        .map(|line| line.trim().trim_start_matches('#').trim_start())
++        .filter(|line| !line.is_empty())
++}
++
++/// Writes every non-empty line of the text as a `#` comment.
++fn write_comment(f: &mut fmt::Formatter<'_>, text: &str) -> fmt::Result {
++    comment_lines(text).try_for_each(|line| writeln!(f, "# {line}"))
++}
++
++/// The builder of `robots.txt` files.
++///
++/// Lines are written in the order they were added, each `Allow` and
++/// `Disallow` pattern is normalized, and every line ends with a newline.
++///
++/// ```rust
++/// use robotxt::RobotsBuilder;
++///
++/// let txt = RobotsBuilder::new()
++///     .header("Robots.txt: Start")
++///     .group(["foobot"], |u| {
++///         u.crawl_delay(std::time::Duration::from_secs(5))
++///             .allow("/example/yeah.txt")
++///             .disallow("/example/nope.txt")
++///     })
++///     .group(["barbot", "nombot"], |u| u.disallow("/"))
++///     .sitemap("https://example.com/sitemap.xml".parse().unwrap())
++///     .footer("Robots.txt: End");
++///
++/// assert_eq!(txt.to_string(), "\
++/// ## Robots.txt: Start
++///
++/// User-Agent: foobot
++/// Crawl-Delay: 5
++/// Allow: /example/yeah.txt
++/// Disallow: /example/nope.txt
++///
++/// User-Agent: barbot
++/// User-Agent: nombot
++/// Disallow: /
++///
++/// Sitemap: https://example.com/sitemap.xml
++///
++/// ## Robots.txt: End
++/// ");
++/// ```
++#[must_use]
++#[derive(Debug, Default, Clone)]
++pub struct RobotsBuilder {
++    header: Option<String>,
++    groups: Vec<GroupBuilder>,
++    sitemaps: Vec<Url>,
++    footer: Option<String>,
++}
++
++impl RobotsBuilder {
++    /// Creates an empty builder.
++    pub fn new() -> Self {
++        Self::default()
++    }
++
++    /// Sets the comment at the top of the file, e.g. for legal notices.
++    pub fn header(mut self, header: &str) -> Self {
++        self.header = Some(header.to_owned());
++        self
++    }
++
++    /// Adds the group for the user-agents, or for [`ANY_AGENT`] if there
++    /// are none, with the rules added by the closure.
++    ///
++    /// ```rust
++    /// use robotxt::RobotsBuilder;
++    ///
++    /// let txt = RobotsBuilder::new()
++    ///     .group(["*"], |u| u.disallow("/"))
++    ///     .group(["foobot"], |u| u.allow("/"));
++    /// ```
++    ///
++    /// [`ANY_AGENT`]: crate::ANY_AGENT
++    pub fn group<'a>(
++        mut self,
++        user_agents: impl IntoIterator<Item = &'a str>,
++        rules: impl FnOnce(GroupBuilder) -> GroupBuilder,
++    ) -> Self {
++        let group = GroupBuilder::from_iter(user_agents);
++        self.groups.push(rules(group));
++        self
++    }
++
++    /// Adds the `Sitemap` URL, unless it was already added.
++    pub fn sitemap(mut self, sitemap: Url) -> Self {
++        if !self.sitemaps.contains(&sitemap) {
++            self.sitemaps.push(sitemap);
++        }
++
++        self
++    }
++
++    /// Sets the comment at the bottom of the file.
++    pub fn footer(mut self, footer: &str) -> Self {
++        self.footer = Some(footer.to_owned());
++        self
++    }
++
++    /// Parses the built file for the crawler.
++    /// See [`Robots::parse`].
++    ///
++    /// ```rust
++    /// use robotxt::RobotsBuilder;
++    ///
++    /// let r = RobotsBuilder::new()
++    ///     .group(["foobot"], |u| u.disallow("/"))
++    ///     .parse("foobot");
++    /// assert!(!r.is_allowed("/"));
++    /// ```
++    ///
++    /// [`Robots::parse`]: crate::Robots::parse
++    #[cfg(feature = "parser")]
++    #[cfg_attr(docsrs, doc(cfg(feature = "parser")))]
++    pub fn parse<'a>(&self, agent: impl Into<crate::Agent<'a>>) -> crate::Robots {
++        crate::Robots::parse(self.to_string().as_bytes(), agent)
++    }
++}
++
++impl fmt::Display for RobotsBuilder {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        let has_lines = |text: &&str| comment_lines(text).next().is_some();
++        let header = self.header.as_deref().filter(has_lines);
++        let footer = self.footer.as_deref().filter(has_lines);
++
++        // Sections are separated by a blank line.
++        let mut first = true;
++        let mut separate = |f: &mut fmt::Formatter<'_>| {
++            if std::mem::take(&mut first) {
++                Ok(())
++            } else {
++                f.write_str("\n")
++            }
++        };
++
++        if let Some(header) = header {
++            separate(f)?;
++            write_comment(f, header)?;
++        }
++
++        for group in &self.groups {
++            separate(f)?;
++            write!(f, "{group}")?;
++        }
++
++        if !self.sitemaps.is_empty() {
++            separate(f)?;
++            for sitemap in &self.sitemaps {
++                writeln!(f, "Sitemap: {sitemap}")?;
++            }
++        }
++
++        if let Some(footer) = footer {
++            separate(f)?;
++            write_comment(f, footer)?;
++        }
++
++        Ok(())
++    }
++}
+diff --git a/vendor/robotxt/src/error.rs b/vendor/robotxt/src/error.rs
+new file mode 100644
+index 0000000..101f663
+--- /dev/null
++++ b/vendor/robotxt/src/error.rs
+@@ -0,0 +1,31 @@
++//! Error and result types.
++
++/// Failure to derive the `robots.txt` location from a URL.
++///
++/// See [`robots_url`].
++///
++/// [`robots_url`]: crate::robots_url
++#[non_exhaustive]
++#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
++pub enum Error {
++    /// The URL cannot be a base, e.g. `mailto:` or `data:` addresses.
++    #[error("url cannot be a base")]
++    CannotBeBase,
++
++    /// The URL does not have a host.
++    #[error("url does not have a host")]
++    NoHost,
++
++    /// The URL scheme is neither `http` nor `https`.
++    #[error("unsupported scheme `{scheme}`, expected `http` or `https`")]
++    UnsupportedScheme {
++        /// The scheme of the provided URL.
++        scheme: String,
++    },
++}
++
++/// A specialized [`Result`] type for [`robotxt`] operations.
++///
++/// [`Result`]: std::result::Result
++/// [`robotxt`]: crate
++pub type Result<T, E = Error> = std::result::Result<T, E>;
+diff --git a/vendor/robotxt/src/lib.rs b/vendor/robotxt/src/lib.rs
+new file mode 100644
+index 0000000..716b972
+--- /dev/null
++++ b/vendor/robotxt/src/lib.rs
+@@ -0,0 +1,34 @@
++#![forbid(unsafe_code)]
++#![cfg_attr(docsrs, feature(doc_cfg))]
++// The README examples use both the parser and the builder.
++#![cfg_attr(all(feature = "builder", feature = "parser"), doc = include_str!("../README.md"))]
++
++// Re-exports
++#[cfg(feature = "builder")]
++pub use build::{GroupBuilder, RobotsBuilder};
++pub use error::{Error, Result};
++pub use location::robots_url;
++#[cfg(feature = "parser")]
++pub use parse::{AccessResult, Agent, BYTE_LIMIT, Robots, Rule};
++pub use url;
++
++mod error;
++mod location;
++
++#[cfg(any(feature = "builder", feature = "parser"))]
++mod path;
++
++#[cfg(feature = "builder")]
++#[cfg_attr(docsrs, doc(cfg(feature = "builder")))]
++mod build;
++
++#[cfg(feature = "parser")]
++#[cfg_attr(docsrs, doc(cfg(feature = "parser")))]
++mod parse;
++
++#[doc(hidden)]
++pub mod prelude;
++
++/// The `User-Agent` value of the group that applies to every crawler
++/// without a group of its own.
++pub const ANY_AGENT: &str = "*";
+diff --git a/vendor/robotxt/src/location.rs b/vendor/robotxt/src/location.rs
+new file mode 100644
+index 0000000..3bba4d8
+--- /dev/null
++++ b/vendor/robotxt/src/location.rs
+@@ -0,0 +1,48 @@
++//! The `robots.txt` location.
++
++use url::Url;
++
++use crate::{Error, Result};
++
++/// Returns the location of the `robots.txt` file that governs the URL.
++///
++/// The credentials, path, query and fragment of the URL are discarded.
++///
++/// # Errors
++///
++/// Returns an error if the URL cannot be a base, does not have a host, or
++/// its scheme is neither `http` nor `https`.
++///
++/// # Examples
++///
++/// ```rust
++/// use url::Url;
++/// use robotxt::robots_url;
++///
++/// let url = Url::parse("https://user:pass@example.com/foo/sample.txt?q#f").unwrap();
++/// let robots = robots_url(&url).unwrap();
++/// assert_eq!(robots.as_str(), "https://example.com/robots.txt");
++/// ```
++pub fn robots_url(url: &Url) -> Result<Url> {
++    if url.cannot_be_a_base() {
++        return Err(Error::CannotBeBase);
++    }
++
++    if !matches!(url.scheme(), "http" | "https") {
++        let scheme = url.scheme().to_owned();
++        return Err(Error::UnsupportedScheme { scheme });
++    }
++
++    if url.host().is_none() {
++        return Err(Error::NoHost);
++    }
++
++    // Credentials can always be removed from an `http(s)` URL with a host.
++    let mut url = url.clone();
++    let _ = url.set_username("");
++    let _ = url.set_password(None);
++    url.set_path("/robots.txt");
++    url.set_query(None);
++    url.set_fragment(None);
++    Ok(url)
++}
+diff --git a/vendor/robotxt/src/parse/access.rs b/vendor/robotxt/src/parse/access.rs
+new file mode 100644
+index 0000000..9eb478c
+--- /dev/null
++++ b/vendor/robotxt/src/parse/access.rs
+@@ -0,0 +1,32 @@
++//! The result of fetching a `robots.txt` file.
++
++/// The result of an attempt to fetch the `robots.txt` file, as described in
++/// RFC 9309, section 2.3.1.
++///
++/// See [`Robots::from_access`].
++///
++/// [`Robots::from_access`]: crate::Robots::from_access
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum AccessResult<'a> {
++    /// The file was downloaded, so its rules must be followed.
++    Successful(&'a [u8]),
++
++    /// The file was not reached within five consecutive redirects.
++    /// The crawler may treat it as [`AccessResult::Unavailable`].
++    ///
++    /// Redirects should be followed, even across hosts, and a file reached
++    /// within five redirects applies to the initial host.
++    TooManyRedirects,
++
++    /// The server reported that the file does not exist or is not
++    /// accessible, e.g. with a 4xx status code. Every URL may be crawled.
++    Unavailable,
++
++    /// The file could not be fetched due to server or network errors, e.g.
++    /// with a 5xx status code. No URL may be crawled.
++    ///
++    /// If the file stays unreachable for a long time (e.g. 30 days), the
++    /// crawler may treat it as [`AccessResult::Unavailable`] or keep using a
++    /// cached copy.
++    Unreachable,
++}
+diff --git a/vendor/robotxt/src/parse/agent.rs b/vendor/robotxt/src/parse/agent.rs
+new file mode 100644
+index 0000000..f15f245
+--- /dev/null
++++ b/vendor/robotxt/src/parse/agent.rs
+@@ -0,0 +1,83 @@
++//! The crawler's name and how it is matched against `User-Agent` values.
++
++use crate::ANY_AGENT;
++use crate::parse::lexer::Directive;
++
++/// The crawler's name and how it is matched against `User-Agent` values.
++///
++/// A plain `&str` converts into [`Agent::Exact`]. Every strategy ignores
++/// case and falls back to the [`ANY_AGENT`] group when no other group matches.
++///
++/// ```rust
++/// use robotxt::{Agent, Robots};
++///
++/// let txt = b"
++///     User-Agent: foobot
++///     Disallow: /
++/// ";
++///
++/// let r = Robots::parse(txt, "foobot-images");
++/// assert_eq!(r.user_agent(), "*");
++///
++/// let r = Robots::parse(txt, Agent::Prefix("foobot-images"));
++/// assert_eq!(r.user_agent(), "foobot");
++/// ```
++///
++/// [`ANY_AGENT`]: crate::ANY_AGENT
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
++pub enum Agent<'a> {
++    /// The `User-Agent` value must equal the crawler's name, as RFC 9309
++    /// requires.
++    Exact(&'a str),
++
++    /// The longest `User-Agent` value the crawler's name starts with, e.g.
++    /// a `foobot` group applies to the `foobot-images` crawler.
++    Prefix(&'a str),
++}
++
++impl<'a> Agent<'a> {
++    /// Returns the crawler's name.
++    #[must_use]
++    pub const fn name(&self) -> &'a str {
++        match self {
++            Self::Exact(name) | Self::Prefix(name) => name,
++        }
++    }
++
++    /// Returns the `User-Agent` value of the groups that apply, or
++    /// [`ANY_AGENT`] if no other group matches.
++    pub(crate) fn select<'d>(self, directives: &[Directive<'d>]) -> &'d [u8] {
++        let name = self.name().trim().as_bytes();
++        let mut values = directives
++            .iter()
++            .filter_map(|directive| match *directive {
++                Directive::UserAgent(value) => Some(value),
++                _ => None,
++            })
++            .filter(|value| !value.is_empty() && *value != ANY_AGENT.as_bytes());
++
++        let selected = match self {
++            Self::Exact(_) => values.find(|value| value.eq_ignore_ascii_case(name)),
++            Self::Prefix(_) => values
++                .filter(|value| {
++                    name.get(..value.len())
++                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(value))
++                })
++                .max_by_key(|value| value.len()),
++        };
++
++        selected.unwrap_or(ANY_AGENT.as_bytes())
++    }
++}
++
++impl<'a> From<&'a str> for Agent<'a> {
++    fn from(name: &'a str) -> Self {
++        Self::Exact(name)
++    }
++}
++
++impl<'a> From<&'a String> for Agent<'a> {
++    fn from(name: &'a String) -> Self {
++        Self::Exact(name)
++    }
++}
+diff --git a/vendor/robotxt/src/parse/lexer.rs b/vendor/robotxt/src/parse/lexer.rs
+new file mode 100644
+index 0000000..360e242
+--- /dev/null
++++ b/vendor/robotxt/src/parse/lexer.rs
+@@ -0,0 +1,226 @@
++//! Splits `robots.txt` content into directives.
++
++use std::fmt;
++
++use bstr::ByteSlice;
++
++/// A single `robots.txt` line with its trimmed value.
++// TODO: Attach position.
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub enum Directive<'a> {
++    UserAgent(&'a [u8]),
++    Allow(&'a [u8]),
++    Disallow(&'a [u8]),
++    CrawlDelay(&'a [u8]),
++    Sitemap(&'a [u8]),
++    Unknown(&'a [u8]),
++}
++
++impl fmt::Debug for Directive<'_> {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        let (label, slice) = match self {
++            Self::UserAgent(x) => ("User-Agent", x),
++            Self::Allow(x) => ("Allow", x),
++            Self::Disallow(x) => ("Disallow", x),
++            Self::CrawlDelay(x) => ("Crawl-Delay", x),
++            Self::Sitemap(x) => ("Sitemap", x),
++            Self::Unknown(x) => ("Unknown", x),
++        };
++
++        f.debug_tuple(label).field(&slice.as_bstr()).finish()
++    }
++}
++
++/// The UTF-8 byte order mark.
++const BOM: &[u8] = b"\xef\xbb\xbf";
++
++/// The directive a key spelling maps to.
++#[derive(Clone, Copy)]
++enum Key {
++    UserAgent,
++    Allow,
++    Disallow,
++    CrawlDelay,
++    Sitemap,
++}
++
++impl Key {
++    /// Creates the directive with the given value.
++    const fn into_directive(self, value: &[u8]) -> Directive<'_> {
++        match self {
++            Self::UserAgent => Directive::UserAgent(value),
++            Self::Allow => Directive::Allow(value),
++            Self::Disallow => Directive::Disallow(value),
++            Self::CrawlDelay => Directive::CrawlDelay(value),
++            Self::Sitemap => Directive::Sitemap(value),
++        }
++    }
++}
++
++/// Every accepted spelling of every directive, including common misspellings.
++const SPELLINGS: &[(&str, Key)] = &[
++    ("user-agent", Key::UserAgent),
++    ("user agent", Key::UserAgent),
++    ("useragent", Key::UserAgent),
++    ("allow", Key::Allow),
++    ("alow", Key::Allow),
++    ("allaw", Key::Allow),
++    ("disallow", Key::Disallow),
++    ("dissallow", Key::Disallow),
++    ("dissalow", Key::Disallow),
++    ("disalow", Key::Disallow),
++    ("diasllow", Key::Disallow),
++    ("disallaw", Key::Disallow),
++    ("crawl-delay", Key::CrawlDelay),
++    ("crawl delay", Key::CrawlDelay),
++    ("crawldelay", Key::CrawlDelay),
++    ("sitemap", Key::Sitemap),
++    ("site-map", Key::Sitemap),
++    ("site map", Key::Sitemap),
++];
++
++/// Returns true if the byte is a space or a tab.
++const fn is_space(c: u8) -> bool {
++    c == b' ' || c == b'\t'
++}
++
++/// Removes leading spaces and tabs.
++fn trim_spaces(input: &[u8]) -> &[u8] {
++    let start = input.iter().position(|&c| !is_space(c));
++    start.map_or(&[], |start| &input[start..])
++}
++
++/// Splits the input into lines terminated by a run of `\r` optionally
++/// followed by `\n`, or by a single `\n` or `\0`.
++fn lines(mut input: &[u8]) -> impl Iterator<Item = &[u8]> {
++    std::iter::from_fn(move || {
++        if input.is_empty() {
++            return None;
++        }
++
++        let end = input.find_byteset(b"\r\n\0").unwrap_or(input.len());
++        let (line, mut rest) = input.split_at(end);
++        while let Some(tail) = rest.strip_prefix(b"\r") {
++            rest = tail;
++        }
++
++        input = match rest.first() {
++            Some(b'\n' | b'\0') => &rest[1..],
++            _ => rest,
++        };
++
++        Some(line)
++    })
++}
++
++/// Splits the input into directives, one per line.
++///
++/// Never fails: lines that are not directives become [`Directive::Unknown`].
++pub fn tokenize(input: &[u8]) -> Vec<Directive<'_>> {
++    let input = input.strip_prefix(BOM).unwrap_or(input);
++    lines(input).map(tokenize_line).collect()
++}
++
++/// Tokenizes a single line without its line ending.
++fn tokenize_line(line: &[u8]) -> Directive<'_> {
++    tokenize_directive(line).unwrap_or(Directive::Unknown(line))
++}
++
++/// Attempts to tokenize a `key: value # comment` (or `key value`) line.
++fn tokenize_directive(line: &[u8]) -> Option<Directive<'_>> {
++    let line = trim_spaces(line);
++    let (spelling, key) = SPELLINGS.iter().find(|(spelling, _)| {
++        line.get(..spelling.len())
++            .is_some_and(|key| key.eq_ignore_ascii_case(spelling.as_bytes()))
++    })?;
++
++    // The key is followed either by a colon or by at least one space.
++    let rest = &line[spelling.len()..];
++    let after_spaces = trim_spaces(rest);
++    let value = match after_spaces.strip_prefix(b":") {
++        Some(value) => value,
++        None if after_spaces.len() < rest.len() => after_spaces,
++        None => return None,
++    };
++
++    let value = value.find_byte(b'#').map_or(value, |end| &value[..end]);
++    Some(key.into_directive(value.trim()))
++}
++
++#[cfg(test)]
++mod test {
++    use super::{Directive, tokenize};
++
++    #[test]
++    fn single() {
++        let r = tokenize(b"user-agent: robotxt");
++        assert_eq!(r, vec![Directive::UserAgent(b"robotxt")]);
++    }
++
++    #[test]
++    fn empty() {
++        let r = tokenize(
++            b"
++            user-agent: robotxt\n
++            user-agent: robotxt",
++        );
++
++        let ua = Directive::UserAgent(b"robotxt");
++        let em = Directive::Unknown(b"");
++        assert_eq!(r, vec![em, ua, em, ua]);
++    }
++
++    #[test]
++    fn line_endings() {
++        let r = tokenize(b"allow: /a\r\nallow: /b\rallow: /c\r\r\nallow: /d\0allow: /e\n");
++        let expected = [b"/a", b"/b", b"/c", b"/d", b"/e"].map(|x| Directive::Allow(x));
++        assert_eq!(r, expected);
++    }
++
++    #[test]
++    fn byte_order_mark() {
++        let r = tokenize(b"\xef\xbb\xbfsitemap: https://example.com/");
++        assert_eq!(r, vec![Directive::Sitemap(b"https://example.com/")]);
++    }
++
++    #[test]
++    fn separators() {
++        let r = tokenize(b"allow:/a\nallow : /b\nallow /c\n\tallow\t/d");
++        let expected = [b"/a", b"/b", b"/c", b"/d"].map(|x| Directive::Allow(x));
++        assert_eq!(r, expected);
++    }
++
++    #[test]
++    fn spellings() {
++        let r = tokenize(b"USER AGENT: a\nDissallow: /b\ncrawldelay: 5\nsite-map: c");
++        let expected = [
++            Directive::UserAgent(b"a"),
++            Directive::Disallow(b"/b"),
++            Directive::CrawlDelay(b"5"),
++            Directive::Sitemap(b"c"),
++        ];
++        assert_eq!(r, expected);
++    }
++
++    #[test]
++    fn comments() {
++        let r = tokenize(b"# header\nallow: /a # trailing\ndisallow: # empty");
++        let expected = [
++            Directive::Unknown(b"# header"),
++            Directive::Allow(b"/a"),
++            Directive::Disallow(b""),
++        ];
++        assert_eq!(r, expected);
++    }
++
++    #[test]
++    fn unknown() {
++        let r = tokenize(b"host: example.com\nuser-agentx: a\nallow");
++        let expected = [
++            Directive::Unknown(b"host: example.com"),
++            Directive::Unknown(b"user-agentx: a"),
++            Directive::Unknown(b"allow"),
++        ];
++        assert_eq!(r, expected);
++    }
++}
+diff --git a/vendor/robotxt/src/parse/mod.rs b/vendor/robotxt/src/parse/mod.rs
+new file mode 100644
+index 0000000..b465656
+--- /dev/null
++++ b/vendor/robotxt/src/parse/mod.rs
+@@ -0,0 +1,13 @@
++//! Parsing and matching of `robots.txt` files.
++
++pub use access::AccessResult;
++pub use agent::Agent;
++pub use robots::{BYTE_LIMIT, Robots};
++pub use rule::Rule;
++
++mod access;
++mod agent;
++mod lexer;
++mod parser;
++mod robots;
++mod rule;
+diff --git a/vendor/robotxt/src/parse/parser.rs b/vendor/robotxt/src/parse/parser.rs
+new file mode 100644
+index 0000000..634db40
+--- /dev/null
++++ b/vendor/robotxt/src/parse/parser.rs
+@@ -0,0 +1,66 @@
++//! Selects the groups that apply to the crawler and collects their rules.
++
++use std::time::Duration;
++
++use url::Url;
++
++use crate::parse::agent::Agent;
++use crate::parse::lexer::Directive;
++use crate::parse::robots::Robots;
++use crate::parse::rule::Rule;
++
++/// Parses the `Crawl-Delay` value in (possibly fractional) seconds.
++fn parse_delay(value: &[u8]) -> Option<Duration> {
++    let secs = std::str::from_utf8(value).ok()?.parse::<f64>().ok()?;
++    Duration::try_from_secs_f64(secs).ok()
++}
++
++/// Parses the `Sitemap` value as an absolute URL.
++fn parse_sitemap(value: &[u8]) -> Option<Url> {
++    Url::parse(std::str::from_utf8(value).ok()?).ok()
++}
++
++/// Merges the groups that apply to the crawler, and collects the sitemaps.
++///
++/// A group starts with one or more `User-Agent` lines and ends at the next
++/// `User-Agent` line after a rule. Rules before the first group apply to no
++/// one. `Sitemap` lines do not belong to any group.
++pub fn parse(directives: &[Directive<'_>], agent: Agent<'_>) -> Robots {
++    let user_agent = agent.select(directives);
++    let mut rules = Vec::new();
++    let mut crawl_delay: Option<Duration> = None;
++    let mut sitemaps = Vec::new();
++
++    let mut in_agents = false;
++    let mut applies = false;
++    for directive in directives {
++        match *directive {
++            Directive::UserAgent(value) => {
++                if !in_agents {
++                    in_agents = true;
++                    applies = false;
++                }
++
++                applies |= value.eq_ignore_ascii_case(user_agent);
++            }
++            Directive::Allow(value) | Directive::Disallow(value) => {
++                in_agents = false;
++                let allow = matches!(directive, Directive::Allow(_));
++                if applies && let Some(rule) = Rule::parse(value, allow) {
++                    rules.push(rule);
++                }
++            }
++            Directive::CrawlDelay(value) => {
++                in_agents = false;
++                if applies && let Some(delay) = parse_delay(value) {
++                    crawl_delay = Some(crawl_delay.map_or(delay, |prev| prev.min(delay)));
++                }
++            }
++            Directive::Sitemap(value) => sitemaps.extend(parse_sitemap(value)),
++            Directive::Unknown(_) => {}
++        }
++    }
++
++    let user_agent = String::from_utf8_lossy(user_agent).to_ascii_lowercase();
++    Robots::new(user_agent, rules, crawl_delay, sitemaps)
++}
+diff --git a/vendor/robotxt/src/parse/robots.rs b/vendor/robotxt/src/parse/robots.rs
+new file mode 100644
+index 0000000..1fad673
+--- /dev/null
++++ b/vendor/robotxt/src/parse/robots.rs
+@@ -0,0 +1,343 @@
++//! The rules that apply to a single crawler.
++
++use std::io::{self, Read};
++use std::time::Duration;
++
++#[cfg(feature = "serde")]
++use serde::{Deserialize, Serialize};
++use url::{Position, Url};
++
++use crate::ANY_AGENT;
++use crate::parse::access::AccessResult;
++use crate::parse::agent::Agent;
++use crate::parse::lexer::tokenize;
++use crate::parse::parser;
++use crate::parse::rule::Rule;
++use crate::path::normalize_path;
++
++/// The maximum number of bytes of a `robots.txt` file that are parsed.
++///
++/// RFC 9309 requires crawlers to parse at least 500 kibibytes (KiB), which is
++/// also the limit Google enforces. The rest of the file is ignored, including
++/// the line that crosses the limit, so a cut rule never applies.
++pub const BYTE_LIMIT: usize = 500 * 1024;
++
++/// Cuts the file at the last line ending within [`BYTE_LIMIT`] bytes.
++fn truncate(txt: &[u8]) -> &[u8] {
++    // A line ending right at the limit still completes the last line.
++    let Some(window) = txt.get(..=BYTE_LIMIT) else {
++        return txt;
++    };
++
++    let end = window
++        .iter()
++        .rposition(|byte| matches!(byte, b'\n' | b'\r' | b'\0'));
++    &txt[..end.unwrap_or(0)]
++}
++
++/// The rules of a `robots.txt` file that apply to a single crawler.
++///
++/// The file is parsed once for the crawler: the groups whose `User-Agent`
++/// matches its name are merged, or the [`ANY_AGENT`] group is used if there
++/// are none, and every other group is discarded.
++///
++/// ```rust
++/// use robotxt::Robots;
++///
++/// let txt = b"
++///     User-Agent: foobot
++///     Disallow: *
++///     Allow: /example/
++///     Disallow: /example/nope.txt
++/// ";
++///
++/// let r = Robots::parse(txt, "foobot");
++/// assert!(r.is_allowed("/example/yeah.txt"));
++/// assert!(!r.is_allowed("/example/nope.txt"));
++/// assert!(!r.is_allowed("/invalid/path.txt"));
++/// ```
++///
++/// [`ANY_AGENT`]: crate::ANY_AGENT
++#[must_use]
++#[derive(Debug, Clone, PartialEq, Eq)]
++#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
++#[cfg_attr(feature = "serde", serde(from = "Unchecked"))]
++pub struct Robots {
++    user_agent: String,
++    rules: Vec<Rule>,
++    #[cfg_attr(feature = "serde", serde(skip))]
++    always: Option<bool>,
++    crawl_delay: Option<Duration>,
++    sitemaps: Vec<Url>,
++}
++
++/// The serialized [`Robots`], which may have been edited or written by an
++/// older version, so its rules are normalized and sorted again.
++#[cfg(feature = "serde")]
++#[derive(Deserialize)]
++struct Unchecked {
++    user_agent: String,
++    rules: Vec<Rule>,
++    crawl_delay: Option<Duration>,
++    sitemaps: Vec<Url>,
++}
++
++#[cfg(feature = "serde")]
++impl From<Unchecked> for Robots {
++    fn from(robots: Unchecked) -> Self {
++        let rules = robots.rules.iter();
++        let rules =
++            rules.filter_map(|rule| Rule::parse(rule.pattern().as_bytes(), rule.is_allow()));
++        let rules = rules.collect();
++        Self::new(
++            robots.user_agent,
++            rules,
++            robots.crawl_delay,
++            robots.sitemaps,
++        )
++    }
++}
++
++impl Robots {
++    /// Creates the rules, putting the rule that wins first.
++    pub(crate) fn new(
++        user_agent: String,
++        mut rules: Vec<Rule>,
++        crawl_delay: Option<Duration>,
++        sitemaps: Vec<Url>,
++    ) -> Self {
++        rules.sort_by_key(Rule::precedence);
++        Self {
++            user_agent,
++            always: Self::always_of(&rules),
++            rules,
++            crawl_delay,
++            sitemaps,
++        }
++    }
++
++    /// Parses the rules that apply to the crawler.
++    /// A plain `&str` name is matched exactly, see [`Agent`].
++    ///
++    /// Only the first [`BYTE_LIMIT`] bytes are parsed.
++    pub fn parse<'a>(txt: &[u8], agent: impl Into<Agent<'a>>) -> Self {
++        parser::parse(&tokenize(truncate(txt)), agent.into())
++    }
++
++    /// Reads and parses the rules that apply to the crawler.
++    /// A plain `&str` name is matched exactly, see [`Agent`].
++    ///
++    /// Reading stops after [`BYTE_LIMIT`] bytes, see [`Robots::parse`].
++    ///
++    /// # Errors
++    ///
++    /// Returns an error if reading fails.
++    pub fn from_reader<'a, R: Read>(reader: R, agent: impl Into<Agent<'a>>) -> io::Result<Self> {
++        // One byte past the limit tells whether the last line was cut.
++        let mut txt = Vec::new();
++        let limit = u64::try_from(BYTE_LIMIT + 1).unwrap_or(u64::MAX);
++        reader.take(limit).read_to_end(&mut txt)?;
++        Ok(Self::parse(&txt, agent))
++    }
++
++    /// Creates the rules from the result of fetching the file, as described
++    /// in RFC 9309, section 2.3.1.
++    ///
++    /// ```rust
++    /// use robotxt::{AccessResult, Robots};
++    ///
++    /// let r = Robots::from_access(AccessResult::Unavailable, "foobot");
++    /// assert!(r.is_allowed("/example"));
++    ///
++    /// let r = Robots::from_access(AccessResult::Unreachable, "foobot");
++    /// assert!(!r.is_allowed("/example"));
++    /// ```
++    pub fn from_access<'a>(access: AccessResult<'_>, agent: impl Into<Agent<'a>>) -> Self {
++        match access {
++            AccessResult::Successful(txt) => Self::parse(txt, agent),
++            AccessResult::TooManyRedirects | AccessResult::Unavailable => Self::allow_all(),
++            AccessResult::Unreachable => Self::disallow_all(),
++        }
++    }
++
++    /// Creates the rules that allow every URL.
++    pub fn allow_all() -> Self {
++        Self::new(ANY_AGENT.to_owned(), Vec::new(), None, Vec::new())
++    }
++
++    /// Creates the rules that disallow every URL but `/robots.txt`.
++    pub fn disallow_all() -> Self {
++        let rules = vec![Rule::disallow_all()];
++        Self::new(ANY_AGENT.to_owned(), rules, None, Vec::new())
++    }
++
++    /// Returns `Some(_)` if the rules allow or disallow every URL alike.
++    fn always_of(rules: &[Rule]) -> Option<bool> {
++        if rules.iter().all(Rule::is_allow) {
++            Some(true)
++        } else if rules.iter().all(|rule| !rule.is_allow()) && rules.iter().any(Rule::is_universal)
++        {
++            Some(false)
++        } else {
++            None
++        }
++    }
++
++    /// Creates a new builder of `robots.txt` files.
++    /// See [`RobotsBuilder`].
++    ///
++    /// [`RobotsBuilder`]: crate::RobotsBuilder
++    #[cfg(feature = "builder")]
++    #[cfg_attr(docsrs, doc(cfg(feature = "builder")))]
++    pub fn builder() -> crate::RobotsBuilder {
++        crate::RobotsBuilder::new()
++    }
++}
++
++impl Robots {
++    /// Returns true if the crawler may fetch the relative URL (path and
++    /// query). The fragment is ignored, and `/robots.txt` is always allowed.
++    ///
++    /// ```rust
++    /// use robotxt::Robots;
++    ///
++    /// let txt = b"
++    ///     User-Agent: *
++    ///     Disallow: /private
++    /// ";
++    ///
++    /// let r = Robots::parse(txt, "foobot");
++    /// assert!(r.is_allowed("/public?q=1"));
++    /// assert!(!r.is_allowed("/private/page.html"));
++    /// assert!(r.is_allowed("/robots.txt"));
++    /// ```
++    #[must_use]
++    pub fn is_allowed(&self, path: &str) -> bool {
++        let path = normalize_path(path);
++        if path == "/robots.txt" {
++            return true;
++        }
++
++        if let Some(always) = self.always {
++            return always;
++        }
++
++        self.find_rule(&path).is_none_or(Rule::is_allow)
++    }
++
++    /// Returns true if the crawler may fetch the URL.
++    ///
++    /// Only the path and query are matched: the rules are expected to come
++    /// from the `robots.txt` file of the URL's host, see [`robots_url`].
++    ///
++    /// ```rust
++    /// use url::Url;
++    /// use robotxt::Robots;
++    ///
++    /// let r = Robots::parse(b"User-Agent: *\nDisallow: /private", "foobot");
++    /// let url = Url::parse("https://example.com/private#public").unwrap();
++    /// assert!(!r.is_url_allowed(&url));
++    /// ```
++    ///
++    /// [`robots_url`]: crate::robots_url
++    #[must_use]
++    pub fn is_url_allowed(&self, url: &Url) -> bool {
++        self.is_allowed(&url[Position::BeforePath..Position::AfterQuery])
++    }
++
++    /// Returns the rule that decides whether the relative URL may be
++    /// fetched, or `None` if no rule matches it.
++    ///
++    /// ```rust
++    /// use robotxt::Robots;
++    ///
++    /// let txt = b"
++    ///     User-Agent: *
++    ///     Allow: /example/
++    ///     Disallow: /example/nope.txt
++    /// ";
++    ///
++    /// let r = Robots::parse(txt, "foobot");
++    /// let rule = r.matching_rule("/example/nope.txt").unwrap();
++    /// assert_eq!(rule.pattern(), "/example/nope.txt");
++    /// assert!(!rule.is_allow());
++    /// assert!(r.matching_rule("/other").is_none());
++    /// ```
++    #[must_use]
++    pub fn matching_rule(&self, path: &str) -> Option<&Rule> {
++        self.find_rule(&normalize_path(path))
++    }
++
++    fn find_rule(&self, path: &str) -> Option<&Rule> {
++        self.rules.iter().find(|rule| rule.matches(path))
++    }
++
++    /// Returns `Some(true)` if every URL is allowed, `Some(false)` if every
++    /// URL but `/robots.txt` is disallowed, or `None` otherwise.
++    ///
++    /// ```rust
++    /// use robotxt::Robots;
++    ///
++    /// let r = Robots::parse(b"User-Agent: *\nDisallow: /", "foobot");
++    /// assert_eq!(r.always(), Some(false));
++    /// assert_eq!(Robots::allow_all().always(), Some(true));
++    /// ```
++    #[must_use]
++    pub const fn always(&self) -> Option<bool> {
++        self.always
++    }
++
++    /// Returns the normalized `User-Agent` value of the groups that apply
++    /// to the crawler, or [`ANY_AGENT`] if no other group matches.
++    ///
++    /// ```rust
++    /// use robotxt::Robots;
++    ///
++    /// let r = Robots::parse(b"User-Agent: FooBot\nDisallow: /", "foobot");
++    /// assert_eq!(r.user_agent(), "foobot");
++    /// ```
++    ///
++    /// [`ANY_AGENT`]: crate::ANY_AGENT
++    #[must_use]
++    pub fn user_agent(&self) -> &str {
++        &self.user_agent
++    }
++
++    /// Returns the rules that apply to the crawler, in the order of precedence.
++    #[must_use]
++    pub fn rules(&self) -> &[Rule] {
++        &self.rules
++    }
++
++    /// Returns the smallest `Crawl-Delay` of the groups that apply to the crawler.
++    ///
++    /// ```rust
++    /// use std::time::Duration;
++    /// use robotxt::Robots;
++    ///
++    /// let r = Robots::parse(b"User-Agent: foobot\nCrawl-Delay: 5", "foobot");
++    /// assert_eq!(r.crawl_delay(), Some(Duration::from_secs(5)));
++    /// ```
++    #[must_use]
++    pub const fn crawl_delay(&self) -> Option<Duration> {
++        self.crawl_delay
++    }
++
++    /// Returns every valid `Sitemap` URL of the file, regardless of groups.
++    ///
++    /// ```rust
++    /// use robotxt::Robots;
++    ///
++    /// let txt = b"
++    ///     Sitemap: https://example.com/sitemap_1.xml
++    ///     Sitemap: https://example.com/sitemap_2.xml
++    /// ";
++    ///
++    /// let r = Robots::parse(txt, "foobot");
++    /// assert_eq!(r.sitemaps().len(), 2);
++    /// ```
++    #[must_use]
++    pub fn sitemaps(&self) -> &[Url] {
++        &self.sitemaps
++    }
++}
+diff --git a/vendor/robotxt/src/parse/rule.rs b/vendor/robotxt/src/parse/rule.rs
+new file mode 100644
+index 0000000..265ef29
+--- /dev/null
++++ b/vendor/robotxt/src/parse/rule.rs
+@@ -0,0 +1,290 @@
++//! `Allow` and `Disallow` rules.
++
++use std::cmp::Reverse;
++
++#[cfg(feature = "serde")]
++use serde::{Deserialize, Serialize};
++
++use crate::path::{normalize, normalize_path};
++
++/// A single `Allow` or `Disallow` rule of the group that applies to the crawler.
++///
++/// Patterns are matched against the path and query of a URL as described in
++/// RFC 9309: `*` matches any sequence of characters, `$` at the end of the
++/// pattern matches the end of the URL, and any other pattern matches every
++/// URL it is a prefix of.
++#[derive(Debug, Clone, PartialEq, Eq, Hash)]
++#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
++pub struct Rule {
++    pattern: String,
++    allow: bool,
++}
++
++impl Rule {
++    /// Creates the rule from the raw `robots.txt` value, or returns `None`
++    /// if the value is empty, as an empty rule matches nothing.
++    pub(crate) fn parse(value: &[u8], allow: bool) -> Option<Self> {
++        if value.is_empty() {
++            return None;
++        }
++
++        let pattern = normalize(value).into_owned();
++        Some(Self { pattern, allow })
++    }
++
++    /// Creates the `Disallow` rule that matches every URL.
++    pub(crate) fn disallow_all() -> Self {
++        let pattern = "/".to_owned();
++        Self {
++            pattern,
++            allow: false,
++        }
++    }
++
++    /// Returns the normalized pattern.
++    #[must_use]
++    pub fn pattern(&self) -> &str {
++        &self.pattern
++    }
++
++    /// Returns true for `Allow` rules and false for `Disallow` rules.
++    #[must_use]
++    pub const fn is_allow(&self) -> bool {
++        self.allow
++    }
++
++    /// Returns true if the pattern matches the relative URL (path and query).
++    ///
++    /// ```rust
++    /// use robotxt::Robots;
++    ///
++    /// let r = Robots::parse(b"User-Agent: *\nDisallow: /*.php$", "foobot");
++    /// let rule = &r.rules()[0];
++    /// assert!(rule.is_match("/index.php"));
++    /// assert!(!rule.is_match("/index.php?id=1"));
++    /// ```
++    #[must_use]
++    pub fn is_match(&self, path: &str) -> bool {
++        self.matches(&normalize_path(path))
++    }
++
++    /// Returns true if the pattern matches the normalized relative URL.
++    pub(crate) fn matches(&self, path: &str) -> bool {
++        matches_pattern(&self.pattern, path)
++    }
++
++    /// Returns true if the rule matches every URL.
++    pub(crate) fn is_universal(&self) -> bool {
++        let rest = self.pattern.trim_start_matches('/');
++        rest.len() + 1 == self.pattern.len() && rest.bytes().all(|byte| byte == b'*')
++    }
++
++    /// Returns the sort key that puts the rule that wins first: the longest
++    /// pattern, and `Allow` over `Disallow` for patterns of the same length.
++    pub(crate) fn precedence(&self) -> (Reverse<usize>, Reverse<bool>) {
++        (Reverse(self.pattern.len()), Reverse(self.allow))
++    }
++}
++
++/// Returns true if the pattern matches the path.
++///
++/// Segments between `*` are matched left to right at their first occurrence,
++/// which leaves the longest possible remainder for the segments after them.
++fn matches_pattern(pattern: &str, path: &str) -> bool {
++    let (pattern, anchored) = match pattern.strip_suffix('$') {
++        Some(pattern) => (pattern, true),
++        None => (pattern, false),
++    };
++
++    let mut segments = pattern.split('*');
++    let first = segments.next().unwrap_or_default();
++    let Some(mut rest) = path.strip_prefix(first) else {
++        return false;
++    };
++
++    let Some(last) = segments.next_back() else {
++        return !anchored || rest.is_empty();
++    };
++
++    for segment in segments {
++        match rest.find(segment) {
++            Some(index) => rest = &rest[index + segment.len()..],
++            None => return false,
++        }
++    }
++
++    if anchored {
++        rest.ends_with(last)
++    } else {
++        rest.contains(last)
++    }
++}
++
++#[cfg(test)]
++mod test {
++    use super::{Rule, matches_pattern};
++
++    fn rule(pattern: &str) -> Rule {
++        Rule::parse(pattern.as_bytes(), true).unwrap()
++    }
++
++    #[test]
++    fn empty() {
++        assert_eq!(Rule::parse(b"", true), None);
++    }
++
++    #[test]
++    fn root() {
++        assert!(rule("/").is_match("/fish"));
++        assert!(rule("/*").is_match("//"));
++
++        let r = rule("/$");
++        assert!(r.is_match("/"));
++        assert!(!r.is_match("/fish"));
++        assert!(!r.is_match("//"));
++    }
++
++    #[test]
++    fn prefix() {
++        let r = rule("/fish");
++        for path in [
++            "/fish",
++            "/fish.html",
++            "/fish/salmon.html",
++            "/fishheads",
++            "/fish.php?id=x",
++        ] {
++            assert!(r.is_match(path), "{path}");
++        }
++
++        for path in ["/Fish.asp", "/catfish", "/?id=fish", "/desert/fish"] {
++            assert!(!r.is_match(path), "{path}");
++        }
++    }
++
++    #[test]
++    fn folder() {
++        let r = rule("/fish/");
++        for path in ["/fish/", "/fish/?id=anything", "/fish/salmon.htm"] {
++            assert!(r.is_match(path), "{path}");
++        }
++
++        for path in ["/fish", "/fish.html", "/animals/fish/", "/Fish/Salmon.asp"] {
++            assert!(!r.is_match(path), "{path}");
++        }
++    }
++
++    #[test]
++    fn trailing_wildcard() {
++        let r = rule("/fish*");
++        assert!(r.is_match("/fish"));
++        assert!(r.is_match("/fishheads/yummy.html"));
++        assert!(!r.is_match("/catfish"));
++    }
++
++    #[test]
++    fn inner_wildcard() {
++        let r = rule("/*.php");
++        for path in [
++            "/index.php",
++            "/folder/filename.php?parameters",
++            "/a.php.file.html",
++        ] {
++            assert!(r.is_match(path), "{path}");
++        }
++
++        assert!(!r.is_match("/"));
++        assert!(!r.is_match("/windows.PHP"));
++
++        let r = rule("/fish*.php");
++        assert!(r.is_match("/fishheads/catfish.php?parameters"));
++        assert!(!r.is_match("/Fish.PHP"));
++    }
++
++    #[test]
++    fn both_wildcards() {
++        let r = rule("/*.php$");
++        assert!(r.is_match("/filename.php"));
++        assert!(r.is_match("/folder/filename.php"));
++
++        for path in [
++            "/filename.php?parameters",
++            "/filename.php/",
++            "/filename.php5",
++        ] {
++            assert!(!r.is_match(path), "{path}");
++        }
++    }
++
++    #[test]
++    fn inner_anchor_is_literal() {
++        let r = rule("/a$b");
++        assert!(r.is_match("/a$b/c"));
++        assert!(!r.is_match("/a"));
++    }
++
++    #[test]
++    fn overlapping_segments() {
++        assert!(matches_pattern("/*ab*ab$", "/abab"));
++        assert!(!matches_pattern("/*aba*ba$", "/abab"));
++        assert!(matches_pattern("/**a", "/xa"));
++    }
++
++    #[test]
++    fn universal() {
++        assert!(rule("/").is_universal());
++        assert!(rule("*").is_universal());
++        assert!(rule("/**").is_universal());
++        assert!(!rule("/a").is_universal());
++        assert!(!rule("/$").is_universal());
++        assert!(!rule("//").is_universal());
++    }
++
++    #[test]
++    fn percent_encoding() {
++        assert!(rule("/%61").is_match("/a"));
++        assert!(rule("/ä").is_match("/%c3%a4"));
++    }
++
++    /// Checks the matcher against the `wildcard` crate on random inputs.
++    #[test]
++    fn oracle() {
++        use wildcard::WildcardBuilder;
++
++        const ALPHABET: &[u8] = b"ab/*$";
++        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
++        let mut next = move |bound: usize| {
++            seed ^= seed << 13;
++            seed ^= seed >> 7;
++            seed ^= seed << 17;
++            usize::try_from(seed % 1024).unwrap() % bound
++        };
++
++        for _ in 0..200_000 {
++            let mut pattern = String::from("/");
++            let mut path = String::from("/");
++            (0..next(8)).for_each(|_| pattern.push(char::from(ALPHABET[next(ALPHABET.len())])));
++            (0..next(10)).for_each(|_| path.push(char::from(ALPHABET[next(3)])));
++
++            // The oracle has no anchor or prefix matching, so translate both:
++            // a trailing `$` is dropped, otherwise a trailing `*` is added.
++            // Any other `$` is a literal for both.
++            let oracle = match pattern.strip_suffix('$') {
++                Some(anchored) => anchored.as_bytes().to_vec(),
++                None => format!("{pattern}*").into_bytes(),
++            };
++
++            let oracle = WildcardBuilder::from_owned(oracle)
++                .without_one_metasymbol()
++                .without_escape()
++                .build()
++                .unwrap();
++
++            assert_eq!(
++                matches_pattern(&pattern, &path),
++                oracle.is_match(path.as_bytes()),
++                "pattern: {pattern}, path: {path}",
++            );
++        }
++    }
++}
+diff --git a/vendor/robotxt/src/path.rs b/vendor/robotxt/src/path.rs
+new file mode 100644
+index 0000000..2d3c57d
+--- /dev/null
++++ b/vendor/robotxt/src/path.rs
+@@ -0,0 +1,186 @@
++//! Normalization of URL paths and rule patterns.
++
++use std::borrow::Cow;
++
++/// Returns true for the bytes that are not percent-encoded: printable ASCII
++/// except for the characters the [`url`] crate also encodes in paths.
++const fn is_plain(byte: u8) -> bool {
++    byte.is_ascii_graphic() && !matches!(byte, b'"' | b'<' | b'>' | b'`' | b'{' | b'}')
++}
++
++/// Returns true for the unreserved characters of RFC 3986.
++const fn is_unreserved(byte: u8) -> bool {
++    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~')
++}
++
++/// Decodes the two hexadecimal digits of a percent-encoded octet.
++fn decode_hex(digits: Option<&[u8]>) -> Option<u8> {
++    let &[high, low] = digits? else {
++        return None;
++    };
++
++    let high = char::from(high).to_digit(16)?;
++    let low = char::from(low).to_digit(16)?;
++    u8::try_from(high * 16 + low).ok()
++}
++
++/// Appends the percent-encoded octet with uppercase hexadecimal digits.
++fn push_encoded(output: &mut String, byte: u8) {
++    const HEX: &[u8; 16] = b"0123456789ABCDEF";
++    output.push('%');
++    output.push(char::from(HEX[usize::from(byte >> 4)]));
++    output.push(char::from(HEX[usize::from(byte & 0xf)]));
++}
++
++/// Normalizes a path or a rule pattern for matching, as described in
++/// RFC 9309, section 2.2.2.
++///
++/// The result always starts with `/`. Percent-encoded unreserved characters
++/// are decoded, other percent-encoded octets get uppercase hexadecimal digits,
++/// and non-ASCII octets, controls and spaces are percent-encoded. The `*` and
++/// `$` characters are left as is.
++///
++/// Borrows the input if it is already normalized, as paths taken from a
++/// [`Url`] usually are.
++///
++/// [`Url`]: url::Url
++pub(crate) fn normalize(input: &[u8]) -> Cow<'_, str> {
++    if input.starts_with(b"/")
++        && is_normalized(input)
++        && let Ok(input) = std::str::from_utf8(input)
++    {
++        return Cow::Borrowed(input);
++    }
++
++    Cow::Owned(normalize_owned(input))
++}
++
++/// Returns true if [`normalize`] would leave everything but the leading
++/// `/` unchanged.
++fn is_normalized(input: &[u8]) -> bool {
++    let mut index = 0;
++    while let Some(&byte) = input.get(index) {
++        let digits = input.get(index + 1..index + 3);
++        if byte == b'%'
++            && let Some(decoded) = decode_hex(digits)
++        {
++            let is_lowercase =
++                digits.is_some_and(|digits| digits.iter().any(u8::is_ascii_lowercase));
++            if is_unreserved(decoded) || is_lowercase {
++                return false;
++            }
++
++            index += 3;
++            continue;
++        }
++
++        if !is_plain(byte) {
++            return false;
++        }
++
++        index += 1;
++    }
++
++    true
++}
++
++fn normalize_owned(input: &[u8]) -> String {
++    let mut output = String::with_capacity(input.len() + 1);
++    if !input.starts_with(b"/") {
++        output.push('/');
++    }
++
++    let mut index = 0;
++    while let Some(&byte) = input.get(index) {
++        if byte == b'%'
++            && let Some(decoded) = decode_hex(input.get(index + 1..index + 3))
++        {
++            if is_unreserved(decoded) {
++                output.push(char::from(decoded));
++            } else {
++                push_encoded(&mut output, decoded);
++            }
++
++            index += 3;
++            continue;
++        }
++
++        if is_plain(byte) {
++            output.push(char::from(byte));
++        } else {
++            push_encoded(&mut output, byte);
++        }
++
++        index += 1;
++    }
++
++    output
++}
++
++/// Normalizes a relative URL (path and query) for matching.
++/// The fragment is discarded, as it is never sent to the server.
++#[cfg(feature = "parser")]
++pub(crate) fn normalize_path(path: &str) -> Cow<'_, str> {
++    let path = path.split_once('#').map_or(path, |(path, _)| path);
++    normalize(path.as_bytes())
++}
++
++#[cfg(test)]
++mod test {
++    use std::borrow::Cow;
++
++    use super::normalize;
++
++    #[test]
++    fn leading_slash() {
++        assert_eq!(normalize(b""), "/");
++        assert_eq!(normalize(b"*.php"), "/*.php");
++        assert_eq!(normalize(b"/a"), "/a");
++    }
++
++    #[test]
++    fn percent_encoding() {
++        assert_eq!(normalize(b"/%61%7e"), "/a~");
++        assert_eq!(normalize(b"/%2f%3F"), "/%2F%3F");
++        assert_eq!(normalize("/ä b".as_bytes()), "/%C3%A4%20b");
++        assert_eq!(normalize(b"/\xff"), "/%FF");
++        assert_eq!(normalize(b"/100%"), "/100%");
++        assert_eq!(normalize(b"/%zz"), "/%zz");
++    }
++
++    #[test]
++    fn borrowed() {
++        for input in ["/a/b?c=%2F", "/*.php$", "/100%"] {
++            assert!(
++                matches!(normalize(input.as_bytes()), Cow::Borrowed(_)),
++                "{input}"
++            );
++        }
++
++        for input in ["a", "/%61", "/%2f", "/a b"] {
++            assert!(
++                matches!(normalize(input.as_bytes()), Cow::Owned(_)),
++                "{input}"
++            );
++        }
++    }
++
++    #[test]
++    fn idempotent() {
++        for input in ["a b", "/%61%2f", "/ä", "/100%", "*$"] {
++            let once = normalize(input.as_bytes()).into_owned();
++            assert_eq!(normalize(once.as_bytes()), once);
++        }
++    }
++
++    #[test]
++    fn wildcards() {
++        assert_eq!(normalize(b"/*.php$"), "/*.php$");
++    }
++
++    #[cfg(feature = "parser")]
++    #[test]
++    fn fragment() {
++        assert_eq!(super::normalize_path("/a?b#c"), "/a?b");
++    }
++}
+diff --git a/vendor/robotxt/src/prelude.rs b/vendor/robotxt/src/prelude.rs
+new file mode 100644
+index 0000000..c208219
+--- /dev/null
++++ b/vendor/robotxt/src/prelude.rs
+@@ -0,0 +1,16 @@
++//! A convenience module that re-exports commonly used items.
++//!
++//! This module is intended to be glob-imported for convenience:
++//!
++//! ```ignore
++//! use robotxt::prelude::*;
++//! ```
++
++#[cfg(feature = "builder")]
++#[cfg_attr(docsrs, doc(cfg(feature = "builder")))]
++pub use crate::build::{GroupBuilder, RobotsBuilder};
++pub use crate::location::robots_url;
++#[cfg(feature = "parser")]
++#[cfg_attr(docsrs, doc(cfg(feature = "parser")))]
++pub use crate::parse::{AccessResult, Agent, BYTE_LIMIT, Robots, Rule};
++pub use crate::{ANY_AGENT, Error, Result};
+diff --git a/vendor/robotxt/tests/agents.rs b/vendor/robotxt/tests/agents.rs
+new file mode 100644
+index 0000000..275aa62
+--- /dev/null
++++ b/vendor/robotxt/tests/agents.rs
+@@ -0,0 +1,78 @@
++use robotxt::{Agent, Robots};
++
++const TXT: &[u8] = b"
++    User-Agent: bot-robotxt
++    Allow: /1
++    Disallow: /
++
++    User-Agent: *
++    Allow: /2
++    Disallow: /
++
++    User-Agent: bot
++    Allow: /3
++    Disallow: /
++";
++
++fn select(agent: Agent<'_>) -> String {
++    let r = Robots::parse(TXT, agent);
++    let allowed = ["/1", "/2", "/3"]
++        .into_iter()
++        .filter(|path| r.is_allowed(path));
++    assert_eq!(allowed.count(), 1, "exactly one group applies to {agent:?}");
++    r.user_agent().to_owned()
++}
++
++#[test]
++fn exact() {
++    assert_eq!(select(Agent::Exact("bot-robotxt")), "bot-robotxt");
++    assert_eq!(select(Agent::Exact("BOT")), "bot");
++    assert_eq!(select(Agent::Exact("bot-super")), "*");
++    assert_eq!(select(Agent::Exact("super-bot")), "*");
++}
++
++#[test]
++fn prefix() {
++    assert_eq!(select(Agent::Prefix("bot-robotxt-images")), "bot-robotxt");
++    assert_eq!(select(Agent::Prefix("bot-super")), "bot");
++    assert_eq!(select(Agent::Prefix("super-bot")), "*");
++}
++
++#[test]
++fn plain_name() {
++    let name = String::from("bot");
++    assert_eq!(
++        Robots::parse(TXT, &name),
++        Robots::parse(TXT, Agent::Exact("bot"))
++    );
++}
++
++#[test]
++fn merged_groups() {
++    let txt =
++        b"User-Agent: a\nDisallow: /1\nUser-Agent: b\nDisallow: /2\nUser-Agent: a\nDisallow: /3";
++    let r = Robots::parse(txt, "a");
++    let patterns: Vec<_> = r.rules().iter().map(robotxt::Rule::pattern).collect();
++    assert_eq!(patterns, ["/1", "/3"]);
++}
++
++#[test]
++fn shared_group() {
++    let txt = b"User-Agent: a\nUser-Agent: b\nDisallow: /1";
++    assert_eq!(Robots::parse(txt, "b").rules().len(), 1);
++}
++
++#[test]
++fn rules_before_group() {
++    let txt = b"Disallow: /1\nUser-Agent: *\nDisallow: /2";
++    let r = Robots::parse(txt, "a");
++    assert_eq!(r.rules().len(), 1);
++    assert_eq!(r.rules()[0].pattern(), "/2");
++}
++
++#[test]
++fn no_groups() {
++    let r = Robots::parse(b"User-Agent: a\nDisallow: /", "b");
++    assert_eq!(r.user_agent(), "*");
++    assert_eq!(r.always(), Some(true));
++}
+diff --git a/vendor/robotxt/tests/builder.rs b/vendor/robotxt/tests/builder.rs
+new file mode 100644
+index 0000000..d45f72f
+--- /dev/null
++++ b/vendor/robotxt/tests/builder.rs
+@@ -0,0 +1,79 @@
++use std::time::Duration;
++
++use robotxt::{GroupBuilder, RobotsBuilder};
++use url::Url;
++
++#[test]
++fn empty() {
++    assert_eq!(RobotsBuilder::new().to_string(), "");
++}
++
++#[test]
++fn comments() {
++    let txt = RobotsBuilder::new()
++        .header("# a\n\n  b  ")
++        .footer("c")
++        .to_string();
++    assert_eq!(txt, "# a\n# b\n\n# c\n");
++}
++
++#[test]
++fn sitemaps() {
++    let url: Url = "https://example.com/1.xml".parse().unwrap();
++    let txt = RobotsBuilder::new()
++        .sitemap(url.clone())
++        .sitemap(url)
++        .to_string();
++    assert_eq!(txt, "Sitemap: https://example.com/1.xml\n");
++}
++
++#[test]
++fn any_agent() {
++    let txt = GroupBuilder::new([]).disallow("/foo").to_string();
++    assert_eq!(txt, "User-Agent: *\nDisallow: /foo\n");
++}
++
++#[test]
++fn no_rules() {
++    let txt = GroupBuilder::new(["foobot"]).to_string();
++    assert_eq!(txt, "User-Agent: foobot\nDisallow:\n");
++}
++
++#[test]
++fn ordered() {
++    let txt = GroupBuilder::new(["b", "a", " b ", ""])
++        .crawl_delay(Duration::from_millis(1500))
++        .disallow("/")
++        .allow("*.html")
++        .allow("")
++        .to_string();
++
++    let expected =
++        "User-Agent: b\nUser-Agent: a\nCrawl-Delay: 1.5\nDisallow: /\nAllow: /*.html\nAllow:\n";
++    assert_eq!(txt, expected);
++}
++
++#[test]
++fn line_injection() {
++    let txt = GroupBuilder::new(["a", "b\nDisallow: /"])
++        .allow("/a\nDisallow: /")
++        .to_string();
++    assert_eq!(txt, "User-Agent: a\nAllow: /a%0ADisallow:%20/\n");
++}
++
++#[test]
++fn round_trip() {
++    let builder = RobotsBuilder::new()
++        .group(["foobot"], |u| u.allow("/a").disallow("/"))
++        .group([], |u| u.disallow("/b"))
++        .sitemap("https://example.com/1.xml".parse().unwrap());
++
++    let r = builder.parse("foobot");
++    assert!(r.is_allowed("/a"));
++    assert!(!r.is_allowed("/b"));
++    assert_eq!(r.sitemaps().len(), 1);
++
++    let r = builder.parse("barbot");
++    assert!(r.is_allowed("/a"));
++    assert!(!r.is_allowed("/b"));
++}
+diff --git a/vendor/robotxt/tests/location.rs b/vendor/robotxt/tests/location.rs
+new file mode 100644
+index 0000000..7d92f30
+--- /dev/null
++++ b/vendor/robotxt/tests/location.rs
+@@ -0,0 +1,19 @@
++use robotxt::{Error, robots_url};
++use url::Url;
++
++#[test]
++fn location() {
++    let url = Url::parse("https://user:pass@example.com:8080/a/b?q=1#f").unwrap();
++    let robots = robots_url(&url).unwrap();
++    assert_eq!(robots.as_str(), "https://example.com:8080/robots.txt");
++}
++
++#[test]
++fn errors() {
++    let url = Url::parse("mailto:user@example.com").unwrap();
++    assert_eq!(robots_url(&url), Err(Error::CannotBeBase));
++
++    let url = Url::parse("ftp://example.com/").unwrap();
++    let scheme = "ftp".to_owned();
++    assert_eq!(robots_url(&url), Err(Error::UnsupportedScheme { scheme }));
++}
+diff --git a/vendor/robotxt/tests/robots.rs b/vendor/robotxt/tests/robots.rs
+new file mode 100644
+index 0000000..b141218
+--- /dev/null
++++ b/vendor/robotxt/tests/robots.rs
+@@ -0,0 +1,143 @@
++use robotxt::{AccessResult, BYTE_LIMIT, Robots};
++use url::Url;
++
++fn robots(rules: &str) -> Robots {
++    Robots::parse(format!("User-Agent: *\n{rules}").as_bytes(), "foobot")
++}
++
++#[test]
++fn precedence() {
++    assert!(robots("Allow: /p\nDisallow: /").is_allowed("/page"));
++    assert!(robots("Allow: /folder\nDisallow: /folder").is_allowed("/folder/page"));
++    assert!(robots("Allow: /page\nDisallow: /*.ph").is_allowed("/page.php5"));
++    assert!(!robots("Allow: /page\nDisallow: /*.htm").is_allowed("/page.htm"));
++    assert!(robots("Allow: /$\nDisallow: /").is_allowed("/"));
++    assert!(!robots("Allow: /$\nDisallow: /").is_allowed("/page.htm"));
++}
++
++#[test]
++fn matching_rule() {
++    let r = robots("Allow: /example/\nDisallow: /example/nope.txt");
++    let rule = r.matching_rule("/example/nope.txt").unwrap();
++    assert_eq!(rule.pattern(), "/example/nope.txt");
++    assert!(!rule.is_allow());
++    assert!(r.matching_rule("/other").is_none());
++}
++
++#[test]
++fn always() {
++    assert_eq!(Robots::parse(b"", "foobot").always(), Some(true));
++    assert_eq!(robots("Allow: /\nAllow: /foo").always(), Some(true));
++    assert_eq!(robots("Disallow: /*\nDisallow: /foo").always(), Some(false));
++    assert_eq!(robots("Disallow: /*\nAllow: /foo").always(), None);
++    assert_eq!(robots("Disallow: /foo").always(), None);
++}
++
++#[test]
++fn empty_rules() {
++    assert_eq!(robots("Disallow: /\nAllow:").always(), Some(false));
++    assert_eq!(robots("Disallow:").always(), Some(true));
++}
++
++#[test]
++fn robots_txt() {
++    assert!(Robots::disallow_all().is_allowed("/robots.txt"));
++    assert!(robots("Disallow: /").is_allowed("/robots.txt"));
++    assert!(robots("Disallow: /robots").is_allowed("/robots.txt"));
++}
++
++#[test]
++fn urls() {
++    let r = robots("Disallow: /*?id=");
++    let url = Url::parse("https://example.com/page?id=1").unwrap();
++    assert!(!r.is_url_allowed(&url));
++
++    let url = Url::parse("https://example.com/page#?id=1").unwrap();
++    assert!(r.is_url_allowed(&url));
++}
++
++#[test]
++fn percent_encoding() {
++    let r = robots("Disallow: /%61");
++    assert!(!r.is_allowed("/a"));
++    assert!(!r.is_url_allowed(&Url::parse("https://example.com/%61").unwrap()));
++    assert!(!robots("Disallow: /ä").is_allowed("/%c3%a4"));
++}
++
++#[test]
++fn inner_anchor_is_literal() {
++    let r = robots("Disallow: /a$b");
++    assert!(!r.is_allowed("/a$b/c"));
++    assert!(r.is_allowed("/a"));
++}
++
++#[test]
++fn crawl_delay() {
++    let r = robots("Crawl-Delay: 5\nCrawl-Delay: 2.5\nCrawl-Delay: -1");
++    assert_eq!(
++        r.crawl_delay(),
++        Some(std::time::Duration::from_millis(2500))
++    );
++}
++
++#[test]
++fn sitemaps() {
++    let txt = b"Sitemap: https://a.com/1.xml\nUser-Agent: b\nSitemap: https://a.com/2.xml\nSitemap: invalid";
++    assert_eq!(Robots::parse(txt, "foobot").sitemaps().len(), 2);
++}
++
++#[test]
++fn access() {
++    let txt = b"User-Agent: *\nDisallow: /private";
++    let r = Robots::from_access(AccessResult::Successful(txt), "foobot");
++    assert!(!r.is_allowed("/private"));
++
++    for access in [AccessResult::TooManyRedirects, AccessResult::Unavailable] {
++        assert_eq!(Robots::from_access(access, "foobot").always(), Some(true));
++    }
++
++    let r = Robots::from_access(AccessResult::Unreachable, "foobot");
++    assert_eq!(r.always(), Some(false));
++}
++
++/// Returns the file whose last line ends `cut` bytes past the limit.
++fn padded(last: &[u8], cut: isize) -> Vec<u8> {
++    let mut txt = b"User-Agent: *\nDisallow: /\n".to_vec();
++    let end = BYTE_LIMIT.checked_add_signed(cut).unwrap();
++    txt.resize(end - last.len(), b'\n');
++    txt.extend_from_slice(last);
++    txt
++}
++
++#[test]
++fn byte_limit() {
++    // The cut line `Allow: /` would allow every URL.
++    let txt = padded(b"Allow: /private/area\n", 12);
++    let r = Robots::parse(&txt, "foobot");
++    assert_eq!(r.always(), Some(false));
++    assert_eq!(Robots::from_reader(txt.as_slice(), "foobot").unwrap(), r);
++
++    // A line ending right at the limit is complete.
++    let txt = padded(b"Allow: /public\n", 1);
++    let r = Robots::parse(&txt, "foobot");
++    assert!(r.is_allowed("/public"));
++    assert_eq!(Robots::from_reader(txt.as_slice(), "foobot").unwrap(), r);
++
++    // A file of exactly the limit is parsed whole.
++    let txt = padded(b"Allow: /public", 0);
++    assert!(Robots::parse(&txt, "foobot").is_allowed("/public"));
++}
++
++#[test]
++fn from_reader() {
++    let txt = b"User-Agent: *\nDisallow: /".as_slice();
++    let r = Robots::from_reader(txt, "foobot").unwrap();
++    assert!(!r.is_allowed("/"));
++}
++
++#[test]
++fn disallow_all() {
++    let r = Robots::disallow_all();
++    assert_eq!(r.always(), Some(false));
++    assert!(!r.matching_rule("/page").unwrap().is_allow());
++}
+diff --git a/vendor/robotxt/tests/serde.rs b/vendor/robotxt/tests/serde.rs
+new file mode 100644
+index 0000000..2a0c236
+--- /dev/null
++++ b/vendor/robotxt/tests/serde.rs
+@@ -0,0 +1,39 @@
++use robotxt::Robots;
++
++#[test]
++fn round_trip() {
++    let txt = b"
++        User-Agent: foobot
++        Disallow: *
++        Allow: /example/
++        Disallow: /example/nope.txt
++        Crawl-Delay: 5
++        Sitemap: https://example.com/1.xml
++    ";
++
++    for r0 in [Robots::parse(txt, "foobot"), Robots::allow_all()] {
++        let json = serde_json::to_string(&r0).unwrap();
++        let r1: Robots = serde_json::from_str(&json).unwrap();
++        assert_eq!(r0, r1);
++    }
++}
++
++#[test]
++fn unchecked() {
++    let json = r#"{
++        "user_agent": "*",
++        "rules": [
++            {"pattern": "/", "allow": false},
++            {"pattern": "", "allow": true},
++            {"pattern": "/%61", "allow": true}
++        ],
++        "crawl_delay": null,
++        "sitemaps": []
++    }"#;
++
++    let r: Robots = serde_json::from_str(json).unwrap();
++    let patterns: Vec<_> = r.rules().iter().map(robotxt::Rule::pattern).collect();
++    assert_eq!(patterns, ["/a", "/"]);
++    assert!(r.is_allowed("/a"));
++    assert!(!r.is_allowed("/b"));
++}

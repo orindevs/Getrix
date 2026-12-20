@@ -1,0 +1,35 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Getrix download manager mockup</title><meta name="description" content="Design mockup of the Getrix desktop download manager."><script src="./support.js"></script></head><body><x-dc><helmet><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono&display=swap"><style>
+/* Hallmark v2.0.0 | theme: rim (night) | shape: app screen | genre: modern-minimal */
+:root{--paper:oklch(9% .008 75);--paper2:oklch(12.5% .009 75);--paper3:oklch(6.5% .007 75);--ink:oklch(94% .01 80);--ink2:oklch(84% .011 80);--muted:oklch(68% .012 80);--muted2:oklch(50% .01 80);--rule:oklch(25% .01 78);--rule2:oklch(16% .009 78);--acc:oklch(72% .17 45);--accink:oklch(10% .02 45);--sky:oklch(74% .12 250);--bad:oklch(70% .17 25);--sans:"Geist",ui-sans-serif,system-ui,sans-serif;--mono:"Geist Mono",ui-monospace,monospace}
+html,body{margin:0;overflow-x:clip}*{box-sizing:border-box}.app{font:13px/1.45 var(--sans);color:var(--ink2);background:var(--paper);display:flex;flex-direction:column;overflow:hidden}
+.mono{font-family:var(--mono);font-variant-numeric:tabular-nums;color:var(--ink)}.u{color:var(--muted);font-size:.6em}.lbl{color:var(--muted);font-weight:500;font-size:12px}.h{font-weight:500;letter-spacing:-.03em;color:var(--ink)}.f{display:flex;align-items:center}.c{display:flex;flex-direction:column}
+button{font:inherit;font-weight:500;border-radius:0;height:32px;padding:0 16px;cursor:pointer}button:active{transform:translateY(1px)}button:disabled{opacity:.55;cursor:not-allowed}.pri{background:var(--acc);color:var(--accink);border:1px solid var(--acc)}.sec{background:transparent;color:var(--ink);border:1px solid var(--rule)}button:hover{filter:brightness(1.12)}button:focus-visible,input:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.well{background:var(--paper2);border:1px solid var(--rule2);position:relative}.tk::before,.tk::after{content:"";position:absolute;width:10px;height:10px;border:0 solid var(--muted)}.tk::before{left:-5px;top:-5px;border-left-width:1px;border-top-width:1px}.tk::after{right:-5px;bottom:-5px;border-right-width:1px;border-bottom-width:1px}
+.in{background:var(--paper);border:1px solid var(--muted2);padding:0 12px;height:32px;display:flex;align-items:center;color:var(--ink)}.bar{height:3px;background:var(--rule)}.bar i{display:block;height:100%;background:var(--acc)}.rw{border-bottom:1px solid var(--rule2)}.sel{background:var(--paper3);color:var(--ink)}.sq{width:6px;height:6px;background:var(--acc);flex:none}
+:root{--ease-out:cubic-bezier(.23,1,.32,1);--ease-io:cubic-bezier(.77,0,.175,1);--dur-micro:120ms;--dur-short:200ms}
+button,.sel{transition:transform var(--dur-micro) var(--ease-out),border-color var(--dur-micro) ease,background-color var(--dur-micro) ease}
+button:active{transform:scale(.97)}
+@media (hover:hover){.sec:hover{border-color:var(--muted)}}
+.bar i{transform-origin:left}
+@keyframes rin{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+@keyframes lane{from{opacity:.35;transform:scaleX(.6)}to{opacity:1;transform:none}}
+@keyframes pin{from{transform:scaleY(0)}to{transform:none}}
+@keyframes pop{from{opacity:0;transform:scale(.96)}to{opacity:1;transform:none}}
+.rw{animation:rin var(--dur-short) var(--ease-out) both}
+.rw:nth-child(5){animation-delay:40ms}.rw:nth-child(6){animation-delay:80ms}.rw:nth-child(7){animation-delay:120ms}.rw:nth-child(8){animation-delay:160ms}
+i[style*="top:3px"]{transform-origin:left;animation:lane 600ms var(--ease-out) both}
+i[style*="width:1px"]{animation:pin 360ms var(--ease-out) 480ms both}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition-duration:.01ms!important}}
+.app{animation:pop var(--dur-short) var(--ease-out) both;transform-origin:center}
+</style></helmet>
+<div class="app" style="width:600px;height:560px;padding:28px 32px;gap:14px;border:1px solid var(--rule)">
+<div class="c" style="gap:2px"><span class="h" style="font-size:22px">Sample talk, Intro to Rust</span><span class="lbl">Sample channel, 42 minutes</span></div>
+<div class="f" style="gap:18px;border-bottom:1px solid var(--rule);padding-bottom:8px"><span style="color:var(--ink);font-weight:500;border-bottom:2px solid var(--acc);padding-bottom:7px;margin-bottom:-9px">Video</span><span style="color:var(--muted)">Audio only</span><span style="color:var(--muted)">Subtitles</span><span style="color:var(--muted)">Playlist</span></div>
+<div class="c"><div class="f rw" style="padding:11px 8px"><span style="flex:1;color:var(--ink)">Best available</span><span class="mono" style="font-size:12px">1.9 GB</span></div>
+<div class="f rw sel" style="padding:11px 8px;gap:10px"><i class="sq"></i><span style="flex:1">1080p, MP4</span><span class="mono" style="font-size:12px">412 MB</span></div>
+<div class="f rw" style="padding:11px 8px"><span style="flex:1;color:var(--ink)">720p, MP4</span><span class="mono" style="font-size:12px">230 MB</span></div>
+<div class="f rw" style="padding:11px 8px"><span style="flex:1;color:var(--ink)">Audio, M4A</span><span class="mono" style="font-size:12px">58 MB</span></div>
+<div class="f rw" style="padding:11px 8px"><span style="flex:1;color:var(--ink)">Custom formats</span><span class="lbl">pick video and audio separately</span></div></div>
+<div class="f" style="justify-content:space-between"><span class="lbl">Thumbnail and chapters</span><span>on</span></div><div class="f" style="justify-content:space-between"><span class="lbl">Container</span><span>MP4</span></div>
+<span style="flex:1"></span><div class="f" style="justify-content:space-between;border-top:1px solid var(--rule);padding-top:14px"><span class="lbl">Estimated <span class="mono" style="font-size:13px">412 MB</span></span><div class="f" style="gap:8px"><button class="sec">Cancel</button><button class="pri">Download</button></div></div></div>
+</x-dc><script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":600,"height":560}}'>class Component extends DCLogic{renderVals(){return {};}}</script></body></html>

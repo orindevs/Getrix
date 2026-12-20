@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="description" content="Getrix popup: connection status, takeover toggles and download counts.">
+<title data-i18n="popup.doc_title">Getrix extension</title>
+<link rel="stylesheet" href="../shared/pages.css">
+</head>
+<body class="popup">
+  <header class="popup-head">
+    <img src="../icons/icon-48.png" alt="">
+    <div class="grow">
+      <div class="popup-title">Getrix</div>
+      <div class="small muted" id="connText" data-i18n="popup.checking">Checking connection…</div>
+    </div>
+    <span class="status-dot" id="connDot" aria-hidden="true"></span>
+  </header>
+
+  <div class="popup-body">
+    <div class="banner hidden" id="downBanner">
+      <strong data-i18n="popup.not_connected">Getrix app not connected</strong>
+      <p data-i18n="popup.cannot_reach">The extension cannot reach the Getrix app. Open Getrix once: it
+      repairs its browser manifests on launch (Settings → Browsers → Repair).</p>
+      <div class="row">
+        <button class="btn primary" id="openAppBtn" type="button" data-i18n="popup.open_getrix">Open Getrix</button>
+        <button class="btn" id="retryBtn" type="button" data-i18n="popup.try_again">Try again</button>
+      </div>
+    </div>
+
+    <div class="stat-trio" data-i18n-aria="popup.download_counts" aria-label="Download counts">
+      <div class="cell"><div class="num" id="statActive">…</div><div class="lbl" data-i18n="popup.active">Active</div></div>
+      <div class="cell"><div class="num" id="statQueued">…</div><div class="lbl" data-i18n="popup.queued">Queued</div></div>
+      <div class="cell"><div class="num" id="statDone">…</div><div class="lbl" data-i18n="popup.done">Done</div></div>
+    </div>
+
+    <div class="link-row">
+      <input type="text" id="linkInput" data-i18n-aria="popup.link_ph" aria-label="Paste a link to download" spellcheck="false" autocomplete="off">
+      <button class="btn primary" id="linkDlBtn" type="button" data-i18n="popup.download">Download</button>
+    </div>
+    <div class="small muted hidden" id="linkMsg" role="status"></div>
+
+    <div class="recent-block">
+      <div class="recent-head small muted" data-i18n="popup.recent">Recent</div>
+      <div id="recentList" class="recent-list"></div>
+    </div>
+
+    <div class="setting-row">
+      <div class="txt">
+        <div class="t" data-i18n="popup.takeover">Take over downloads</div>
+        <div class="d" id="takeoverHint" data-i18n="popup.takeover_desc">Browser downloads move to Getrix automatically. Alt-click a link to keep the browser download.</div>
+      </div>
+      <input type="checkbox" class="switch" id="takeoverToggle" data-i18n-aria="popup.takeover" aria-label="Take over downloads">
+    </div>
+    <div class="setting-row">
+      <div class="txt">
+        <div class="t" data-i18n="popup.send_cookies">Send cookies</div>
+        <div class="d" data-i18n="popup.cookies_desc">Forward site cookies so login-gated files download. Off by default.</div>
+      </div>
+      <input type="checkbox" class="switch" id="cookiesToggle" data-i18n-aria="popup.send_cookies" aria-label="Send cookies">
+    </div>
+    <div class="setting-row hidden" id="pillSiteRow">
+      <div class="txt">
+        <div class="t" data-i18n="popup.pill_site">Pause pill on this site</div>
+        <div class="d" data-i18n="popup.pill_site_d">Hide the video pill on this domain. Takeover keeps working.</div>
+      </div>
+      <input type="checkbox" class="switch" id="pillSiteToggle" data-i18n-aria="popup.pill_site" aria-label="Pause pill on this site">
+    </div>
+
+    <div class="action-list">
+      <button class="btn" id="pickerBtn" type="button">
+        <svg width="13" height="13" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M6 1v7M3.2 5.4 6 8.2l2.8-2.8M1.5 10.5h9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span data-i18n="menu.pageAll">Download all links from this page…</span>
+      </button>
+      <button class="btn" id="mediaBtn" type="button">
+        <svg width="13" height="13" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M2 4.5v3l5-2.5v2.5" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><rect x="1.5" y="2" width="9" height="8" stroke="currentColor" stroke-width="1.4"/></svg>
+        <span id="mediaBtnText" data-i18n="popup.media">Media on this page</span>
+      </button>
+      <button class="btn" id="tryPageBtn" type="button">
+        <svg width="13" height="13" viewBox="0 0 12 12" fill="none" aria-hidden="true"><circle cx="5" cy="5" r="3.3" stroke="currentColor" stroke-width="1.4"/><path d="M7.4 7.4 10.5 10.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+        <span data-i18n="popup.try_page">Try on this page</span>
+      </button>
+      <button class="btn hidden" id="panelBtn" type="button">
+        <svg width="13" height="13" viewBox="0 0 12 12" fill="none" aria-hidden="true"><rect x="1.5" y="1.5" width="9" height="9" stroke="currentColor" stroke-width="1.4"/><path d="M7.5 1.5v9" stroke="currentColor" stroke-width="1.4"/></svg>
+        <span data-i18n="popup.open_panel">Open side panel</span>
+      </button>
+      <button class="btn" id="openAppBtn2" type="button">
+        <svg width="13" height="13" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M4.5 2H2v8h8V7.5M7 1.5h3.5V5M10.2 1.8 5.5 6.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span data-i18n="opt.open_app">Open Getrix app</span>
+      </button>
+      <button class="btn ghost" id="settingsBtn" type="button" data-i18n="popup.ext_settings">Extension settings</button>
+    </div>
+  </div>
+
+  <footer class="popup-foot" id="footLine" data-i18n="popup.doc_title">Getrix extension</footer>
+  <script src="popup.js"></script>
+</body>
+</html>

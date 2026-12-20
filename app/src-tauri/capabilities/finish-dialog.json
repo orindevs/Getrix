@@ -1,0 +1,14 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "finish-dialog",
+  "description": "Least-privilege capability for the finish-dialog window (C3/C7): only the plugin/core JS APIs this window actually calls. Custom commands are window-scoped in Rust.",
+  "windows": [
+    "finish-dialog"
+  ],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "core:window:allow-close",
+    "core:window:allow-start-dragging"
+  ]
+}

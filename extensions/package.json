@@ -1,0 +1,25 @@
+{
+  "name": "getrix-extensions",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Getrix browser extensions (MV3: Chrome/Brave/Edge/Opera/Vivaldi/Firefox) \u2014 shared TypeScript core",
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "build:chrome": "node build.mjs chrome",
+    "build:brave": "node build.mjs brave",
+    "build:edge": "node build.mjs edge",
+    "build:opera": "node build.mjs opera",
+    "build:vivaldi": "node build.mjs vivaldi",
+    "build:firefox": "node build.mjs firefox",
+    "typecheck": "tsc --noEmit",
+    "test": "node build.mjs test && node --test dist-test/*.test.mjs",
+    "build:store": "node build.mjs store",
+    "pack": "node build.mjs pack",
+    "test:store": "node build.mjs && node build.mjs store && node tests/store-check.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "typescript": "^5.9.2"
+  }
+}

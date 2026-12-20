@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Spike E bench — 200 rows, 20 animating progress bars</title>
+<style>
+  body { margin: 0; font: 13px system-ui; background: #111; color: #ddd; }
+  #hud { position: sticky; top: 0; background: #111; padding: 10px 16px; border-bottom: 1px solid #333; }
+  #fps { font: 28px ui-monospace, monospace; }
+  .row { display: flex; gap: 12px; align-items: center; padding: 4px 16px; border-bottom: 1px solid #222; height: 28px; }
+  .row .name { width: 320px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .track { flex: 1; height: 3px; background: #333; }
+  .fill { display: block; height: 100%; background: #6db3e8; transform-origin: left; will-change: transform; }
+</style>
+</head>
+<body>
+  <div id="hud">
+    <span id="fps">measuring…</span>
+    <span id="meta"></span>
+    <div>200 rows · 20 bars animating transform:scaleX via rAF · Phase 0 Spike E (docs/spikes/E-webview-perf.md)</div>
+  </div>
+  <div id="rows"></div>
+<script>
+  const ROWS = 200, BARS = 20;
+  const rowsEl = document.getElementById('rows');
+  const fills = [];
+  for (let i = 0; i < ROWS; i++) {
+    const row = document.createElement('div');
+    row.className = 'row';
+    row.innerHTML = '<span class="name">file-' + i + '.dat</span><span class="track">' +
+      (i < BARS ? '<span class="fill"></span>' : '') + '</span><span>' + (i * 7 % 900 + 1) + ' MB/s</span>';
+    rowsEl.appendChild(row);
+    const f = row.querySelector('.fill');
+    if (f) fills.push(f);
+  }
+  let frames = 0, last = performance.now(), windowStart = last;
+  let worst = 0;
+  function tick(now) {
+    const dt = now - last; last = now;
+    if (dt > worst && frames > 10) worst = dt;
+    for (let i = 0; i < fills.length; i++) {
+      const p = 0.5 + 0.5 * Math.sin(now / 700 + i * 0.7);
+      fills[i].style.transform = 'scaleX(' + p.toFixed(4) + ')';
+    }
+    frames++;
+    if (now - windowStart >= 2000) {
+      const fps = Math.round(frames * 1000 / (now - windowStart));
+      document.getElementById('fps').textContent = fps + ' fps';
+      document.getElementById('meta').textContent =
+        'frames=' + frames + ' worstFrame=' + worst.toFixed(1) + 'ms rows=' + ROWS + ' bars=' + BARS;
+      window.__bench = { fps, frames, worstFrameMs: worst, rows: ROWS, bars: BARS };
+      document.title = 'FPS:' + fps;
+      frames = 0; worst = 0; windowStart = now;
+    }
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+</script>
+</body>
+</html>

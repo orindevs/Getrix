@@ -1,0 +1,260 @@
+openapi: 3.0.3
+info:
+  title: Getrix local API
+  version: '1'
+  description: Local-only authenticated REST resources and command envelopes. See
+    api.md for detailed behavior and security.
+servers:
+- url: http://127.0.0.1:{port}
+  variables:
+    port:
+      default: '1'
+      description: Read the current port from the protected discovery.json.
+security:
+- BearerToken: []
+- GetrixToken: []
+paths:
+  /health:
+    get:
+      summary: Get authenticated service health
+      responses:
+        '200':
+          description: health_result envelope
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Envelope'
+        '401':
+          description: Missing or incorrect token
+        '403':
+          description: Disallowed Host or Origin
+  /snapshot:
+    get:
+      summary: Get up to 1000 download rows
+      parameters:
+      - in: query
+        name: id
+        required: false
+        schema:
+          type: string
+        description: Include segments for this id; query values are not URL-decoded
+          by this version.
+      responses:
+        '200':
+          description: snapshot_result envelope
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Envelope'
+        '401':
+          description: Missing or incorrect token
+        '403':
+          description: Disallowed Host or Origin
+  /command:
+    post:
+      summary: Execute a versioned local command
+      description: Command errors are returned as type=error inside an HTTP 200 envelope.
+        A token caller may only execute the CLI subset (add_download, list,
+        get_details, pause, resume, retry, cancel, remove, queue_list,
+        get_settings, and set_settings with only global_speed_limit_bps);
+        every other command, known or unknown, returns code=forbidden.
+        See api.md for the full capability model and command payloads.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Command'
+            examples:
+              list:
+                value:
+                  v: 1
+                  id: example
+                  type: list
+                  payload: {}
+              pause:
+                value:
+                  v: 1
+                  id: example
+                  type: pause
+                  payload:
+                    id: download-id
+      responses:
+        '200':
+          description: Command result or typed command error envelope
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Envelope'
+        '400':
+          description: Invalid JSON, request or protocol version
+        '401':
+          description: Missing or incorrect token
+        '403':
+          description: Disallowed Host or Origin
+        '404':
+          description: Route not found
+  /v1/downloads:
+    get:
+      summary: List the first 100 downloads
+      responses: &id001
+        '200':
+          description: Result envelope
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Envelope'
+        '400':
+          description: Invalid input or command failure
+        '401':
+          description: Missing or incorrect token
+        '403':
+          description: Disallowed Host or Origin
+        '404':
+          description: Resource or download not found
+        '409':
+          description: Download stop is pending
+    post:
+      summary: Add a download
+      responses: *id001
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - url
+              properties:
+                url:
+                  type: string
+                save_path:
+                  type: string
+                filename:
+                  type: string
+                queue_id:
+                  type: string
+                category_id:
+                  type: string
+                connections:
+                  type: integer
+                speed_limit_bps:
+                  type: integer
+                priority:
+                  type: integer
+                referer:
+                  type: string
+                headers:
+                  type: object
+                  additionalProperties:
+                    type: string
+  /v1/downloads/{id}:
+    get:
+      summary: Get download details
+      responses: *id001
+      parameters:
+      - &id002
+        name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: ^[A-Za-z0-9_-]{1,128}$
+    delete:
+      summary: Remove a stopped download
+      responses: *id001
+      parameters:
+      - *id002
+      - name: delete_file
+        in: query
+        required: false
+        schema:
+          type: boolean
+          default: false
+        description: Explicitly delete files; default preserves them.
+  /v1/downloads/{id}/pause:
+    post:
+      summary: Request pause
+      responses: *id001
+      parameters:
+      - *id002
+  /v1/downloads/{id}/resume:
+    post:
+      summary: Resume a download
+      responses: *id001
+      parameters:
+      - *id002
+  /v1/queues:
+    get:
+      summary: List queues
+      responses: *id001
+  /v1/limits:
+    get:
+      summary: Get settings including global limit
+      responses: *id001
+    patch:
+      summary: Update global limit only
+      responses: *id001
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required:
+              - global_speed_limit_bps
+              properties:
+                global_speed_limit_bps:
+                  type: integer
+                  minimum: 0
+                  maximum: 1000000000000
+                  description: Bytes/second; 0 means unlimited.
+components:
+  securitySchemes:
+    BearerToken:
+      type: http
+      scheme: bearer
+    GetrixToken:
+      type: apiKey
+      in: header
+      name: X-Getrix-Token
+  schemas:
+    Command:
+      type: object
+      required:
+      - v
+      - id
+      - type
+      properties:
+        v:
+          type: integer
+          enum:
+          - 1
+        id:
+          type: string
+        type:
+          type: string
+          description: Command name; see api.md.
+        payload:
+          type: object
+          additionalProperties: true
+    Envelope:
+      type: object
+      required:
+      - v
+      - id
+      - type
+      - payload
+      properties:
+        v:
+          type: integer
+          enum:
+          - 1
+        id:
+          type: string
+        type:
+          type: string
+          description: Command name with _result suffix, or error.
+        payload:
+          description: Command-specific result or error object.

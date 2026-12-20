@@ -1,0 +1,23 @@
+/* Getrix light colourway ("paper"), derived from tokens.hallmark-rim.css by
+   inverting lightness steps while keeping the orange hue (docs/08 §2).
+   Activate with <html data-theme="light">; load AFTER tokens.hallmark-rim.css
+   and BEFORE base/motion. Contrast: ink on paper >= 12:1, muted >= 4.5:1,
+   accent used for fills with dark ink text (checked at Phase 3 sign-off). */
+[data-theme="light"] {
+  color-scheme: light;
+  --color-paper: oklch(96.5% 0.006 80);
+  --color-paper-2: oklch(93% 0.007 80);
+  --color-paper-3: oklch(89% 0.008 80);
+  --color-ink: oklch(20% 0.010 80);
+  --color-ink-2: oklch(30% 0.011 80);
+  --color-muted: oklch(46% 0.012 80);
+  --color-muted-2: oklch(60% 0.010 80);
+  --color-rule: oklch(80% 0.010 78);
+  --color-rule-2: oklch(87% 0.009 78);
+  --color-accent: oklch(56% 0.17 45);
+  --color-accent-ink: oklch(98% 0.01 80);
+  --color-accent-2: oklch(47% 0.12 250);
+  --color-focus: oklch(56% 0.17 45);
+  --color-error: oklch(50% 0.18 27);
+  --color-success: oklch(44% 0.13 150);
+}

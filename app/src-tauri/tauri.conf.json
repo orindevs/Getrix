@@ -1,0 +1,105 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Getrix",
+  "version": "0.1.0",
+  "identifier": "com.getrix.app",
+  "build": {
+    "frontendDist": "../ui/dist",
+    "devUrl": "http://localhost:5173",
+    "beforeDevCommand": "npm --prefix ../ui run dev",
+    "beforeBuildCommand": "npm --prefix ../ui run build"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "splash",
+        "title": "Getrix",
+        "url": "splash.html",
+        "width": 520,
+        "height": 340,
+        "decorations": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "resizable": false,
+        "center": true
+      },
+      {
+        "label": "main",
+        "title": "Getrix",
+        "url": "index.html",
+        "width": 1180,
+        "height": 700,
+        "minWidth": 520,
+        "minHeight": 420,
+        "visible": false
+      },
+      {
+        "label": "tray",
+        "title": "Getrix",
+        "url": "tray.html",
+        "width": 360,
+        "height": 480,
+        "decorations": false,
+        "skipTaskbar": true,
+        "resizable": false,
+        "visible": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' asset: http://asset.localhost blob:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-src 'none'; frame-ancestors 'none'",
+      "assetProtocol": {
+        "enable": true,
+        "scope": []
+      }
+    }
+  },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": [
+          "getrix",
+          "magnet"
+        ]
+      }
+    }
+  },
+  "bundle": {
+    "active": true,
+    "copyright": "Copyright 2026 Developed and Designed by Orin Developer",
+    "resources": [
+      "resources/extensions",
+      "resources/media-tools"
+    ],
+    "targets": "all",
+    "fileAssociations": [
+      {
+        "ext": [
+          "torrent"
+        ],
+        "name": "BitTorrent metainfo",
+        "description": "BitTorrent metainfo file",
+        "mimeType": "application/x-bittorrent",
+        "role": "Viewer"
+      }
+    ],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "headerImage": "installer/nsis-header-150x57.bmp",
+        "sidebarImage": "installer/nsis-sidebar-164x314.bmp",
+        "installerIcon": "icons/icon.ico"
+      },
+      "wix": {
+        "bannerPath": "installer/wix-banner-493x58.bmp",
+        "dialogImagePath": "installer/wix-dialog-493x312.bmp"
+      }
+    }
+  }
+}

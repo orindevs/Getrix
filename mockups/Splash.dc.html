@@ -1,0 +1,29 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Getrix download manager mockup</title><meta name="description" content="Design mockup of the Getrix desktop download manager."><script src="./support.js"></script></head><body><x-dc><helmet><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono&display=swap"><style>
+/* Hallmark v2.0.0 | theme: rim (night) | shape: app screen | genre: modern-minimal */
+:root{--paper:oklch(9% .008 75);--paper2:oklch(12.5% .009 75);--paper3:oklch(6.5% .007 75);--ink:oklch(94% .01 80);--ink2:oklch(84% .011 80);--muted:oklch(68% .012 80);--muted2:oklch(50% .01 80);--rule:oklch(25% .01 78);--rule2:oklch(16% .009 78);--acc:oklch(72% .17 45);--accink:oklch(10% .02 45);--sky:oklch(74% .12 250);--bad:oklch(70% .17 25);--sans:"Geist",ui-sans-serif,system-ui,sans-serif;--mono:"Geist Mono",ui-monospace,monospace}
+html,body{margin:0;overflow-x:clip}*{box-sizing:border-box}.app{font:13px/1.45 var(--sans);color:var(--ink2);background:var(--paper);display:flex;flex-direction:column;overflow:hidden}
+.mono{font-family:var(--mono);font-variant-numeric:tabular-nums;color:var(--ink)}.u{color:var(--muted);font-size:.6em}.lbl{color:var(--muted);font-weight:500;font-size:12px}.h{font-weight:500;letter-spacing:-.03em;color:var(--ink)}.f{display:flex;align-items:center}.c{display:flex;flex-direction:column}
+button{font:inherit;font-weight:500;border-radius:0;height:32px;padding:0 16px;cursor:pointer}button:active{transform:translateY(1px)}button:disabled{opacity:.55;cursor:not-allowed}.pri{background:var(--acc);color:var(--accink);border:1px solid var(--acc)}.sec{background:transparent;color:var(--ink);border:1px solid var(--rule)}button:hover{filter:brightness(1.12)}button:focus-visible,input:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.well{background:var(--paper2);border:1px solid var(--rule2);position:relative}.tk::before,.tk::after{content:"";position:absolute;width:10px;height:10px;border:0 solid var(--muted)}.tk::before{left:-5px;top:-5px;border-left-width:1px;border-top-width:1px}.tk::after{right:-5px;bottom:-5px;border-right-width:1px;border-bottom-width:1px}
+.in{background:var(--paper);border:1px solid var(--muted2);padding:0 12px;height:32px;display:flex;align-items:center;color:var(--ink)}.bar{height:3px;background:var(--rule)}.bar i{display:block;height:100%;background:var(--acc)}.rw{border-bottom:1px solid var(--rule2)}.sel{background:var(--paper3);color:var(--ink)}.sq{width:6px;height:6px;background:var(--acc);flex:none}
+:root{--ease-out:cubic-bezier(.23,1,.32,1);--ease-io:cubic-bezier(.77,0,.175,1);--dur-micro:120ms;--dur-short:200ms}
+button,.sel{transition:transform var(--dur-micro) var(--ease-out),border-color var(--dur-micro) ease,background-color var(--dur-micro) ease}
+button:active{transform:scale(.97)}
+@media (hover:hover){.sec:hover{border-color:var(--muted)}}
+.bar i{transform-origin:left}
+@keyframes rin{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+@keyframes lane{from{opacity:.35;transform:scaleX(.6)}to{opacity:1;transform:none}}
+@keyframes pin{from{transform:scaleY(0)}to{transform:none}}
+@keyframes pop{from{opacity:0;transform:scale(.96)}to{opacity:1;transform:none}}
+.rw{animation:rin var(--dur-short) var(--ease-out) both}
+.rw:nth-child(5){animation-delay:40ms}.rw:nth-child(6){animation-delay:80ms}.rw:nth-child(7){animation-delay:120ms}.rw:nth-child(8){animation-delay:160ms}
+i[style*="top:3px"]{transform-origin:left;animation:lane 600ms var(--ease-out) both}
+i[style*="width:1px"]{animation:pin 360ms var(--ease-out) 480ms both}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition-duration:.01ms!important}}
+.app .h{animation:rin 360ms var(--ease-out) 120ms both}
+</style></helmet>
+<div class="app" style="width:520px;height:340px;background:var(--paper3);border:1px solid var(--rule);justify-content:center;align-items:flex-start;padding:0 44px;position:relative">
+<svg width="44" height="44" viewBox="0 0 44 44" role="img" aria-label="Getrix mark"><rect x=".5" y=".5" width="43" height="43" fill="none" stroke="var(--ink)"/><rect x="6" y="6" width="14" height="32" fill="var(--sky)"/><rect x="24" y="6" width="14" height="20" fill="var(--sky)"/><rect x="21" y="0" width="2" height="44" fill="var(--acc)"/></svg>
+<span class="h" style="font-size:40px;margin-top:22px">Getrix</span><span style="color:var(--muted);font-size:14px;margin-top:4px">Downloads, split and finished faster.</span>
+<div style="margin-top:34px;width:100%"><div class="bar" style="height:2px"><i style="width:64%"></i></div><div class="f" style="justify-content:space-between;margin-top:10px"><span class="mono" style="font-size:12px">restoring 4 downloads</span><span class="mono" style="font-size:12px;color:var(--muted)">v1.0.0</span></div></div></div>
+</x-dc><script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":520,"height":340}}'>class Component extends DCLogic{renderVals(){return {};}}</script></body></html>

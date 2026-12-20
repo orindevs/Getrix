@@ -1,0 +1,70 @@
+diff --git b/app/ui/src/App.tsx a/app/ui/src/App.tsx
+index d2a0f5f..1dc3c7a 100644
+--- b/app/ui/src/App.tsx
++++ a/app/ui/src/App.tsx
+@@ -12,7 +12,7 @@ import { DownloadDetailView } from "./components/DownloadDetailView";
+ import { MediaView } from "./components/MediaView";
+ import { TorrentsView } from "./components/TorrentsView";
+ import { Onboarding } from "./components/Onboarding";
+-import { QueuesView, RulesView } from "./components/Views";
++import { QueuesView, RulesView, PlaceholderView } from "./components/Views";
+ import { SettingsView } from "./components/SettingsView";
+ import { SchedulerView } from "./components/SchedulerView";
+ import { Sidebar } from "./components/Sidebar";
+@@ -496,6 +496,9 @@ export default function App() {
+     case "scheduler":
+       mainContent = <SchedulerView />;
+       break;
++    case "grabber":
++      mainContent = <PlaceholderView title="Site grabber" phase="Phase 7">Mirror a site's files with depth, scope, and file-type filters. Arrives in Phase 7.</PlaceholderView>;
++      break;
+     case "history":
+       mainContent = (
+         <>
+diff --git b/app/ui/src/components/Sidebar.tsx a/app/ui/src/components/Sidebar.tsx
+index 716047c..cb43f3f 100644
+--- b/app/ui/src/components/Sidebar.tsx
++++ a/app/ui/src/components/Sidebar.tsx
+@@ -5,7 +5,7 @@ import { useStore } from "../lib/store";
+ import { errText, getTransport } from "../lib/transport";
+ import type { SidebarFilter } from "../lib/types";
+ import {
+-  CalendarIcon, CheckIcon, ClockIcon, DownloadIcon, FilmIcon, GaugeIcon,
++  CalendarIcon, CheckIcon, ClockIcon, DownloadIcon, FilmIcon, GaugeIcon, GlobeIcon,
+   HistoryIcon, LayersIcon, ListIcon, MagnetIcon, SlidersIcon, XIcon,
+ } from "./icons";
+ 
+@@ -128,6 +128,7 @@ export function Sidebar() {
+     { view: "rules", label: "Rules", icon: <ListIcon /> },
+     { view: "history", label: "History", icon: <HistoryIcon /> },
+     { view: "scheduler", label: "Scheduler", icon: <CalendarIcon /> },
++    { view: "grabber", label: "Site grabber", icon: <GlobeIcon /> },
+     { view: "media", label: "Media", icon: <FilmIcon /> },
+     { view: "torrents", label: "Torrents", icon: <MagnetIcon /> },
+   ];
+diff --git b/app/ui/src/lib/store.ts a/app/ui/src/lib/store.ts
+index ba2e855..29881ee 100644
+--- b/app/ui/src/lib/store.ts
++++ a/app/ui/src/lib/store.ts
+@@ -186,6 +186,7 @@ function parseHash(): { view: ViewName; section: string; detailId: string | null
+     case "media": return { view: "media", section: "", detailId: null };
+     case "torrents": return { view: "torrents", section: "", detailId: null };
+     case "scheduler": return { view: "scheduler", section: "", detailId: null };
++    case "grabber": return { view: "grabber", section: "", detailId: null };
+     default: return { view: "downloads", section: "", detailId: null };
+   }
+ }
+diff --git b/app/ui/src/lib/types.ts a/app/ui/src/lib/types.ts
+index 933cb0f..87f8397 100644
+--- b/app/ui/src/lib/types.ts
++++ a/app/ui/src/lib/types.ts
+@@ -193,7 +193,8 @@ export type ViewName =
+   | "history"
+   | "media"
+   | "torrents"
+-  | "scheduler";
++  | "scheduler"
++  | "grabber";
+ 
+ export type SidebarFilter =
+   | { kind: "all" }
