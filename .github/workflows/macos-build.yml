@@ -1,0 +1,80 @@
+name: macOS build (unsigned)
+
+# Builds a universal (Apple Silicon + Intel) Getrix .app and .dmg on a
+# GitHub-hosted macOS runner. The bundle is ad-hoc signed only ("-"):
+# there is no Developer ID certificate or notarization yet, so macOS
+# Gatekeeper will ask the user to confirm on first open
+# (right-click -> Open). Add signing secrets later to change this.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build-macos:
+    name: Build macOS .app/.dmg (unsigned)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: app/ui/package-lock.json
+
+      - name: Install Rust (universal targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-universal
+
+      # Binary brand assets (icons, logo, tray RGBA) are not committed to
+      # this repository yet; regenerate them from the committed SVG
+      # sources so the bundle can build.
+      - name: Generate icons and logo from SVG sources
+        run: |
+          brew install librsvg imagemagick
+          mkdir -p app/src-tauri/icons/tray app/ui/src/assets \
+            app/src-tauri/resources/extensions \
+            app/src-tauri/resources/media-tools
+          npx -y @tauri-apps/cli@^2 icon design/brand/svg/getrix-app-icon.svg \
+            --output app/src-tauri/icons
+          rsvg-convert -w 512 -h 512 design/brand/svg/getrix-app-icon.svg \
+            -o app/ui/src/assets/logo.png
+          for state in idle active paused error; do
+            rsvg-convert -w 64 -h 64 "design/brand/tray-${state}.svg" \
+              -o "/tmp/tray-${state}.png"
+            magick "/tmp/tray-${state}.png" -depth 8 \
+              "rgba:app/src-tauri/icons/tray/${state}.rgba"
+          done
+          ls -la app/src-tauri/icons app/src-tauri/icons/tray
+
+      - name: Install frontend dependencies
+        working-directory: app/ui
+        run: npm ci
+
+      - name: Build universal .app and .dmg (ad-hoc signed)
+        run: |
+          npx -y @tauri-apps/cli@^2 build \
+            --target universal-apple-darwin \
+            --bundles app,dmg \
+            --config '{"bundle":{"macOS":{"signingIdentity":"-"}}}'
+
+      - name: Upload macOS artifacts (unsigned)
+        uses: actions/upload-artifact@v4
+        with:
+          name: getrix-macos-unsigned
+          if-no-files-found: error
+          path: |
+            target/universal-apple-darwin/release/bundle/dmg/*.dmg
+            target/universal-apple-darwin/release/bundle/macos/*.app
