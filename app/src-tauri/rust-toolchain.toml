@@ -2,4 +2,9 @@
 # Keep the application toolchain separate from the core workspace's MSRV.
 [toolchain]
 channel = "1.94.0"
+# Universal macOS builds compile under THIS pinned toolchain (cargo run
+# from app/src-tauri selects it, not the repo-root stable toolchain), so
+# both Apple targets must be listed here or x86_64-apple-darwin is missing
+# at build time even if CI installed it into stable.
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
 profile = "minimal"
