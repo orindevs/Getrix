@@ -528,3 +528,14 @@
 .m-org-shortcut svg{color:var(--m-amber)}
 .m-org-shortcut .m-note{font-size:11px}
 @media (forced-colors: active){.m-select,.m-org-shortcut,.m-panel .m-input-row{border-color:CanvasText}}
+
+/* One Downloads screen: exact-center + between nav sides */
+.m-nav-side { flex: 1; display: flex; min-width: 0; }
+.m-nav-side-right .m-nav-btn { flex: 0 1 50%; margin-inline: auto; }
+.m-detected { display: flex; align-items: center; gap: 8px; margin: 2px 0 0;
+  padding: 9px 12px; border-radius: 14px; font-size: 13.5px; font-weight: 600;
+  color: var(--m-text); background: var(--m-nav-wash);
+  border: 1px solid color-mix(in oklab, var(--m-amber) 35%, transparent); }
+.m-detected svg { color: var(--m-amber); flex: none; }
+.m-card-thumb { width: 52px; height: 40px; flex: none; object-fit: cover;
+  border-radius: 10px; border: 1px solid var(--m-line); }

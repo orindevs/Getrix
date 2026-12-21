@@ -1300,6 +1300,54 @@ fn dispatch_inner(
                 "Torrent backend unsupported on this platform",
             ));
         }
+        "torrent_add_url" => {
+            // Pasted .torrent link from the smart Add sheet: fetch the
+            // metainfo (size-capped, private hosts refused, configured
+            // proxy honoured) and add it like an uploaded file.
+            let url = req_str(p, "url")?;
+            if url.len() > 16_384 {
+                return Err(invalid("url is too long"));
+            }
+            let lower = url.to_ascii_lowercase();
+            if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+                return Err(invalid("torrent url must start with http:// or https://"));
+            }
+            check_not_private_host(&url)?;
+            let proxy = {
+                let store = manager.store().lock().unwrap_or_else(|e| e.into_inner());
+                crate::configured_proxy(&store).map_err(|e| {
+                    DmError::new("invalid_proxy", format!("invalid proxy setting: {e}"))
+                })?
+            };
+            let client =
+                probe_client_with_proxy(proxy.as_deref()).map_err(|e| e.to_dm_error())?;
+            let mut resp = client
+                .get(&url)
+                .send()
+                .and_then(|r| r.error_for_status())
+                .map_err(|e| DmError::new("fetch_failed", format!("could not fetch .torrent file: {}", e.without_url())))?;
+            check_not_private_host(resp.url().as_str())?;
+            let mut raw = Vec::new();
+            resp.by_ref()
+                .take((MAX_TORRENT_PREVIEW_BYTES + 1) as u64)
+                .read_to_end(&mut raw)
+                .map_err(|e| DmError::new("fetch_failed", format!("could not read .torrent file: {e}")))?;
+            if raw.len() > MAX_TORRENT_PREVIEW_BYTES {
+                return Err(invalid("torrent file exceeds 512 KiB"));
+            }
+            let mut payload = p.clone();
+            payload["url"] = json!(url);
+            let params = parse_add_params(&payload)?;
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            return Ok(json!(
+                manager.add_torrent(dm_torrent::TorrentSource::Metainfo(raw), &params)?
+            ));
+            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
+            return Err(DmError::new(
+                "torrent_unavailable",
+                "Torrent backend unsupported on this platform",
+            ));
+        }
         "add_download" => {
             let params = parse_add_params(p)?;
             let row = manager.add_download(&params)?;
@@ -2894,6 +2942,7 @@ mod tests {
             "get_details",
             "lookup_source",
             "torrent_add_magnet",
+            "torrent_add_url",
             // Stream capability URLs / player launch are desktop-only.
             "torrent_play",
             "torrent_stream_stop",

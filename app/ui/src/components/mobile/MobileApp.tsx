@@ -15,15 +15,14 @@ import { errText, getTransport, isTauriRuntime } from "../../lib/transport";
 import type { MediaFormat, MediaProbeInfo, ThemePref, ViewDownload } from "../../lib/types";
 import { LogoMark } from "../Logo";
 import {
-  AlertIcon, CalendarIcon, CheckIcon, ChevronRightIcon, CopyIcon, DownloadIcon,
+  AlertIcon, CalendarIcon, CheckIcon, CopyIcon, DownloadIcon,
   DotsIcon, FilmIcon, FolderIcon, LayersIcon, LinkIcon, ListIcon,
   MagnetIcon, PauseIcon, PlayIcon, PlusIcon, SlidersIcon, TrashIcon, XIcon,
 } from "../icons";
 import { OrganizeView, type OrganizeSection } from "./Organize";
 import { MediaToolsPanel } from "./MediaToolsPanel";
 
-type Tab = "downloads" | "media" | "torrents" | "settings";
-type Filter = "all" | "active" | "paused" | "done" | "failed";
+type Tab = "downloads" | "organize" | "settings";
 
 const ACTIVE = new Set(["queued", "probing", "downloading", "merging", "verifying"]);
 const STATE_LABEL: Record<string, string> = {
@@ -268,12 +267,17 @@ function DownloadCard({ d, index = 0, onOpen }: { d: ViewDownload; index?: numbe
         onContextMenu={(e) => { e.preventDefault(); onOpen(d.id); }}
       >
         <div className="m-card-top">
-          <span className="m-card-kind" aria-hidden="true">
-            {d.source === "torrent" ? <MagnetIcon width={18} height={18} /> : <DownloadIcon width={18} height={18} />}
-          </span>
+          {thumbFor(d.url)
+            ? <img className="m-card-thumb" src={thumbFor(d.url) ?? undefined} alt="" loading="lazy" />
+            : <span className="m-card-kind" aria-hidden="true">
+                {d.source === "torrent" ? <MagnetIcon width={18} height={18} />
+                  : d.source === "media" ? <FilmIcon width={18} height={18} />
+                  : <DownloadIcon width={18} height={18} />}
+              </span>}
           <div className="m-card-main">
             <p className="m-card-name">{d.name}</p>
             <p className="m-card-sub">
+              {d.source === "torrent" ? "Torrent · " : d.source === "media" ? "Media · " : ""}
               {STATE_LABEL[d.state] ?? d.state}
               {d.torrent ? ` · ${d.torrent.peers} peers` : hostOf(d.final_url ?? d.url) ? ` · ${hostOf(d.final_url ?? d.url)}` : ""}
             </p>
@@ -514,7 +518,7 @@ function formatLabel(f: MediaFormat): string {
   return [res, ext, size ? formatBytes(size) : null].filter(Boolean).join(" · ");
 }
 
-/** Paste-URL + preset/format picker, shared by the Media tab and the Add
+/** Preset/format picker for the smart Add sheet (auto-probes on paste).
  *  sheet. Probe and download go through the real media_probe /
  *  media_download commands; on Android those need the embedded yt-dlp
  *  runtime (Workstream A/C) — until it lands the backend error is shown
@@ -528,7 +532,7 @@ function saveThumb(url: string, thumb: string | null) {
   if (!thumb) return;
   try { const m = JSON.parse(localStorage.getItem("getrix-thumbs") ?? "{}"); m[url] = thumb; localStorage.setItem("getrix-thumbs", JSON.stringify(m)); } catch { /* ignore */ }
 }
-function MediaForm({ initialUrl, onDone }: { initialUrl: string; onDone: () => void }) {
+function MediaForm({ initialUrl, onDone, embedded = false }: { initialUrl: string; onDone: () => void; embedded?: boolean }) {
   const refreshMediaJobs = useStore((s) => s.refreshMediaJobs);
   const [url, setUrl] = useState(initialUrl);
   const [preset, setPreset] = useState<string>("best");
@@ -615,7 +619,7 @@ function MediaForm({ initialUrl, onDone }: { initialUrl: string; onDone: () => v
       void refreshMediaJobs();
       onDone();
     } catch (e) {
-      setError(`${errText(e)} The request outcome may be unknown; check the Media list before retrying.`);
+      setError(`${errText(e)} The request outcome may be unknown; check Downloads before retrying.`);
       void refreshMediaJobs();
     } finally { setBusy(null); }
   };
@@ -648,7 +652,7 @@ function MediaForm({ initialUrl, onDone }: { initialUrl: string; onDone: () => v
 
   return (
     <div className="m-form">
-      <label className="m-field">
+      {!embedded && (<label className="m-field">
         <span className="m-label">Video or audio link</span>
         <span className="m-input-row">
           <input
@@ -661,7 +665,7 @@ function MediaForm({ initialUrl, onDone }: { initialUrl: string; onDone: () => v
             Paste
           </button>
         </span>
-      </label>
+      </label>)}
       {blocked && <p className="m-error" role="alert">{PLAY_YOUTUBE_MESSAGE}</p>}
       <p className="m-label">Quality</p>
       <div className="m-quality-grid" role="radiogroup" aria-label="Quality preset">
@@ -767,27 +771,162 @@ function MediaForm({ initialUrl, onDone }: { initialUrl: string; onDone: () => v
   );
 }
 
-type AddKind = "link" | "media" | "torrent";
+type AddKind = "media" | "torrent" | "direct";
 
-function guessKind(text: string): AddKind {
-  const t = text.trim().toLowerCase();
-  if (t.startsWith("magnet:")) return "torrent";
-  if (/youtube\.com|youtu\.be|vimeo\.com|twitch\.tv|soundcloud\.com|dailymotion\.com/.test(t)) return "media";
-  return "link";
+const MEDIA_HOSTS = /(^|\.)(youtube\.com|youtu\.be|youtube-nocookie\.com|vimeo\.com|twitch\.tv|soundcloud\.com|dailymotion\.com|dai\.ly|tiktok\.com|instagram\.com|facebook\.com|fb\.watch|x\.com|twitter\.com|reddit\.com|bilibili\.com|nicovideo\.jp|bandcamp\.com|mixcloud\.com|archive\.org|odysee\.com|rumble\.com|streamable\.com|wistia\.com|brightcove\.com)$/i;
+const DIRECT_EXT = /\.(zip|rar|7z|tar|gz|bz2|xz|iso|img|dmg|pkg|exe|msi|apk|aab|deb|rpm|appimage|pdf|epub|mobi|docx?|xlsx?|pptx?|csv|txt|mp3|flac|wav|ogg|m4a|mp4|mkv|webm|mov|avi|jpg|jpeg|png|gif|webp|svg|bin|dat|ova|vmdk|qcow2)$/i;
+
+/** Smart detection for the one Add sheet: magnet/.torrent → torrent,
+ *  known media page → media (formats fetched automatically), file URL →
+ *  direct. An unknown page-like http(s) link is probed as media first
+ *  (any yt-dlp site works); if the probe finds nothing the sheet offers
+ *  the direct download instead — never a dead end. */
+function detectKind(text: string, file: File | null): { kind: AddKind; label: string } | null {
+  if (file) return { kind: "torrent", label: ".torrent file" };
+  const t = text.trim();
+  if (!t) return null;
+  if (/^magnet:/i.test(t)) return { kind: "torrent", label: "Magnet link" };
+  const first = t.split(/\s+/)[0] ?? "";
+  if (/\.torrent($|[?#])/i.test(first)) return { kind: "torrent", label: ".torrent link" };
+  if (!/^https?:\/\//i.test(first)) return null;
+  let host = ""; let path = "";
+  try { const u = new URL(first); host = u.hostname; path = u.pathname; } catch { return null; }
+  if (MEDIA_HOSTS.test(host)) return { kind: "media", label: `Video / audio page · ${host.replace(/^www\./, "")}` };
+  if (DIRECT_EXT.test(path)) return { kind: "direct", label: `Direct file · ${host.replace(/^www\./, "")}` };
+  if (t.split(/\s+/).filter(Boolean).length > 1 || /\[\d+-\d+\]/.test(t)) {
+    return { kind: "direct", label: "Direct link(s)" };
+  }
+  return { kind: "media", label: `Page link · ${host.replace(/^www\./, "")} — checking for video/audio` };
 }
 
-function AddSheet({ initialUrl, onClose, goTab }: {
-  initialUrl: string; onClose: () => void; goTab: (t: Tab) => void;
+type TorrentPreview = {
+  name?: string; total_size?: string; file_count?: number;
+  metadata_available: boolean; files_truncated?: boolean;
+  files?: { index: number; path: string[]; length: string }[];
+};
+
+/** Torrent branch of the smart sheet: auto-inspect (offline for magnets),
+ *  optional peer fetch of the file list, per-file selection, sequential. */
+function TorrentForm({ text, file, assignParams, onDone }: {
+  text: string; file: File | null;
+  assignParams: Record<string, unknown>; onDone: () => void;
+}) {
+  const [preview, setPreview] = useState<TorrentPreview | null>(null);
+  const [selected, setSelected] = useState<boolean[]>([]);
+  const [busy, setBusy] = useState<"inspect" | "resolve" | "add" | null>(null);
+  const [error, setError] = useState("");
+  const [sequential, setSequential] = useState(false);
+  const isMagnet = /^magnet:/i.test(text.trim());
+  const isTorrentUrl = !file && !isMagnet && /\.torrent($|[?#])/i.test(text.trim());
+
+  const showPreview = (p: TorrentPreview) => {
+    setPreview(p);
+    setSelected(p.files && !p.files_truncated ? p.files.map(() => true) : []);
+  };
+  const inspect = useCallback(async (resolve: boolean) => {
+    setError(""); setBusy(resolve ? "resolve" : "inspect");
+    try {
+      if (file) {
+        if (file.size > 512 * 1024) throw new Error("Torrent files are limited to 512 KiB.");
+        showPreview(await getTransport().command<TorrentPreview>("torrent_inspect",
+          { metainfo_base64: await fileToBase64(file) }));
+      } else if (isMagnet) {
+        showPreview(await getTransport().command<TorrentPreview>(
+          resolve ? "torrent_resolve_magnet" : "torrent_inspect", { magnet: text.trim() }));
+      }
+    } catch (e) { setError(errText(e)); } finally { setBusy(null); }
+  }, [file, isMagnet, text]);
+
+  // Inspect automatically once the link settles — no extra tap.
+  const inspectedFor = useRef("");
+  useEffect(() => {
+    const key = file ? `file:${file.name}:${file.size}` : text.trim();
+    if (!key || inspectedFor.current === key || isTorrentUrl) return;
+    inspectedFor.current = key;
+    void inspect(false);
+  }, [file, text, isTorrentUrl, inspect]);
+
+  const add = async () => {
+    if (busy) return;
+    if (selected.length > 0 && selected.every((s) => !s)) { setError("Select at least one file."); return; }
+    setError(""); setBusy("add");
+    try {
+      const params: Record<string, unknown> = file
+        ? { metainfo_base64: await fileToBase64(file) }
+        : isMagnet ? { magnet: text.trim() } : { url: text.trim() };
+      if (selected.length > 0) {
+        params["torrent_file_priorities"] = selected.map((s) => (s ? "normal" : "skip"));
+      }
+      if (sequential) params["torrent_sequential"] = true;
+      Object.assign(params, assignParams);
+      await getTransport().command(
+        file ? "torrent_add_file" : isMagnet ? "torrent_add_magnet" : "torrent_add_url", params);
+      toast.success("Torrent added");
+      onDone();
+    } catch (e) {
+      setError(`${errText(e)} The outcome may be unknown; check Downloads before retrying.`);
+    } finally { setBusy(null); }
+  };
+
+  return (
+    <div className="m-form">
+      <p className="m-note">Peers and trackers can see your IP address. Inspecting a magnet doesn't connect; fetching its file list or starting it does.</p>
+      {busy === "inspect" && <p className="m-note" role="status">Inspecting torrent…</p>}
+      {preview && (
+        <div className="m-format-list">
+          <p className="m-format-title">{preview.name ?? "Torrent"}</p>
+          <p className="m-note mono">
+            {preview.total_size ? formatBytes(Number(preview.total_size)) : "Size unknown"}
+            {preview.file_count !== undefined ? ` · ${preview.file_count} file(s)` : ""}
+            {!preview.metadata_available ? " · file list not fetched yet" : ""}
+          </p>
+          {preview.files_truncated && <p className="m-note">Too many files to pick individually; all files will download.</p>}
+          {(preview.files ?? []).map((f, i) => (
+            <label key={f.index} className="m-file-row">
+              <input type="checkbox" disabled={selected.length === 0}
+                checked={selected[i] ?? true}
+                onChange={(e) => setSelected((s) => s.map((v, j) => (j === i ? e.target.checked : v)))} />
+              <span className="m-file-name">{f.path.join(" / ")}</span>
+              <span className="mono m-note">{formatBytes(Number(f.length))}</span>
+            </label>
+          ))}
+        </div>
+      )}
+      {isMagnet && !preview?.metadata_available && (
+        <button type="button" className="m-btn" disabled={busy !== null}
+          onClick={() => void inspect(true)}>
+          {busy === "resolve" ? "Fetching file list…" : "Fetch file list from peers"}
+        </button>
+      )}
+      <label className="m-file-row">
+        <input type="checkbox" checked={sequential} disabled={busy !== null}
+          onChange={(e) => setSequential(e.target.checked)} />
+        <span className="m-file-name">Prefer sequential pieces</span>
+        <span className="m-note">start sooner, may be slower</span>
+      </label>
+      {error && <p className="m-error" role="alert">{error}</p>}
+      <button type="button" className="m-btn m-btn-primary m-btn-block"
+        disabled={busy !== null} onClick={() => void add()}>
+        {busy === "add" ? "Adding…" : "Start torrent"}
+      </button>
+    </div>
+  );
+}
+
+/** The one smart Add sheet (center + and share quick-download alike):
+ *  paste anything — magnet, .torrent, YouTube/yt-dlp page, https file —
+ *  and the right options appear automatically. */
+function AddSheet({ initialUrl, initialFile, onClose }: {
+  initialUrl: string; initialFile: File | null; onClose: () => void;
 }) {
   const addDownload = useStore((s) => s.addDownload);
   const addBatch = useStore((s) => s.addBatch);
   const closeAdd = useStore((s) => s.closeAdd);
-  const [kind, setKind] = useState<AddKind>(() => guessKind(initialUrl));
   const [text, setText] = useState(initialUrl);
-  const [file, setFile] = useState<File | null>(null);
+  const [file, setFile] = useState<File | null>(initialFile);
+  const [override, setOverride] = useState<AddKind | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [sequential, setSequential] = useState(false);
   const queues = useStore((s) => s.queues);
   const categories = useStore((s) => s.categories);
   const [queueId, setQueueId] = useState("__default__");
@@ -796,56 +935,48 @@ function AddSheet({ initialUrl, onClose, goTab }: {
     ...(queueId === "__default__" ? {} : { queue_id: queueId }),
     ...(categoryId === "__auto__" ? {} : { category_id: categoryId }),
   };
+
+  // Let the link settle before probing/inspecting, so typing or a
+  // half-pasted link never fires network work.
+  const [settled, setSettled] = useState(initialUrl);
+  useEffect(() => {
+    const id = window.setTimeout(() => setSettled(text), initialUrl && text === initialUrl ? 0 : 650);
+    return () => window.clearTimeout(id);
+  }, [text, initialUrl]);
+
+  const detected = detectKind(settled, file);
+  const kind: AddKind | null = override ?? detected?.kind ?? null;
   const expanded = useMemo(
-    () => (kind === "link" ? expandPatterns(text) : { urls: [] as string[], error: null }),
-    [kind, text],
+    () => (kind === "direct" ? expandPatterns(settled) : { urls: [] as string[], error: null }),
+    [kind, settled],
   );
-
   const done = () => { closeAdd(); onClose(); };
-  const blocked = kind !== "torrent" && playBlocksUrl(text);
+  const blocked = kind !== "torrent" && playBlocksUrl(settled);
 
-  const submit = async () => {
+  const submitDirect = async () => {
     if (busy) return;
     setError("");
-    if (kind === "media") return; // MediaForm owns its submit button.
     if (blocked) { setError(PLAY_YOUTUBE_MESSAGE); return; }
     setBusy(true);
     try {
-      if (kind === "torrent") {
-        // Add-time only: the snapshot doesn't expose a torrent's current
-        // sequential state, so there is no honest detail toggle yet.
-        const seq = { ...(sequential ? { torrent_sequential: true } : {}), ...assignParams };
-        if (file) {
-          if (file.size > 512 * 1024) throw new Error("Torrent files are limited to 512 KiB.");
-          await getTransport().command("torrent_add_file", { metainfo_base64: await fileToBase64(file), ...seq });
-        } else if (text.trim().startsWith("magnet:")) {
-          await getTransport().command("torrent_add_magnet", { magnet: text.trim(), ...seq });
-        } else {
-          throw new Error("Paste a magnet link or choose a .torrent file.");
-        }
-        toast.success("Torrent added");
-        goTab("torrents");
+      if (expanded.error) throw new Error(expanded.error);
+      const urls = expanded.urls;
+      if (urls.length === 0) throw new Error("Paste a download link first.");
+      if (urls.some((u) => playBlocksUrl(u))) throw new Error(PLAY_YOUTUBE_MESSAGE);
+      if (urls.some((u) => !/^https?:\/\//i.test(u))) {
+        throw new Error("Links must start with http:// or https://.");
+      }
+      if (urls.length === 1) {
+        await addDownload({ url: urls[0], ...assignParams });
+        toast.success("Download added");
       } else {
-        if (expanded.error) throw new Error(expanded.error);
-        const urls = expanded.urls;
-        if (urls.length === 0) throw new Error("Paste a download link first.");
-        if (urls.some((u) => playBlocksUrl(u))) throw new Error(PLAY_YOUTUBE_MESSAGE);
-        if (urls.some((u) => !/^https?:\/\//i.test(u))) {
-          throw new Error("Links must start with http:// or https://. Magnet links belong under Torrent.");
+        const result = await addBatch(urls, assignParams);
+        toast.success(`${result.added.length} of ${urls.length} downloads added`);
+        if (result.failed.length > 0) {
+          setError(`${result.failed.length} link(s) could not be added: ${result.failed[0]?.message ?? "unknown error"}`);
+          setBusy(false);
+          return;
         }
-        if (urls.length === 1) {
-          await addDownload({ url: urls[0], ...assignParams });
-          toast.success("Download added");
-        } else {
-          const result = await addBatch(urls, assignParams);
-          toast.success(`${result.added.length} of ${urls.length} downloads added`);
-          if (result.failed.length > 0) {
-            setError(`${result.failed.length} link(s) could not be added: ${result.failed[0]?.message ?? "unknown error"}`);
-            setBusy(false);
-            return;
-          }
-        }
-        goTab("downloads");
       }
       done();
     } catch (e) {
@@ -855,133 +986,216 @@ function AddSheet({ initialUrl, onClose, goTab }: {
 
   return (
     <Sheet title="Add download" onClose={done}>
-      <div className="m-segmented" role="tablist" aria-label="What are you adding?">
-        {([["link", "Link"], ["media", "Media"], ["torrent", "Torrent"]] as [AddKind, string][]).map(([k, label]) => (
-          <button key={k} type="button" role="tab" aria-selected={kind === k}
-            className={kind === k ? "m-seg m-seg-on" : "m-seg"}
-            onClick={() => { setKind(k); setError(""); }}>
-            {label}
-          </button>
-        ))}
-      </div>
-      {kind === "media" ? (
-        <MediaForm initialUrl={text} onDone={() => { goTab("media"); done(); }} />
-      ) : (
-        <div className="m-form">
-          <label className="m-field">
-            <span>{kind === "torrent" ? "Magnet link" : "Download link(s)"}</span>
-            <span className="m-input-row">
-              <textarea
-                value={text} rows={3} autoCapitalize="off" autoCorrect="off"
-                placeholder={kind === "torrent" ? "magnet:?xt=urn:btih:…" : "https://example.com/file.zip"}
-                onChange={(e) => { setText(e.target.value); setError(""); }}
-              />
-              <button type="button" className="m-btn m-btn-small"
-                onClick={() => void pasteFromClipboard().then((t) => {
-                  if (t) { setText(t); setKind(guessKind(t)); }
-                })}>
-                Paste
+      <div className="m-form">
+        <label className="m-field">
+          <span>Paste any link</span>
+          <span className="m-input-row">
+            <textarea
+              value={text} rows={2} autoCapitalize="off" autoCorrect="off"
+              placeholder="YouTube, magnet, .torrent or https://…/file.zip"
+              onChange={(e) => { setText(e.target.value); setFile(null); setOverride(null); setError(""); }}
+            />
+            <button type="button" className="m-btn m-btn-small"
+              onClick={() => void pasteFromClipboard().then((t) => {
+                if (t) { setText(t); setFile(null); setOverride(null); }
+              })}>
+              Paste
+            </button>
+          </span>
+        </label>
+        <label className="m-field">
+          <span>…or a .torrent file</span>
+          <input type="file" accept=".torrent,application/x-bittorrent"
+            onChange={(e) => { setFile(e.target.files?.[0] ?? null); setOverride(null); setError(""); }} />
+          {file && <span className="m-note">{file.name} · {formatBytes(file.size)}</span>}
+        </label>
+        {detected && (
+          <p className="m-detected" role="status">
+            {detected.kind === "media" ? <FilmIcon width={16} height={16} />
+              : detected.kind === "torrent" ? <MagnetIcon width={16} height={16} />
+              : <DownloadIcon width={16} height={16} />}
+            <span>{override ? `Treating as ${override}` : detected.label}</span>
+          </p>
+        )}
+        {!detected && !file && (
+          <p className="m-note">One link is all it takes — Getrix works out whether it's a video, a torrent or a file, and fetches the quality options for you.</p>
+        )}
+        {detected && (
+          <div className="m-segmented" role="tablist" aria-label="Download type">
+            {([["media", "Media"], ["torrent", "Torrent"], ["direct", "Direct"]] as [AddKind, string][]).map(([k, label]) => (
+              <button key={k} type="button" role="tab" aria-selected={kind === k}
+                className={kind === k ? "m-seg m-seg-on" : "m-seg"}
+                onClick={() => { setOverride(k === detected.kind ? null : k); setError(""); }}>
+                {label}
               </button>
-            </span>
-          </label>
-          {kind === "link" && expanded.error && text.trim() && (
+            ))}
+          </div>
+        )}
+      </div>
+
+      {kind === "media" && (
+        <>
+          <MediaForm key={settled} initialUrl={settled} embedded onDone={done} />
+          <button type="button" className="m-btn m-btn-block"
+            onClick={() => setOverride("direct")}>
+            Not a video? Download as a direct file
+          </button>
+        </>
+      )}
+      {kind === "torrent" && (
+        <TorrentForm text={settled} file={file} assignParams={assignParams} onDone={done} />
+      )}
+      {kind === "direct" && (
+        <div className="m-form">
+          {expanded.error && settled.trim() && (
             <p className="m-error" role="alert">{expanded.error}</p>
           )}
-          {kind === "link" && !expanded.error && expanded.urls.length > 1 && (
+          {!expanded.error && expanded.urls.length > 1 && (
             <p className="m-note" role="status">
               Expands to {expanded.urls.length} downloads: {expanded.urls[0]} … {expanded.urls[expanded.urls.length - 1]}
             </p>
           )}
-          {kind === "link" && (
-            <p className="m-note">Tip: file[01-20].zip adds a numbered series (up to {PATTERN_CAP} links).</p>
-          )}
-          {kind === "torrent" && (
-            <label className="m-file-row">
-              <input type="checkbox" checked={sequential}
-                onChange={(e) => setSequential(e.target.checked)} />
-              <span className="m-file-name">Prefer sequential pieces</span>
-              <span className="m-note">start sooner, may be slower</span>
-            </label>
-          )}
-          {kind === "torrent" && (
-            <label className="m-field">
-              <span>…or a .torrent file</span>
-              <input type="file" accept=".torrent,application/x-bittorrent"
-                onChange={(e) => setFile(e.target.files?.[0] ?? null)} />
-              {file && <span className="m-note">{file.name} · {formatBytes(file.size)}</span>}
-            </label>
-          )}
-          <div className="m-org-times">
-            <label className="m-field">
-              <span>Queue</span>
-              <select className="m-select" value={queueId} disabled={busy}
-                aria-label="Queue for the new download"
-                onChange={(e) => setQueueId(e.target.value)}>
-                <option value="__default__">Default queue</option>
-                {queues.filter((q, i) => i > 0).map((q) => (
-                  <option key={q.id} value={q.id}>{q.name}</option>
-                ))}
-              </select>
-            </label>
-            <label className="m-field">
-              <span>Category</span>
-              <select className="m-select" value={categoryId} disabled={busy}
-                aria-label="Category for the new download"
-                onChange={(e) => setCategoryId(e.target.value)}>
-                <option value="__auto__">Auto by file type</option>
-                {categories.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
-              </select>
-            </label>
-          </div>
-          {queues.length <= 1 && categories.length === 0 && (
-            <p className="m-note">Create queues and categories under Organize on the Downloads tab.</p>
-          )}
+          <p className="m-note">Tip: file[01-20].zip adds a numbered series (up to {PATTERN_CAP} links).</p>
           {blocked && <p className="m-error" role="alert">{PLAY_YOUTUBE_MESSAGE}</p>}
           {error && !blocked && <p className="m-error" role="alert">{error}</p>}
           <button type="button" className="m-btn m-btn-primary m-btn-block"
-            disabled={busy || blocked || (kind === "link" && Boolean(expanded.error))}
-            onClick={() => void submit()}>
+            disabled={busy || blocked || Boolean(expanded.error)}
+            onClick={() => void submitDirect()}>
             {busy ? "Adding…"
-              : kind === "torrent" ? "Add torrent"
               : expanded.urls.length > 1 ? `Add ${expanded.urls.length} downloads`
               : "Add download"}
           </button>
+        </div>
+      )}
+
+      {(kind === "direct" || kind === "torrent") && (
+        <div className="m-org-times">
+          <label className="m-field">
+            <span>Queue</span>
+            <select className="m-select" value={queueId} disabled={busy}
+              aria-label="Queue for the new download"
+              onChange={(e) => setQueueId(e.target.value)}>
+              <option value="__default__">Default queue</option>
+              {queues.filter((q, i) => i > 0).map((q) => (
+                <option key={q.id} value={q.id}>{q.name}</option>
+              ))}
+            </select>
+          </label>
+          <label className="m-field">
+            <span>Category</span>
+            <select className="m-select" value={categoryId} disabled={busy}
+              aria-label="Category for the new download"
+              onChange={(e) => setCategoryId(e.target.value)}>
+              <option value="__auto__">Auto by file type</option>
+              {categories.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+            </select>
+          </label>
         </div>
       )}
     </Sheet>
   );
 }
 
-function DownloadsTab({ onOpen, onAdd, onOrganize }: {
+const MEDIA_STAGE: Record<string, string> = {
+  queued: "Queued", extracting: "Extracting info", downloading_video: "Downloading video",
+  downloading_audio: "Downloading audio", merging: "Merging", post_processing: "Finishing",
+  paused: "Paused", done: "Done", failed: "Failed", cancelled: "Cancelled",
+};
+const MEDIA_ACTIVE = new Set(["queued", "extracting", "downloading_video", "downloading_audio", "merging", "post_processing"]);
+
+type MediaJobRow = ReturnType<typeof useStore.getState>["mediaJobs"][number];
+
+function MediaJobCard({ job, index = 0 }: { job: MediaJobRow; index?: number }) {
+  const refresh = useStore((s) => s.refreshMediaJobs);
+  const p = job.progress;
+  const pct = p.downloaded_bytes !== null && p.total_bytes
+    ? p.downloaded_bytes / p.total_bytes : null;
+  const title = job.final_path?.split(/[\\/]/).pop() || p.filename || hostOf(job.url) || "Media";
+  const active = MEDIA_ACTIVE.has(job.state);
+  const thumb = thumbFor(job.url);
+  const act = (cmd: string) => void getTransport().command(cmd, { id: job.id })
+    .catch((e: unknown) => toast.error(errText(e)))
+    .finally(() => void refresh());
+  return (
+    <article className="m-card m-card-static" style={{ "--m-delay": `${Math.min(index, 5) * 0.04}s` } as CSSProperties}>
+      <div className="m-card-top">
+        {thumb
+          ? <img className="m-card-thumb" src={thumb} alt="" loading="lazy" />
+          : <span className="m-card-kind" aria-hidden="true"><FilmIcon width={18} height={18} /></span>}
+        <div className="m-card-main">
+          <p className="m-card-name">{title}</p>
+          <p className="m-card-sub">Media · {MEDIA_STAGE[job.state] ?? job.state}
+            {hostOf(job.url) ? ` · ${hostOf(job.url)}` : ""}</p>
+        </div>
+      </div>
+      {active && <ProgressBar value={pct} label={`Progress: ${title}`} />}
+      <p className="m-card-meta mono">
+        {p.downloaded_bytes !== null && (
+          <span>{formatBytes(p.downloaded_bytes)}{p.total_bytes ? ` / ${formatBytes(p.total_bytes)}` : ""}</span>
+        )}
+        {pct !== null && active && <span>{Math.round(pct * 100)}%</span>}
+        {active && p.speed ? <span>{formatSpeed(p.speed)}</span> : null}
+        {active && p.eta_seconds ? <span>ETA {formatEta(p.eta_seconds)}</span> : null}
+      </p>
+      {job.state === "failed" && job.error_message && <p className="m-card-error">{job.error_message}</p>}
+      <div className="m-btn-row">
+        {active && <button type="button" className="m-btn m-btn-small" onClick={() => act("media_pause")}>Pause</button>}
+        {job.state === "paused" && <button type="button" className="m-btn m-btn-small" onClick={() => act("media_resume")}>Resume</button>}
+        {(active || job.state === "paused") && <button type="button" className="m-btn m-btn-small" onClick={() => act("media_cancel")}>Cancel</button>}
+      </div>
+    </article>
+  );
+}
+
+type ListFilter = "all" | "media" | "torrents" | "direct" | "active" | "done";
+
+/** The one Downloads screen: direct files, media jobs and torrents in a
+ *  single list, filtered by kind/status chips. Adding happens only via
+ *  the center + smart sheet. */
+function DownloadsTab({ onOpen, onAdd }: {
   onOpen: (id: string) => void; onAdd: () => void;
-  onOrganize: (section: OrganizeSection) => void;
 }) {
   const downloads = useStore((s) => s.downloads);
+  const jobs = useStore((s) => s.mediaJobs);
+  const jobsStatus = useStore((s) => s.mediaJobsStatus);
+  const refreshJobs = useStore((s) => s.refreshMediaJobs);
   const ready = useStore((s) => s.ready);
   const snapshotUnavailable = useStore((s) => s.snapshotUnavailable || s.snapshotListenerFailed);
-  const [filter, setFilter] = useState<Filter>("all");
+  const [filter, setFilter] = useState<ListFilter>("all");
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState<"newest" | "name" | "size" | "progress">("newest");
   const queues = useStore((s) => s.queues);
   const categories = useStore((s) => s.categories);
-  const rules = useStore((s) => s.rules);
   const [queueFilter, setQueueFilter] = useState("__all__");
   const [categoryFilter, setCategoryFilter] = useState("__all__");
+
+  useEffect(() => {
+    void refreshJobs();
+    const t = window.setInterval(() => void refreshJobs(), 2000);
+    return () => window.clearInterval(t);
+  }, [refreshJobs]);
+
+  const kindOf = (d: ViewDownload): "media" | "torrents" | "direct" =>
+    d.source === "torrent" ? "torrents" : d.source === "media" ? "media" : "direct";
   const counts = useMemo(() => ({
-    all: downloads.length,
-    active: downloads.filter((d) => ACTIVE.has(d.state)).length,
-    paused: downloads.filter((d) => d.state === "paused").length,
-    done: downloads.filter((d) => d.state === "completed").length,
-    failed: downloads.filter((d) => d.state === "failed").length,
-  }), [downloads]);
-  const shown = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    all: downloads.length + jobs.length,
+    media: jobs.length + downloads.filter((d) => kindOf(d) === "media").length,
+    torrents: downloads.filter((d) => kindOf(d) === "torrents").length,
+    direct: downloads.filter((d) => kindOf(d) === "direct").length,
+    active: downloads.filter((d) => ACTIVE.has(d.state)).length
+      + jobs.filter((j) => MEDIA_ACTIVE.has(j.state)).length,
+    done: downloads.filter((d) => d.state === "completed").length
+      + jobs.filter((j) => j.state === "done").length,
+  }), [downloads, jobs]);
+
+  const q = query.trim().toLowerCase();
+  const orgFiltered = queueFilter !== "__all__" || categoryFilter !== "__all__";
+  const shownDownloads = useMemo(() => {
     const rows = downloads.filter((d) =>
       (filter === "all" ? true
       : filter === "active" ? ACTIVE.has(d.state)
-      : filter === "paused" ? d.state === "paused"
       : filter === "done" ? d.state === "completed"
-      : d.state === "failed")
+      : kindOf(d) === filter)
       && (queueFilter === "__all__" || d.queue_id === queueFilter)
       && (categoryFilter === "__all__"
         || (categoryFilter === "__none__" ? d.category_id === null : d.category_id === categoryFilter))
@@ -994,28 +1208,38 @@ function DownloadsTab({ onOpen, onAdd, onOrganize }: {
       progress: (a, b) => (b.progress ?? -1) - (a.progress ?? -1),
     };
     return [...rows].sort(by[sort]);
-  }, [downloads, filter, query, sort, queueFilter, categoryFilter]);
-  const chips: [Filter, string][] = [
-    ["all", "All"], ["active", "Active"], ["paused", "Paused"], ["done", "Done"], ["failed", "Failed"],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [downloads, filter, q, sort, queueFilter, categoryFilter]);
+
+  const shownJobs = useMemo(() => {
+    if (orgFiltered) return [];
+    const rows = jobs.filter((j) =>
+      (filter === "all" || filter === "media" ? true
+      : filter === "active" ? MEDIA_ACTIVE.has(j.state)
+      : filter === "done" ? j.state === "done"
+      : false)
+      && (!q || j.url.toLowerCase().includes(q)
+          || (j.final_path ?? "").toLowerCase().includes(q)
+          || (j.progress.filename ?? "").toLowerCase().includes(q)));
+    if (sort === "name") {
+      return [...rows].sort((a, b) =>
+        (a.final_path ?? a.url).localeCompare(b.final_path ?? b.url));
+    }
+    if (sort === "size") {
+      return [...rows].sort((a, b) =>
+        (b.progress.total_bytes ?? b.progress.downloaded_bytes ?? 0)
+        - (a.progress.total_bytes ?? a.progress.downloaded_bytes ?? 0));
+    }
+    return rows;
+  }, [jobs, filter, q, sort, orgFiltered]);
+
+  const chips: [ListFilter, string][] = [
+    ["all", "All"], ["media", "Media"], ["torrents", "Torrents"],
+    ["direct", "Direct"], ["active", "Active"], ["done", "Done"],
   ];
-  const shortcuts: { section: OrganizeSection; label: string; count: number; Icon: typeof ListIcon }[] = [
-    { section: "queues", label: "Queues", count: queues.length, Icon: ListIcon },
-    { section: "schedule", label: "Schedule", count: -1, Icon: CalendarIcon },
-    { section: "categories", label: "Categories", count: categories.length, Icon: FolderIcon },
-    { section: "rules", label: "Rules", count: rules.length, Icon: LayersIcon },
-  ];
+  const empty = shownDownloads.length === 0 && shownJobs.length === 0;
   return (
     <>
-      <div className="m-org-shortcuts" role="group" aria-label="Organize downloads">
-        {shortcuts.map(({ section, label, count, Icon }) => (
-          <button key={section} type="button" className="m-org-shortcut"
-            onClick={() => onOrganize(section)}>
-            <Icon width={20} height={20} />
-            {label}
-            <span className="m-note">{count >= 0 ? `${count} saved` : "start times"}</span>
-          </button>
-        ))}
-      </div>
       <div className="m-search-row">
         <input type="search" value={query} placeholder="Search name or link"
           aria-label="Search downloads by name or link" autoCapitalize="off" autoCorrect="off"
@@ -1025,19 +1249,19 @@ function DownloadsTab({ onOpen, onAdd, onOrganize }: {
             onClick={() => setQuery("")}><XIcon width={16} height={16} /></button>
         )}
       </div>
-      <div className="m-chip-row m-chip-scroll" role="radiogroup" aria-label="Sort downloads">
-        {([["newest", "Newest"], ["name", "Name"], ["size", "Size"], ["progress", "Progress"]] as const).map(([id, label]) => (
-          <button key={id} type="button" role="radio" aria-checked={sort === id}
-            className={sort === id ? "m-chip m-chip-on" : "m-chip"} onClick={() => setSort(id)}>
-            {label}
-          </button>
-        ))}
-      </div>
       <div className="m-chip-row m-chip-scroll" role="tablist" aria-label="Filter downloads">
         {chips.map(([f, label]) => (
           <button key={f} type="button" role="tab" aria-selected={filter === f}
             className={filter === f ? "m-chip m-chip-on" : "m-chip"} onClick={() => setFilter(f)}>
             {label} <span className="mono">{counts[f]}</span>
+          </button>
+        ))}
+      </div>
+      <div className="m-chip-row m-chip-scroll" role="radiogroup" aria-label="Sort downloads">
+        {([["newest", "Newest"], ["name", "Name"], ["size", "Size"], ["progress", "Progress"]] as const).map(([id, label]) => (
+          <button key={id} type="button" role="radio" aria-checked={sort === id}
+            className={sort === id ? "m-chip m-chip-on" : "m-chip"} onClick={() => setSort(id)}>
+            {label}
           </button>
         ))}
       </div>
@@ -1048,7 +1272,7 @@ function DownloadsTab({ onOpen, onAdd, onOrganize }: {
             <select className="m-select" value={queueFilter} aria-label="Filter by queue"
               onChange={(e) => setQueueFilter(e.target.value)}>
               <option value="__all__">All queues</option>
-              {queues.map((q) => <option key={q.id} value={q.id}>{q.name}</option>)}
+              {queues.map((qq) => <option key={qq.id} value={qq.id}>{qq.name}</option>)}
             </select>
           </label>
           <label className="m-field">
@@ -1065,235 +1289,25 @@ function DownloadsTab({ onOpen, onAdd, onOrganize }: {
       {snapshotUnavailable && (
         <p className="m-banner" role="status">Download updates are unavailable right now; this list may be out of date.</p>
       )}
-      {!ready && isTauriRuntime() && downloads.length === 0 ? (
+      {jobsStatus === "unavailable" && (filter === "all" || filter === "media") && (
+        <p className="m-banner" role="status">Media status is unavailable right now.</p>
+      )}
+      {!ready && isTauriRuntime() && downloads.length === 0 && jobs.length === 0 ? (
         <p className="m-empty" role="status">Opening your downloads…</p>
-      ) : shown.length === 0 ? (
+      ) : empty ? (
         <div className="m-empty">
           <DownloadIcon width={28} height={28} />
-          <p>{query.trim() ? `No downloads match “${query.trim()}”.`
-            : queueFilter !== "__all__" || categoryFilter !== "__all__"
-              ? "No downloads in this queue/category selection."
+          <p>{q ? `No downloads match “${query.trim()}”.`
+            : orgFiltered ? "No downloads in this queue/category selection."
             : filter === "all" ? "No downloads yet." : `No ${filter} downloads.`}</p>
-          <p className="m-note">Tap + to add a link, media page or torrent — or share one to Getrix from another app.</p>
+          <p className="m-note">Tap the + button and paste any link — video, torrent or file — or share one to Getrix from another app.</p>
           <button type="button" className="m-btn m-btn-primary" onClick={onAdd}>Add download</button>
         </div>
       ) : (
         <div className="m-card-list">
-          {shown.map((d, i) => <DownloadCard key={d.id} d={d} index={i} onOpen={onOpen} />)}
+          {shownJobs.map((job, i) => <MediaJobCard key={job.id} job={job} index={i} />)}
+          {shownDownloads.map((d, i) => <DownloadCard key={d.id} d={d} index={i} onOpen={onOpen} />)}
           <p className="m-note m-gesture-hint">Swipe a card for quick actions · long-press for details</p>
-        </div>
-      )}
-    </>
-  );
-}
-
-const MEDIA_STAGE: Record<string, string> = {
-  queued: "Queued", extracting: "Extracting info", downloading_video: "Downloading video",
-  downloading_audio: "Downloading audio", merging: "Merging", post_processing: "Finishing",
-  paused: "Paused", done: "Done", failed: "Failed", cancelled: "Cancelled",
-};
-
-function MediaTab() {
-  const jobs = useStore((s) => s.mediaJobs);
-  const status = useStore((s) => s.mediaJobsStatus);
-  const refresh = useStore((s) => s.refreshMediaJobs);
-  const draft = useStore((s) => s.mediaUrlDraft);
-  const setDraft = useStore((s) => s.setMediaUrlDraft);
-  const [initial, setInitial] = useState("");
-  useEffect(() => { if (draft) { setInitial(draft); setDraft(null); } }, [draft, setDraft]);
-  useEffect(() => {
-    void refresh();
-    const t = window.setInterval(() => void refresh(), 2000);
-    return () => window.clearInterval(t);
-  }, [refresh]);
-
-  const jobAction = (cmd: string, id: string) =>
-    void getTransport().command(cmd, { id })
-      .catch((e: unknown) => toast.error(errText(e)))
-      .finally(() => void refresh());
-
-  return (
-    <>
-      <section className="m-media-hero">
-        {IS_PLAY_SAFE && <p className="m-note">Paste a media page link you have rights to. YouTube isn't available in the Play version.</p>}
-        <MediaForm initialUrl={initial} onDone={() => setInitial("")} />
-      </section>
-      <h2 className="m-section-title">Media downloads</h2>
-      {status === "unavailable" ? (
-        <p className="m-empty" role="status">Media status is unavailable right now.</p>
-      ) : jobs.length === 0 ? (
-        <p className="m-empty">No media downloads yet.</p>
-      ) : (
-        <div className="m-card-list">
-          {jobs.map((job, i) => {
-            const p = job.progress;
-            const pct = p.downloaded_bytes !== null && p.total_bytes
-              ? p.downloaded_bytes / p.total_bytes : null;
-            const title = job.final_path?.split(/[\\/]/).pop() || hostOf(job.url) || "Media";
-            const active = ["queued", "extracting", "downloading_video", "downloading_audio", "merging", "post_processing"].includes(job.state);
-            return (
-              <article key={job.id} className="m-card m-card-static" style={{ "--m-delay": `${Math.min(i, 5) * 0.04}s` } as CSSProperties}>
-                {thumbFor(job.url) && <img className="m-thumb" src={thumbFor(job.url) ?? undefined} alt="" loading="lazy" />}
-                <p className="m-card-name">{title}</p>
-                <p className="m-card-sub">{MEDIA_STAGE[job.state] ?? job.state}
-                  {p.speed ? ` · ${formatSpeed(p.speed)}` : ""}
-                  {p.eta_seconds ? ` · ETA ${formatEta(p.eta_seconds)}` : ""}</p>
-                {active && <ProgressBar value={pct} label={`Progress: ${title}`} />}
-                {job.state === "failed" && job.error_message && <p className="m-card-error">{job.error_message}</p>}
-                <div className="m-btn-row">
-                  {active && <button type="button" className="m-btn m-btn-small" onClick={() => jobAction("media_pause", job.id)}>Pause</button>}
-                  {job.state === "paused" && <button type="button" className="m-btn m-btn-small" onClick={() => jobAction("media_resume", job.id)}>Resume</button>}
-                  {(active || job.state === "paused") && <button type="button" className="m-btn m-btn-small" onClick={() => jobAction("media_cancel", job.id)}>Cancel</button>}
-                </div>
-              </article>
-            );
-          })}
-        </div>
-      )}
-    </>
-  );
-}
-
-type TorrentPreview = {
-  name?: string; total_size?: string; file_count?: number;
-  metadata_available: boolean; files_truncated?: boolean;
-  files?: { index: number; path: string[]; length: string }[];
-};
-
-function TorrentsTab({ onOpen }: { onOpen: (id: string) => void }) {
-  const downloads = useStore((s) => s.downloads);
-  const external = useStore((s) => s.externalTorrent);
-  const clearExternal = useStore((s) => s.clearExternalTorrent);
-  const [magnet, setMagnet] = useState("");
-  const [file, setFile] = useState<File | null>(null);
-  const [preview, setPreview] = useState<TorrentPreview | null>(null);
-  const [selected, setSelected] = useState<boolean[]>([]);
-  const [busy, setBusy] = useState<"inspect" | "resolve" | "add" | null>(null);
-  const [error, setError] = useState("");
-  const [sequential, setSequential] = useState(false);
-  const torrents = downloads.filter((d) => d.source === "torrent");
-
-  // Share-intent / deep-link intake arrives via the store (Kotlin layer
-  // forwards ACTION_SEND / magnet VIEW into take_external_torrents).
-  useEffect(() => {
-    if (!external) return;
-    if (external.kind === "magnet") { setMagnet(external.url); setFile(null); }
-    else setFile(new File([new Uint8Array(external.bytes)], external.name, { type: "application/x-bittorrent" }));
-    setPreview(null); setError("");
-    clearExternal();
-  }, [external, clearExternal]);
-
-  const showPreview = (p: TorrentPreview) => {
-    setPreview(p);
-    setSelected(p.files && !p.files_truncated ? p.files.map(() => true) : []);
-  };
-  const inspect = async (resolve: boolean) => {
-    if (busy) return;
-    setError(""); setBusy(resolve ? "resolve" : "inspect");
-    try {
-      if (file) {
-        if (file.size > 512 * 1024) throw new Error("Torrent files are limited to 512 KiB.");
-        showPreview(await getTransport().command<TorrentPreview>("torrent_inspect",
-          { metainfo_base64: await fileToBase64(file) }));
-      } else if (magnet.trim()) {
-        showPreview(await getTransport().command<TorrentPreview>(
-          resolve ? "torrent_resolve_magnet" : "torrent_inspect", { magnet: magnet.trim() }));
-      } else throw new Error("Paste a magnet link or choose a .torrent file.");
-    } catch (e) { setError(errText(e)); } finally { setBusy(null); }
-  };
-  const add = async () => {
-    if (busy) return;
-    if (selected.length > 0 && selected.every((s) => !s)) { setError("Select at least one file."); return; }
-    setError(""); setBusy("add");
-    try {
-      const params: Record<string, unknown> = file
-        ? { metainfo_base64: await fileToBase64(file) }
-        : { magnet: magnet.trim() };
-      if (selected.length > 0) {
-        params["torrent_file_priorities"] = selected.map((s) => (s ? "normal" : "skip"));
-      }
-      if (sequential) params["torrent_sequential"] = true;
-      await getTransport().command(file ? "torrent_add_file" : "torrent_add_magnet", params);
-      toast.success("Torrent added");
-      setMagnet(""); setFile(null); setPreview(null); setSelected([]); setSequential(false);
-    } catch (e) {
-      setError(`${errText(e)} The outcome may be unknown; check the list below before retrying.`);
-    } finally { setBusy(null); }
-  };
-
-  return (
-    <>
-      <section className="m-panel">
-        <h2 className="m-panel-title">Add torrent</h2>
-        <div className="m-form">
-          <label className="m-field">
-            <span>Magnet link</span>
-            <span className="m-input-row">
-              <textarea value={magnet} rows={2} autoCapitalize="off" autoCorrect="off"
-                placeholder="magnet:?xt=urn:btih:…"
-                onChange={(e) => { setMagnet(e.target.value); setPreview(null); setError(""); }} />
-              <button type="button" className="m-btn m-btn-small"
-                onClick={() => void pasteFromClipboard().then((t) => { if (t) setMagnet(t); })}>
-                Paste
-              </button>
-            </span>
-          </label>
-          <label className="m-field">
-            <span>…or a .torrent file</span>
-            <input type="file" accept=".torrent,application/x-bittorrent"
-              onChange={(e) => { setFile(e.target.files?.[0] ?? null); setPreview(null); }} />
-            {file && <span className="m-note">{file.name} · {formatBytes(file.size)}</span>}
-          </label>
-          <p className="m-note">Peers and trackers can see your IP address. Inspecting a magnet doesn't connect; fetching its file list or starting it does.</p>
-          <div className="m-btn-row">
-            <button type="button" className="m-btn" disabled={busy !== null} onClick={() => void inspect(false)}>
-              {busy === "inspect" ? "Inspecting…" : "Inspect"}
-            </button>
-            {!file && magnet.trim() && (
-              <button type="button" className="m-btn" disabled={busy !== null} onClick={() => void inspect(true)}>
-                {busy === "resolve" ? "Fetching…" : "Fetch file list"}
-              </button>
-            )}
-          </div>
-          {preview && (
-            <div className="m-format-list">
-              <p className="m-format-title">{preview.name ?? "Torrent"}</p>
-              <p className="m-note mono">
-                {preview.total_size ? formatBytes(Number(preview.total_size)) : "Size unknown"}
-                {preview.file_count !== undefined ? ` · ${preview.file_count} file(s)` : ""}
-                {!preview.metadata_available ? " · file list not fetched yet" : ""}
-              </p>
-              {preview.files_truncated && <p className="m-note">Too many files to pick individually; all files will download.</p>}
-              {(preview.files ?? []).map((f, i) => (
-                <label key={f.index} className="m-file-row">
-                  <input type="checkbox" disabled={selected.length === 0}
-                    checked={selected[i] ?? true}
-                    onChange={(e) => setSelected((s) => s.map((v, j) => (j === i ? e.target.checked : v)))} />
-                  <span className="m-file-name">{f.path.join(" / ")}</span>
-                  <span className="mono m-note">{formatBytes(Number(f.length))}</span>
-                </label>
-              ))}
-            </div>
-          )}
-          <label className="m-file-row">
-            <input type="checkbox" checked={sequential} disabled={busy !== null}
-              onChange={(e) => setSequential(e.target.checked)} />
-            <span className="m-file-name">Prefer sequential pieces</span>
-            <span className="m-note">start sooner, may be slower</span>
-          </label>
-          {error && <p className="m-error" role="alert">{error}</p>}
-          <button type="button" className="m-btn m-btn-primary m-btn-block"
-            disabled={busy !== null || (!magnet.trim() && !file)} onClick={() => void add()}>
-            {busy === "add" ? "Adding…" : "Start torrent"}
-          </button>
-        </div>
-      </section>
-      <h2 className="m-section-title">Your torrents</h2>
-      {torrents.length === 0 ? (
-        <p className="m-empty">No torrents yet. Add a magnet link above, or share one to Getrix.</p>
-      ) : (
-        <div className="m-card-list">
-          {torrents.map((d, i) => <DownloadCard key={d.id} d={d} index={i} onOpen={onOpen} />)}
         </div>
       )}
     </>
@@ -1914,17 +1928,15 @@ function OnboardingSteps({ step, setStep, close, savePath }: {
 
 const NAV: { tab: Tab; label: string; Icon: typeof DownloadIcon }[] = [
   { tab: "downloads", label: "Downloads", Icon: DownloadIcon },
-  { tab: "media", label: "Media", Icon: FilmIcon },
-  { tab: "torrents", label: "Torrents", Icon: MagnetIcon },
+  { tab: "organize", label: "Organize", Icon: LayersIcon },
   { tab: "settings", label: "Settings", Icon: SlidersIcon },
 ];
 const TITLES: Record<Tab, string> = {
-  downloads: "Downloads", media: "Media", torrents: "Torrents", settings: "Settings",
+  downloads: "Downloads", organize: "Organize", settings: "Settings",
 };
 const SUBTITLES: Record<Tab, string> = {
-  downloads: "Fast, resumable, in the background",
-  media: "Video and audio from a page link",
-  torrents: "Magnets and .torrent files",
+  downloads: "Video, torrents and files — one list",
+  organize: "Queues, schedule, categories and rules",
   settings: "Make Getrix yours",
 };
 
@@ -1942,6 +1954,8 @@ export default function MobileApp() {
   const pendingLinks = useStore((s) => s.pendingDeepLinks.length);
   const reviewLink = useStore((s) => s.reviewPendingDeepLink);
   const mediaDraft = useStore((s) => s.mediaUrlDraft);
+  const setMediaDraft = useStore((s) => s.setMediaUrlDraft);
+  const clearExternal = useStore((s) => s.clearExternalTorrent);
   const onboardingOpen = useStore((s) => s.onboardingOpen);
   const finishOnboarding = useStore((s) => s.finishOnboarding);
   const setOnboardingOpen = useStore((s) => s.setOnboardingOpen);
@@ -1955,11 +1969,13 @@ export default function MobileApp() {
   const activeCount = useStore((s) => s.downloads.filter((d) => ACTIVE.has(d.state)).length);
 
   const [tab, setTab] = useState<Tab>("downloads");
-  // Organize (queues/schedule/categories/rules) overlays the current tab
-  // instead of taking a fifth footer slot; Back returns to that tab.
-  const [organize, setOrganize] = useState<OrganizeSection | null>(null);
+  const [organizeSection, setOrganizeSection] = useState<OrganizeSection>("queues");
+  const goOrganize = useCallback((section: OrganizeSection) => {
+    setOrganizeSection(section); setTab("organize");
+  }, []);
   const [addOpen, setAddOpen] = useState(false);
   const [addInitial, setAddInitial] = useState("");
+  const [addFile, setAddFile] = useState<File | null>(null);
   const [detailId, setDetailId] = useState<string | null>(null);
   // Animated splash: overlays the already-rendering app (never blocks
   // init), fades out <1s; skipped entirely for reduced-motion.
@@ -1977,18 +1993,32 @@ export default function MobileApp() {
     if (isTauriRuntime()) void init();
   }, [init]);
 
-  // Deep-link / share intake routed through the store lands on the right tab.
-  useEffect(() => { if (externalTorrent) setTab("torrents"); }, [externalTorrent]);
+  // Share / deep-link intake opens the same smart sheet as the center +:
+  // magnet and .torrent files land pre-inspected, media links pre-probed.
+  useEffect(() => {
+    if (!externalTorrent) return;
+    if (externalTorrent.kind === "magnet") { setAddInitial(externalTorrent.url); setAddFile(null); }
+    else {
+      setAddInitial("");
+      setAddFile(new File([new Uint8Array(externalTorrent.bytes)], externalTorrent.name,
+        { type: "application/x-bittorrent" }));
+    }
+    setTab("downloads"); setAddOpen(true); clearExternal();
+  }, [externalTorrent, clearExternal]);
   // Mobile has no review banner: promote queued share/deep-link
   // inputs straight into their flow.
   useEffect(() => { if (pendingExternal > 0) reviewExternal(); }, [pendingExternal, reviewExternal]);
   useEffect(() => { if (pendingLinks > 0) reviewLink(); }, [pendingLinks, reviewLink]);
-  useEffect(() => { if (mediaDraft) setTab("media"); }, [mediaDraft]);
   useEffect(() => {
-    if (addDialog?.initialUrl) { setAddInitial(addDialog.initialUrl); setAddOpen(true); }
+    if (!mediaDraft) return;
+    setAddInitial(mediaDraft); setAddFile(null);
+    setTab("downloads"); setAddOpen(true); setMediaDraft(null);
+  }, [mediaDraft, setMediaDraft]);
+  useEffect(() => {
+    if (addDialog?.initialUrl) { setAddInitial(addDialog.initialUrl); setAddFile(null); setAddOpen(true); }
   }, [addDialog]);
 
-  const openAdd = useCallback((initial = "") => { setAddInitial(initial); setAddOpen(true); }, []);
+  const openAdd = useCallback((initial = "") => { setAddInitial(initial); setAddFile(null); setAddOpen(true); }, []);
 
   // Clipboard suggestion on returning to the app. Only when the user left
   // clipboard watching on (null = unknown, so don't read), only a fresh
@@ -2037,7 +2067,7 @@ export default function MobileApp() {
   // entry per open layer (onboarding > confirm > add/detail). Closing via
   // UI consumes its entry silently; Back (popstate) closes topmost-first.
   const layerDepth = (onboardingOpen ? 1 : 0) + (confirm ? 1 : 0)
-    + (addOpen ? 1 : 0) + (detailId ? 1 : 0) + (organize ? 1 : 0);
+    + (addOpen ? 1 : 0) + (detailId ? 1 : 0);
   const depthRef = useRef(0);
   const suppressPopRef = useRef(0);
   const closeTopRef = useRef<() => void>(() => undefined);
@@ -2046,7 +2076,6 @@ export default function MobileApp() {
     else if (confirm) askConfirm(null);
     else if (addOpen) { setAddOpen(false); closeAdd(); }
     else if (detailId) setDetailId(null);
-    else if (organize) setOrganize(null);
   };
   useEffect(() => {
     const prev = depthRef.current;
@@ -2084,18 +2113,11 @@ export default function MobileApp() {
         </div>
       )}
       <header className="m-header">
-        {organize && (
-          <button type="button" className="m-icon-btn" aria-label="Back"
-            onClick={() => setOrganize(null)}>
-            <ChevronRightIcon width={22} height={22} style={{ transform: "rotate(180deg)" }} />
-          </button>
-        )}
         <div className="m-header-text">
           <p className="m-eyebrow">Getrix{IS_PLAY_SAFE ? " · Play" : ""}</p>
-          <h1>{organize ? "Organize" : TITLES[tab]}</h1>
-          <p className="m-header-sub">{organize
-            ? "Queues, schedule, categories and rules"
-            : activeCount > 0 ? `${activeCount} downloading now` : SUBTITLES[tab]}</p>
+          <h1>{TITLES[tab]}</h1>
+          <p className="m-header-sub">{tab === "downloads" && activeCount > 0
+            ? `${activeCount} downloading now` : SUBTITLES[tab]}</p>
         </div>
         <div className="m-header-logo" aria-hidden="true"><LogoMark size={30} /></div>
       </header>
@@ -2128,41 +2150,39 @@ export default function MobileApp() {
               onClick={dismissClipboard}><XIcon width={16} height={16} /></button>
           </div>
         )}
-        {organize ? (
-          <OrganizeView key={organize} initialSection={organize} />
-        ) : (
-          <>
-            {tab === "downloads" && (
-              <DownloadsTab onOpen={setDetailId} onAdd={() => openAdd()}
-                onOrganize={setOrganize} />
-            )}
-            {tab === "media" && <MediaTab />}
-            {tab === "torrents" && <TorrentsTab onOpen={setDetailId} />}
-            {tab === "settings" && <SettingsTab onOrganize={setOrganize} />}
-          </>
+        {tab === "downloads" && (
+          <DownloadsTab onOpen={setDetailId} onAdd={() => openAdd()} />
         )}
+        {tab === "organize" && (
+          <OrganizeView key={organizeSection} initialSection={organizeSection} />
+        )}
+        {tab === "settings" && <SettingsTab onOrganize={goOrganize} />}
       </main>
 
       <nav className="m-nav" aria-label="Main">
-        {NAV.slice(0, 2).map(({ tab: t, label, Icon }) => (
-          <button key={t} type="button" aria-current={tab === t && !organize ? "page" : undefined}
-            className={tab === t && !organize ? "m-nav-btn m-nav-on" : "m-nav-btn"} onClick={() => { setOrganize(null); setTab(t); }}>
-            <Icon width={20} height={20} /><span>{label}</span>
-          </button>
-        ))}
-        <button type="button" className="m-fab" aria-label="Add download" onClick={() => openAdd()}>
+        <div className="m-nav-side">
+          {NAV.slice(0, 2).map(({ tab: t, label, Icon }) => (
+            <button key={t} type="button" aria-current={tab === t ? "page" : undefined}
+              className={tab === t ? "m-nav-btn m-nav-on" : "m-nav-btn"} onClick={() => setTab(t)}>
+              <Icon width={20} height={20} /><span>{label}</span>
+            </button>
+          ))}
+        </div>
+        <button type="button" className="m-fab" aria-label="Add download — paste any link" onClick={() => openAdd()}>
           <PlusIcon width={28} height={28} />
         </button>
-        {NAV.slice(2).map(({ tab: t, label, Icon }) => (
-          <button key={t} type="button" aria-current={tab === t && !organize ? "page" : undefined}
-            className={tab === t && !organize ? "m-nav-btn m-nav-on" : "m-nav-btn"} onClick={() => { setOrganize(null); setTab(t); }}>
-            <Icon width={20} height={20} /><span>{label}</span>
-          </button>
-        ))}
+        <div className="m-nav-side m-nav-side-right">
+          {NAV.slice(2).map(({ tab: t, label, Icon }) => (
+            <button key={t} type="button" aria-current={tab === t ? "page" : undefined}
+              className={tab === t ? "m-nav-btn m-nav-on" : "m-nav-btn"} onClick={() => setTab(t)}>
+              <Icon width={20} height={20} /><span>{label}</span>
+            </button>
+          ))}
+        </div>
       </nav>
 
       {addOpen && (
-        <AddSheet initialUrl={addInitial} goTab={setTab}
+        <AddSheet initialUrl={addInitial} initialFile={addFile}
           onClose={() => { setAddOpen(false); closeAdd(); }} />
       )}
       {detailId && <DetailSheet id={detailId} onClose={() => setDetailId(null)} />}
