@@ -2701,25 +2701,14 @@ fn android_login_open(
             "sign-in address must be an http(s) URL",
         )));
     }
-    // Play flavor: no YouTube sign-in either (compile-time gate).
+    // Play flavor: sign-in cookies only for allowlisted social sites.
     #[cfg(feature = "play-safe")]
     {
-        let host = lower
-            .split("://")
-            .nth(1)
-            .unwrap_or_default()
-            .split(['/', ':', '?', '#'])
-            .next()
-            .unwrap_or_default();
-        if host == "youtu.be"
-            || host.ends_with("youtube.com")
-            || host.ends_with("youtube-nocookie.com")
-        {
-            return Err(dm_err_value(DmError::new(
-                "unsupported",
-                "YouTube sign-in is not available in this build",
-            )));
+        let host = lower.split("://").nth(1).unwrap_or_default().split(['/', ':', '?', '#']).next().unwrap_or_default();
+        if !dm_media::is_play_safe_allowed_host(host) {
+            return Err(dm_err_value(DmError::new("unsupported", "sign-in is only available for supported social sites in this build")));
         }
+    }
     }
     #[cfg(target_os = "android")]
     {

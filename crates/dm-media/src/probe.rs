@@ -176,10 +176,33 @@ pub const PLAY_SAFE_BLOCKED_HOSTS: &[&str] = &[
 /// same normalization as [`url_host`]. Pure; flavor-independent so it
 /// can be unit-tested in either build.
 pub fn is_youtube_host(host: &str) -> bool {
+    host_matches(host, PLAY_SAFE_BLOCKED_HOSTS)
+}
+
+fn host_matches(host: &str, domains: &[&str]) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
-    PLAY_SAFE_BLOCKED_HOSTS
-        .iter()
-        .any(|blocked| host == *blocked || host.ends_with(&format!(".{blocked}")))
+    domains.iter().any(|d| host == *d || host.ends_with(&format!(".{d}")))
+}
+
+/// Play flavor media allowlist (fail-closed): social/creator platforms
+/// where saving publicly shared media is the common use case. Vimeo is
+/// included as a creator-owned platform. Everything else — YouTube,
+/// Netflix/Disney/Prime/Hulu/Spotify/Twitch/SoundCloud/DRM streaming
+/// and any unlisted site — is rejected in play-safe builds. Direct
+/// file downloads and torrents do not pass through here and are
+/// unaffected. Full flavor ignores this list.
+pub const PLAY_SAFE_ALLOWED_HOSTS: &[&str] = &[
+    "facebook.com", "fb.watch", "fb.com",
+    "instagram.com", "threads.net",
+    "tiktok.com", "vm.tiktok.com",
+    "x.com", "twitter.com", "t.co",
+    "reddit.com", "redd.it",
+    "pinterest.com", "pin.it",
+    "vimeo.com",
+];
+
+pub fn is_play_safe_allowed_host(host: &str) -> bool {
+    host_matches(host, PLAY_SAFE_ALLOWED_HOSTS)
 }
 
 /// Validate a user/extension-supplied media URL before it reaches
@@ -211,9 +234,9 @@ pub fn validate_media_url(url: &str) -> Result<(), MediaError> {
     // delegate JobSpec both call this). Compile-time gate — no
     // runtime setting can re-enable it in a store build.
     #[cfg(feature = "play-safe")]
-    if is_youtube_host(&host) {
+    if !is_play_safe_allowed_host(&host) {
         return Err(MediaError::InvalidSpec(
-            "this site is not supported in this build".into(),
+            "this site is not supported in this build. Supported: Facebook, Instagram, TikTok, X, Reddit, Pinterest, Threads and Vimeo. Direct file links and torrents still work.".into(),
         ));
     }
     validate_public_host(&host)
@@ -475,9 +498,7 @@ pub fn build_probe_args(url: &str, opts: &ProbeOptions) -> Vec<String> {
         // EJS challenge scripts: remote component on the desktop
         // Deno path; bundled in the Android zipapp for QuickJS, so
         // no download there. YouTube-only either way.
-        if runtime.needs_remote_ejs()
-            && url_host(url).is_some_and(|h| is_youtube_host(&h))
-        {
+        if runtime.needs_remote_ejs() && url_host(url).is_some_and(|h| is_youtube_host(&h)) {
             args.push("--remote-components".into());
             args.push("ejs:github".into());
         }
@@ -614,11 +635,16 @@ pub fn run_probe(ytdlp: &Path, url: &str, opts: &ProbeOptions) -> Result<MediaIn
 fn run_probe_once(_ytdlp: &Path, url: &str, opts: &ProbeOptions) -> Result<MediaInfo, MediaError> {
     validate_media_url(url)?;
     validate_cookies(&opts.cookies)?;
-    if let Some(proxy) = &opts.proxy { validate_proxy(proxy)?; }
+    if let Some(proxy) = &opts.proxy {
+        validate_proxy(proxy)?;
+    }
     let args = build_probe_args(url, opts);
     let (code, output) = crate::android::run_ytdlp(&args, "", Some(opts.timeout))?;
     if code != 0 {
-        return Err(MediaError::from_exit(format!("exit status: {code}"), output.trim().to_owned()));
+        return Err(MediaError::from_exit(
+            format!("exit status: {code}"),
+            output.trim().to_owned(),
+        ));
     }
     parse_probe(&output)
 }
@@ -1030,7 +1056,9 @@ mod tests {
             ..ProbeOptions::default()
         };
         let args = build_probe_args("https://www.youtube.com/watch?v=x", &opts);
-        assert!(args.windows(2).any(|w| w == ["--remote-components", "ejs:github"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--remote-components", "ejs:github"]));
         assert!(args
             .windows(2)
             .any(|w| w == ["--extractor-args", "youtube:player_client=tv"]));
@@ -1052,7 +1080,10 @@ mod tests {
         };
         let args = build_probe_args("https://www.youtube.com/watch?v=x", &opts);
         assert!(args.windows(2).any(|w| w
-            == ["--js-runtimes", "quickjs:/data/app/com.getrix.app/lib/arm64/libqjs.so"]));
+            == [
+                "--js-runtimes",
+                "quickjs:/data/app/com.getrix.app/lib/arm64/libqjs.so"
+            ]));
         assert!(!args.iter().any(|a| a == "--remote-components"));
         assert!(!JsRuntime::QuickJs(PathBuf::from("/x")).needs_remote_ejs());
         assert!(JsRuntime::Deno(PathBuf::from("/x")).needs_remote_ejs());
@@ -1077,7 +1108,10 @@ mod tests {
             .expect("cookie fallback succeeds");
         assert_eq!(info.id.as_deref(), Some("ok"));
         // Without consent, the chain ends at the bot-wall error.
-        let opts = ProbeOptions { timeout: Duration::from_secs(10), ..ProbeOptions::default() };
+        let opts = ProbeOptions {
+            timeout: Duration::from_secs(10),
+            ..ProbeOptions::default()
+        };
         let err = run_probe(&script, "https://www.youtube.com/watch?v=x", &opts).unwrap_err();
         assert_eq!(err.kind(), Some(ErrorKind::LoginRequired));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1141,7 +1175,13 @@ mod tests {
         assert!(result.is_err(), "play-safe must reject YouTube");
         #[cfg(not(feature = "play-safe"))]
         assert!(result.is_ok(), "full must accept YouTube: {result:?}");
-        // Non-YouTube media stays accepted in both flavors.
-        assert!(validate_media_url("https://vimeo.com/12345").is_ok());
+        // Allowlisted social media accepted in both flavors.
+        for u in ["https://vimeo.com/12345","https://www.tiktok.com/@a/video/1","https://www.facebook.com/watch?v=1","https://x.com/a/status/1"] {
+            assert!(validate_media_url(u).is_ok(), "{u}");
+        }
+        #[cfg(feature = "play-safe")]
+        for u in ["https://www.netflix.com/watch/1","https://open.spotify.com/track/1","https://www.twitch.tv/a","https://example.com/video","https://music.youtube.com/watch?v=1"] {
+            assert!(validate_media_url(u).is_err(), "play-safe must reject {u}");
+        }
     }
 }

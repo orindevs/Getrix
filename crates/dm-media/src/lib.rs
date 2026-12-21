@@ -43,7 +43,7 @@ pub use model::{
     Format, MediaInfo, PresetLabel, Progress, Subtitle,
 };
 pub use probe::{
-    build_probe_args, is_youtube_host, parse_probe, probe_args, run_probe, validate_cookies,
+    build_probe_args, is_play_safe_allowed_host, is_youtube_host, parse_probe, probe_args, run_probe, validate_cookies,
     validate_media_url, validate_proxy, CookiesMode, JsRuntime, ProbeOptions,
 };
 pub use proc::scrubbed_command;
