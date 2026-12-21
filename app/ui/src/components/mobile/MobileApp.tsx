@@ -25,6 +25,44 @@ import { CardListSkeleton, FileListSkeleton, HomeSkeleton, ProbeSkeleton, Settin
 
 type Tab = "home" | "settings";
 
+type QuickSettings = {
+  enabled: boolean; defaultQuality: string; autoStart: boolean;
+  autoProbe: boolean; showThumbnail: boolean; closeAfterStart: boolean;
+};
+const QUICK_DEFAULTS: QuickSettings = {
+  enabled: true, defaultQuality: "best", autoStart: false,
+  autoProbe: true, showThumbnail: true, closeAfterStart: true,
+};
+const QUICK_KEYS: Record<keyof QuickSettings, string> = {
+  enabled: "ui_quick_enabled", defaultQuality: "ui_quick_quality",
+  autoStart: "ui_quick_auto_start", autoProbe: "ui_quick_auto_probe",
+  showThumbnail: "ui_quick_thumbnail", closeAfterStart: "ui_quick_close_after_start",
+};
+function quickFromUi(ui: Record<string, string>): QuickSettings {
+  const bool = (k: string, d: boolean) => ui[k] === undefined ? d : ui[k] === "1";
+  return {
+    enabled: bool(QUICK_KEYS.enabled, true),
+    defaultQuality: ["best","1080p","720p","audio"].includes(ui[QUICK_KEYS.defaultQuality] ?? "")
+      ? ui[QUICK_KEYS.defaultQuality] as string : "best",
+    autoStart: bool(QUICK_KEYS.autoStart, false),
+    autoProbe: bool(QUICK_KEYS.autoProbe, true),
+    showThumbnail: bool(QUICK_KEYS.showThumbnail, true),
+    closeAfterStart: bool(QUICK_KEYS.closeAfterStart, true),
+  };
+}
+async function loadQuickSettings(): Promise<QuickSettings> {
+  try {
+    const cached = localStorage.getItem("getrix-quick-settings");
+    if (!isTauriRuntime() && cached) return { ...QUICK_DEFAULTS, ...JSON.parse(cached) };
+  } catch { /* ignore */ }
+  if (!isTauriRuntime()) return QUICK_DEFAULTS;
+  const q = quickFromUi(await getTransport().getUiSettings());
+  try { localStorage.setItem("getrix-quick-settings", JSON.stringify(q)); } catch { /* ignore */ }
+  return q;
+}
+type AddSource = "manual" | "share" | "clipboard";
+
+
 const ACTIVE = new Set(["queued", "probing", "downloading", "merging", "verifying"]);
 const STATE_LABEL: Record<string, string> = {
   queued: "Queued", probing: "Checking link", downloading: "Downloading",
@@ -193,7 +231,7 @@ function ProgressBar({ value, label }: { value: number | null; label: string }) 
 /** Card with swipe-to-reveal actions (left: remove, right: pause/resume)
  *  and long-press / tap for the detail sheet. Buttons stay reachable
  *  without gestures for accessibility. */
-function DownloadCard({ d, index = 0, onOpen }: { d: ViewDownload; index?: number; onOpen: (id: string) => void }) {
+function DownloadCard({ d, index = 0, onOpen, showThumbs = true }: { d: ViewDownload; index?: number; onOpen: (id: string) => void; showThumbs?: boolean }) {
   const pause = useStore((s) => s.pause);
   const resume = useStore((s) => s.resume);
   const remove = useStore((s) => s.remove);
@@ -268,7 +306,7 @@ function DownloadCard({ d, index = 0, onOpen }: { d: ViewDownload; index?: numbe
         onContextMenu={(e) => { e.preventDefault(); onOpen(d.id); }}
       >
         <div className="m-card-top">
-          {thumbFor(d.url)
+          {showThumbs && thumbFor(d.url)
             ? <Thumb className="m-card-thumb" src={thumbFor(d.url) as string} />
             : <span className="m-card-kind" aria-hidden="true">
                 {d.source === "torrent" ? <MagnetIcon width={18} height={18} />
@@ -538,10 +576,14 @@ function saveThumb(url: string, thumb: string | null) {
   if (!thumb) return;
   try { const m = JSON.parse(localStorage.getItem("getrix-thumbs") ?? "{}"); m[url] = thumb; localStorage.setItem("getrix-thumbs", JSON.stringify(m)); } catch { /* ignore */ }
 }
-function MediaForm({ initialUrl, onDone, embedded = false }: { initialUrl: string; onDone: () => void; embedded?: boolean }) {
+function MediaForm({ initialUrl, onDone, embedded = false, quick = QUICK_DEFAULTS, source = "manual" }: { initialUrl: string; onDone: () => void; embedded?: boolean; quick?: QuickSettings; source?: AddSource }) {
   const refreshMediaJobs = useStore((s) => s.refreshMediaJobs);
   const [url, setUrl] = useState(initialUrl);
-  const [preset, setPreset] = useState<string>("best");
+  const [preset, setPreset] = useState<string>(quick.defaultQuality);
+  const [splitChapters, setSplitChapters] = useState(false);
+  const [embedThumb, setEmbedThumb] = useState(false);
+  const [sponsorBlock, setSponsorBlock] = useState(false);
+  const [nameTemplate, setNameTemplate] = useState("title_id");
   const [probe, setProbe] = useState<MediaProbeInfo | null>(null);
   const [formatId, setFormatId] = useState<string | null>(null);
   const [busy, setBusy] = useState<"probe" | "download" | "playlist" | null>(null);
@@ -555,8 +597,18 @@ function MediaForm({ initialUrl, onDone, embedded = false }: { initialUrl: strin
     setSubsOn(false); setSubLangs([]); setEntrySel([]);
     // Share-sheet quick download: probe immediately so formats/thumbnail
     // are ready without extra taps.
-    if (initialUrl.trim() && !playBlocksUrl(initialUrl)) void fetchFormatsRef.current(initialUrl.trim());
-  }, [initialUrl]);
+    setPreset(quick.defaultQuality);
+    if (initialUrl.trim() && !playBlocksUrl(initialUrl) && quick.enabled && quick.autoProbe) {
+      void fetchFormatsRef.current(initialUrl.trim());
+    }
+    // Auto-start (share/clipboard only): start with the default quality
+    // preset immediately, no probe wait — Seal-style one-tap.
+    if (initialUrl.trim() && source !== "manual" && quick.enabled && quick.autoStart
+        && !playBlocksUrl(initialUrl)) {
+      const id = window.setTimeout(() => void downloadRef.current(), 400);
+      return () => window.clearTimeout(id);
+    }
+  }, [initialUrl]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const blocked = playBlocksUrl(url);
   const formats = useMemo(
@@ -606,6 +658,7 @@ function MediaForm({ initialUrl, onDone, embedded = false }: { initialUrl: strin
   };
 
   fetchFormatsRef.current = fetchFormats;
+  const downloadRef = useRef<() => Promise<void>>(async () => {});
   const download = async () => {
     const target = url.trim();
     if (!target || busy) return;
@@ -618,7 +671,7 @@ function MediaForm({ initialUrl, onDone, embedded = false }: { initialUrl: strin
         : { url: target, preset, ...(preset === "1080p" || preset === "720p" ? { merge_output_format: "mp4" } : {}) };
       await getTransport().command("media_download", {
         ...payload,
-        embed_thumbnail: false, split_chapters: false,
+        embed_thumbnail: embedThumb, split_chapters: splitChapters, sponsorblock: sponsorBlock, output_template: nameTemplate,
         ...subtitlePayload(), mode: "delegate",
       });
       toast.success("Media download added");
@@ -630,6 +683,7 @@ function MediaForm({ initialUrl, onDone, embedded = false }: { initialUrl: strin
     } finally { setBusy(null); }
   };
 
+  downloadRef.current = download;
   const downloadSelected = async () => {
     if (busy || selectedEntries.length === 0) return;
     if (subsInvalid) { setError("Pick at least one subtitle language, or turn subtitles off."); return; }
@@ -642,7 +696,7 @@ function MediaForm({ initialUrl, onDone, embedded = false }: { initialUrl: strin
         await getTransport().command("media_download", {
           url: entryUrl, preset,
           ...(preset === "1080p" || preset === "720p" ? { merge_output_format: "mp4" } : {}),
-          embed_thumbnail: false, split_chapters: false,
+          embed_thumbnail: embedThumb, split_chapters: splitChapters, sponsorblock: sponsorBlock, output_template: nameTemplate,
           ...subtitlePayload(), mode: "delegate",
         });
         added += 1;
@@ -693,7 +747,7 @@ function MediaForm({ initialUrl, onDone, embedded = false }: { initialUrl: strin
       {probe && (
         <div className="m-format-list" role="radiogroup" aria-label="Available formats">
           <div className="m-probe-hero">
-            {probe.thumbnail && <Thumb className="m-thumb" src={probe.thumbnail} />}
+            {quick.showThumbnail && probe.thumbnail && <Thumb className="m-thumb" src={probe.thumbnail} />}
             <p className="m-format-title">{probe.title ?? "Choose a format"}</p>
           </div>
           <p className="m-label">Exact format</p>
@@ -769,6 +823,23 @@ function MediaForm({ initialUrl, onDone, embedded = false }: { initialUrl: strin
           <p className="m-note">Selected items use the quality preset{` `}above{subsOn ? " and subtitle choices" : ""}, one download each.</p>
         </div>
       )}
+      <p className="m-label">Extras</p>
+      <div className="m-chip-row" role="group" aria-label="Media extras">
+        {([["SponsorBlock", sponsorBlock, setSponsorBlock],
+           ["Split chapters", splitChapters, setSplitChapters],
+           ["Embed thumbnail", embedThumb, setEmbedThumb]] as [string, boolean, (f:(v:boolean)=>boolean)=>void][]).map(([label, on, set]) => (
+          <button key={label} type="button" aria-pressed={on}
+            className={on ? "m-chip m-chip-on" : "m-chip"} onClick={() => set((v) => !v)}>{label}</button>
+        ))}
+      </div>
+      <p className="m-label">File name</p>
+      <div className="m-chip-row" role="radiogroup" aria-label="File name template">
+        {([["title_id","Title [id]"],["title","Title"],["channel_title","Channel – Title"],["date_title","Date – Title"]] as [string,string][]).map(([id,label]) => (
+          <button key={id} type="button" role="radio" aria-checked={nameTemplate === id}
+            className={nameTemplate === id ? "m-chip m-chip-on" : "m-chip"}
+            onClick={() => setNameTemplate(id)}>{label}</button>
+        ))}
+      </div>
       {error && !blocked && <p className="m-error" role="alert">{error}</p>}
       <button type="button" className="m-btn m-btn-primary m-btn-block"
         disabled={!url.trim() || blocked || busy !== null} onClick={() => void download()}>
@@ -814,9 +885,10 @@ type TorrentPreview = {
 
 /** Torrent branch of the smart sheet: auto-inspect (offline for magnets),
  *  optional peer fetch of the file list, per-file selection, sequential. */
-function TorrentForm({ text, file, assignParams, onDone }: {
+function TorrentForm({ text, file, assignParams, onDone, quick = QUICK_DEFAULTS, source = "manual" }: {
   text: string; file: File | null;
   assignParams: Record<string, unknown>; onDone: () => void;
+  quick?: QuickSettings; source?: AddSource;
 }) {
   const [preview, setPreview] = useState<TorrentPreview | null>(null);
   const [selected, setSelected] = useState<boolean[]>([]);
@@ -850,9 +922,14 @@ function TorrentForm({ text, file, assignParams, onDone }: {
     const key = file ? `file:${file.name}:${file.size}` : text.trim();
     if (!key || inspectedFor.current === key || isTorrentUrl) return;
     inspectedFor.current = key;
-    void inspect(false);
-  }, [file, text, isTorrentUrl, inspect]);
+    if (quick.enabled && quick.autoProbe) void inspect(false);
+    if (source !== "manual" && quick.enabled && quick.autoStart) {
+      const id = window.setTimeout(() => void addRef.current(), 500);
+      return () => window.clearTimeout(id);
+    }
+  }, [file, text, isTorrentUrl, inspect]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const addRef = useRef<() => Promise<void>>(async () => {});
   const add = async () => {
     if (busy) return;
     if (selected.length > 0 && selected.every((s) => !s)) { setError("Select at least one file."); return; }
@@ -875,6 +952,7 @@ function TorrentForm({ text, file, assignParams, onDone }: {
     } finally { setBusy(null); }
   };
 
+  addRef.current = add;
   return (
     <div className="m-form">
       <p className="m-note">Peers and trackers can see your IP address. Inspecting a magnet doesn't connect; fetching its file list or starting it does.</p>
@@ -906,6 +984,9 @@ function TorrentForm({ text, file, assignParams, onDone }: {
             </label>
           ))}
         </div>
+      )}
+      {!preview && busy === null && !isTorrentUrl && (
+        <button type="button" className="m-btn" onClick={() => void inspect(false)}>Inspect torrent</button>
       )}
       {isMagnet && !preview?.metadata_available && (
         <button type="button" className="m-btn" disabled={busy !== null}
@@ -988,13 +1069,13 @@ function SaveLocationRow() {
 /** Direct https preview: probes the file (HEAD/range) and shows its
  *  real name, size and type before anything downloads. Batch/pattern
  *  links list each file name instead of probing every one. */
-function DirectPreview({ urls }: { urls: string[] }) {
+function DirectPreview({ urls, autoProbe = true }: { urls: string[]; autoProbe?: boolean }) {
   const [probe, setProbe] = useState<DirectProbe | null>(null);
   const [state, setState] = useState<"idle" | "loading" | "error">("idle");
   const single = urls.length === 1 ? urls[0] : null;
   useEffect(() => {
     setProbe(null);
-    if (!single || !/^https?:\/\//i.test(single)) { setState("idle"); return; }
+    if (!single || !autoProbe || !/^https?:\/\//i.test(single)) { setState("idle"); return; }
     let live = true;
     setState("loading");
     const id = window.setTimeout(() => {
@@ -1053,8 +1134,9 @@ function DirectPreview({ urls }: { urls: string[] }) {
 /** The one smart Add sheet (center + and share quick-download alike):
  *  paste anything — magnet, .torrent, YouTube/yt-dlp page, https file —
  *  and the right options appear automatically. */
-function AddSheet({ initialUrl, initialFile, onClose }: {
+function AddSheet({ initialUrl, initialFile, onClose, quick = QUICK_DEFAULTS, source = "manual" }: {
   initialUrl: string; initialFile: File | null; onClose: () => void;
+  quick?: QuickSettings; source?: AddSource;
 }) {
   const addDownload = useStore((s) => s.addDownload);
   const addBatch = useStore((s) => s.addBatch);
@@ -1087,7 +1169,11 @@ function AddSheet({ initialUrl, initialFile, onClose }: {
     () => (kind === "direct" ? expandPatterns(settled) : { urls: [] as string[], error: null }),
     [kind, settled],
   );
-  const done = () => { closeAdd(); onClose(); };
+  const done = () => {
+    if (quick.closeAfterStart || source === "manual" && !initialUrl) { closeAdd(); onClose(); }
+    else toast.success("Added — sheet stays open (Quick download setting)");
+  };
+  const closeSheet = () => { closeAdd(); onClose(); };
   const blocked = kind !== "torrent" && playBlocksUrl(settled);
 
   const submitDirect = async () => {
@@ -1121,8 +1207,17 @@ function AddSheet({ initialUrl, initialFile, onClose }: {
     } finally { setBusy(false); }
   };
 
+  const autoStartedFor = useRef("");
+  useEffect(() => {
+    if (source === "manual" || !quick.enabled || !quick.autoStart) return;
+    if (kind !== "direct" || !settled.trim() || autoStartedFor.current === settled) return;
+    autoStartedFor.current = settled;
+    const id = window.setTimeout(() => void submitDirect(), 500);
+    return () => window.clearTimeout(id);
+  }, [kind, settled]); // eslint-disable-line react-hooks/exhaustive-deps
+
   return (
-    <Sheet title="Add download" onClose={done}>
+    <Sheet title={source !== "manual" && quick.enabled ? "Quick download" : "Add download"} onClose={closeSheet}>
       <div className="m-form">
         <label className="m-field">
           <span>Paste any link</span>
@@ -1172,7 +1267,7 @@ function AddSheet({ initialUrl, initialFile, onClose }: {
 
       {kind === "media" && (
         <>
-          <MediaForm key={settled} initialUrl={settled} embedded onDone={done} />
+          <MediaForm key={settled} initialUrl={settled} embedded onDone={done} quick={quick} source={source} />
           <button type="button" className="m-btn m-btn-block"
             onClick={() => setOverride("direct")}>
             Not a video? Download as a direct file
@@ -1180,7 +1275,7 @@ function AddSheet({ initialUrl, initialFile, onClose }: {
         </>
       )}
       {kind === "torrent" && (
-        <TorrentForm text={settled} file={file} assignParams={assignParams} onDone={done} />
+        <TorrentForm text={settled} file={file} assignParams={assignParams} onDone={done} quick={quick} source={source} />
       )}
       {kind === "direct" && (
         <div className="m-form">
@@ -1192,7 +1287,7 @@ function AddSheet({ initialUrl, initialFile, onClose }: {
               Expands to {expanded.urls.length} downloads: {expanded.urls[0]} … {expanded.urls[expanded.urls.length - 1]}
             </p>
           )}
-          {!expanded.error && <DirectPreview urls={expanded.urls} />}
+          {!expanded.error && <DirectPreview urls={expanded.urls} autoProbe={quick.enabled && quick.autoProbe} />}
           <p className="m-note">Tip: file[01-20].zip adds a numbered series (up to {PATTERN_CAP} links).</p>
           {blocked && <p className="m-error" role="alert">{PLAY_YOUTUBE_MESSAGE}</p>}
           {error && !blocked && <p className="m-error" role="alert">{error}</p>}
@@ -1244,14 +1339,14 @@ const MEDIA_ACTIVE = new Set(["queued", "extracting", "downloading_video", "down
 
 type MediaJobRow = ReturnType<typeof useStore.getState>["mediaJobs"][number];
 
-function MediaJobCard({ job, index = 0 }: { job: MediaJobRow; index?: number }) {
+function MediaJobCard({ job, index = 0, showThumbs = true }: { job: MediaJobRow; index?: number; showThumbs?: boolean }) {
   const refresh = useStore((s) => s.refreshMediaJobs);
   const p = job.progress;
   const pct = p.downloaded_bytes !== null && p.total_bytes
     ? p.downloaded_bytes / p.total_bytes : null;
   const title = job.final_path?.split(/[\\/]/).pop() || p.filename || hostOf(job.url) || "Media";
   const active = MEDIA_ACTIVE.has(job.state);
-  const thumb = thumbFor(job.url);
+  const thumb = showThumbs ? thumbFor(job.url) : null;
   const act = (cmd: string) => void getTransport().command(cmd, { id: job.id })
     .catch((e: unknown) => toast.error(errText(e)))
     .finally(() => void refresh());
@@ -1292,8 +1387,8 @@ type ListFilter = "all" | "media" | "torrents" | "direct" | "active" | "done";
  *  history (completed / failed / cancelled) below, compact totals.
  *  Direct files, media jobs and torrents share the list; adding
  *  happens only via the center + smart sheet. */
-function HomeTab({ onOpen, onAdd }: {
-  onOpen: (id: string) => void; onAdd: () => void;
+function HomeTab({ onOpen, onAdd, showThumbs = true }: {
+  onOpen: (id: string) => void; onAdd: () => void; showThumbs?: boolean;
 }) {
   const downloads = useStore((s) => s.downloads);
   const jobs = useStore((s) => s.mediaJobs);
@@ -1516,8 +1611,8 @@ function HomeTab({ onOpen, onAdd }: {
             <section aria-label="Active downloads">
               <h2 className="m-home-section">Active <span className="mono">{activeTotal}</span></h2>
               <div className="m-card-list">
-                {activeJobs.map((job, i) => <MediaJobCard key={job.id} job={job} index={i} />)}
-                {activeDownloads.map((d, i) => <DownloadCard key={d.id} d={d} index={i} onOpen={onOpen} />)}
+                {activeJobs.map((job, i) => <MediaJobCard key={job.id} job={job} index={i} showThumbs={showThumbs} />)}
+                {activeDownloads.map((d, i) => <DownloadCard key={d.id} d={d} index={i} onOpen={onOpen} showThumbs={showThumbs} />)}
               </div>
             </section>
           )}
@@ -1539,8 +1634,8 @@ function HomeTab({ onOpen, onAdd }: {
                 <p className="m-note">Nothing {historyFilter} here yet.</p>
               ) : (
                 <div className="m-card-list">
-                  {historyJobs.map((job, i) => <MediaJobCard key={job.id} job={job} index={i} />)}
-                  {historyDownloads.map((d, i) => <DownloadCard key={d.id} d={d} index={i} onOpen={onOpen} />)}
+                  {historyJobs.map((job, i) => <MediaJobCard key={job.id} job={job} index={i} showThumbs={showThumbs} />)}
+                  {historyDownloads.map((d, i) => <DownloadCard key={d.id} d={d} index={i} onOpen={onOpen} showThumbs={showThumbs} />)}
                 </div>
               )}
             </section>
@@ -1665,13 +1760,15 @@ const ACCENT_PRESETS = [
   { id: "teal", label: "Teal", swatch: "oklch(70% 0.12 190)", swatchLight: "oklch(48% 0.13 190)" },
 ] as const;
 
-function SettingsTab() {
+function SettingsTab({ quick, onQuick }: { quick: QuickSettings | null; onQuick: (q: QuickSettings) => void }) {
   const settings = useStore((s) => s.settings);
   const settingsStatus = useStore((s) => s.settingsStatus);
   const diskFree = useStore((s) => s.diskFreeBytes);
   const updateSettings = useStore((s) => s.updateSettings);
   const notifications = useStore((s) => s.notifications);
   const setNotifications = useStore((s) => s.setNotifications);
+  const clipboardWatch = useStore((s) => s.clipboardWatch);
+  const setClipboardWatch = useStore((s) => s.setClipboardWatch);
   const theme = useStore((s) => s.theme);
   const setTheme = useStore((s) => s.setTheme);
   const accent = useStore((s) => s.accent);
@@ -1688,7 +1785,7 @@ function SettingsTab() {
   const [wifiOnly, setWifiOnly] = useState<boolean | null>(null);
   const [sysStatus, setSysStatus] = useState<AndroidSystemStatus | null>(null);
   const [category, setCategory] = useState<
-    "all" | "downloads" | "network" | "media" | "appearance" | "organize" | "updates" | "about"
+    "all" | "downloads" | "quick" | "network" | "media" | "appearance" | "organize" | "updates" | "about"
   >("all");
   const [storage, setStorage] = useState<AndroidStorageStatus | null>(null);
   const [picking, setPicking] = useState(false);
@@ -1791,6 +1888,17 @@ function SettingsTab() {
       .catch((e: unknown) => { setWifiOnly(!next); toast.error(errText(e)); });
   };
 
+  const saveQuick = (patch: Partial<QuickSettings>) => {
+    if (!quick) return;
+    const next = { ...quick, ...patch };
+    onQuick(next);
+    try { localStorage.setItem("getrix-quick-settings", JSON.stringify(next)); } catch { /* ignore */ }
+    for (const [k, v] of Object.entries(patch)) {
+      const key = QUICK_KEYS[k as keyof QuickSettings];
+      void getTransport().setUiSetting(key, typeof v === "boolean" ? (v ? "1" : "0") : String(v))
+        .catch((e: unknown) => toast.error(errText(e)));
+    }
+  };
   const save = (values: Record<string, unknown>) =>
     void updateSettings(values).catch((e: unknown) => toast.error(errText(e)));
   const speedPresets: [string, number][] = [
@@ -1834,7 +1942,7 @@ function SettingsTab() {
     : "";
 
   const categories = [
-    ["all", "All"], ["downloads", "Downloads"], ["network", "Network"],
+    ["all", "All"], ["downloads", "Downloads"], ["quick", "Quick download"], ["network", "Network"],
     ["media", "Media tools"], ["appearance", "Appearance"],
     ["organize", "Organize"], ["updates", "Updates"], ["about", "About"],
   ] as const;
@@ -1919,6 +2027,39 @@ function SettingsTab() {
             </div>
           </>
         )}
+      </section>
+
+      <section className="m-panel" data-category="quick">
+        <h2 className="m-panel-title">Quick download</h2>
+        <p className="m-note">Seal-style: share a link to Getrix and it lands ready to start.</p>
+        {quick === null ? <SettingsSkeleton rows={3} /> : (<>
+        {switchRow("Quick download sheet",
+          "Sharing a link opens the quick sheet with formats and thumbnail ready. Off: links open the regular add sheet, nothing auto-fetches.",
+          quick.enabled, () => saveQuick({ enabled: !quick.enabled }))}
+        <p className="m-setting-label">Default quality</p>
+        <div className="m-chip-row" role="radiogroup" aria-label="Quick download default quality">
+          {([["best","Best"],["1080p","1080p"],["720p","720p"],["audio","Audio"]] as [string,string][]).map(([id,label]) => (
+            <button key={id} type="button" role="radio" aria-checked={quick.defaultQuality === id}
+              className={quick.defaultQuality === id ? "m-chip m-chip-on" : "m-chip"}
+              onClick={() => saveQuick({ defaultQuality: id })}>{label}</button>
+          ))}
+        </div>
+        {switchRow("Auto-fetch formats & file list",
+          "Probe media quality, torrent files and direct file size as soon as a link arrives.",
+          quick.autoProbe, () => saveQuick({ autoProbe: !quick.autoProbe }))}
+        {switchRow("Auto-start download",
+          "Shared or clipboard links start immediately with the default quality — no tap needed. Careful with torrents: peers see your IP.",
+          quick.autoStart, () => saveQuick({ autoStart: !quick.autoStart }))}
+        {switchRow("Show thumbnail",
+          "Video thumbnail in the quick sheet and download cards.",
+          quick.showThumbnail, () => saveQuick({ showThumbnail: !quick.showThumbnail }))}
+        {switchRow("Close sheet after starting",
+          "Off keeps the sheet open so you can add another link.",
+          quick.closeAfterStart, () => saveQuick({ closeAfterStart: !quick.closeAfterStart }))}
+        {switchRow("Clipboard quick add",
+          "When you return to Getrix with a link copied, offer one-tap Add.",
+          clipboardWatch, () => void setClipboardWatch(!clipboardWatch).catch((e: unknown) => toast.error(errText(e))))}
+        </>)}
       </section>
 
       <section className="m-panel" data-category="network">
@@ -2292,6 +2433,9 @@ export default function MobileApp() {
   const [addOpen, setAddOpen] = useState(false);
   const [addInitial, setAddInitial] = useState("");
   const [addFile, setAddFile] = useState<File | null>(null);
+  const [addSource, setAddSource] = useState<AddSource>("manual");
+  const [quick, setQuick] = useState<QuickSettings | null>(null);
+  useEffect(() => { void loadQuickSettings().then(setQuick).catch(() => setQuick(QUICK_DEFAULTS)); }, []);
   const [detailId, setDetailId] = useState<string | null>(null);
   // Animated splash: overlays the already-rendering app (never blocks
   // init), fades out <1s; skipped entirely for reduced-motion.
@@ -2319,7 +2463,7 @@ export default function MobileApp() {
       setAddFile(new File([new Uint8Array(externalTorrent.bytes)], externalTorrent.name,
         { type: "application/x-bittorrent" }));
     }
-    setTab("home"); setAddOpen(true); clearExternal();
+    setTab("home"); setAddSource("share"); setAddOpen(true); clearExternal();
   }, [externalTorrent, clearExternal]);
   // Mobile has no review banner: promote queued share/deep-link
   // inputs straight into their flow.
@@ -2328,13 +2472,13 @@ export default function MobileApp() {
   useEffect(() => {
     if (!mediaDraft) return;
     setAddInitial(mediaDraft); setAddFile(null);
-    setTab("home"); setAddOpen(true); setMediaDraft(null);
+    setTab("home"); setAddSource("share"); setAddOpen(true); setMediaDraft(null);
   }, [mediaDraft, setMediaDraft]);
   useEffect(() => {
-    if (addDialog?.initialUrl) { setAddInitial(addDialog.initialUrl); setAddFile(null); setAddOpen(true); }
+    if (addDialog?.initialUrl) { setAddInitial(addDialog.initialUrl); setAddFile(null); setAddSource("share"); setAddOpen(true); }
   }, [addDialog]);
 
-  const openAdd = useCallback((initial = "") => { setAddInitial(initial); setAddFile(null); setAddOpen(true); }, []);
+  const openAdd = useCallback((initial = "", source: AddSource = "manual") => { setAddInitial(initial); setAddFile(null); setAddSource(source); setAddOpen(true); }, []);
 
   // Clipboard suggestion on returning to the app. Only when the user left
   // clipboard watching on (null = unknown, so don't read), only a fresh
@@ -2446,12 +2590,12 @@ export default function MobileApp() {
           </p>
         )}
         {startupError && <p className="m-banner m-banner-error" role="alert">{startupError}</p>}
-        {clipSuggestion && clipSuggestion !== clipboardUrl && !addOpen && (
+        {clipSuggestion && clipSuggestion !== clipboardUrl && !addOpen && quick?.enabled !== false && (
           <div className="m-banner m-clipboard" role="status">
             <LinkIcon width={14} height={14} />
             <span className="m-clipboard-url">{clipSuggestion}</span>
             <button type="button" className="m-btn m-btn-small m-btn-primary"
-              onClick={() => { const u = clipSuggestion; dismissClipSuggestion(); openAdd(u); }}>Add</button>
+              onClick={() => { const u = clipSuggestion; dismissClipSuggestion(); openAdd(u, "clipboard"); }}>Add</button>
             <button type="button" className="m-icon-btn" aria-label="Dismiss link suggestion"
               onClick={dismissClipSuggestion}><XIcon width={16} height={16} /></button>
           </div>
@@ -2461,15 +2605,15 @@ export default function MobileApp() {
             <LinkIcon width={14} height={14} />
             <span className="m-clipboard-url">{clipboardUrl}</span>
             <button type="button" className="m-btn m-btn-small m-btn-primary"
-              onClick={() => { dismissClipboard(); openAdd(clipboardUrl); }}>Add</button>
+              onClick={() => { dismissClipboard(); openAdd(clipboardUrl, "clipboard"); }}>Add</button>
             <button type="button" className="m-icon-btn" aria-label="Dismiss link suggestion"
               onClick={dismissClipboard}><XIcon width={16} height={16} /></button>
           </div>
         )}
         {tab === "home" && (
-          <HomeTab onOpen={setDetailId} onAdd={() => openAdd()} />
+          <HomeTab onOpen={setDetailId} onAdd={() => openAdd()} showThumbs={quick?.showThumbnail !== false} />
         )}
-        {tab === "settings" && <SettingsTab />}
+        {tab === "settings" && <SettingsTab quick={quick} onQuick={setQuick} />}
       </main>
 
       <nav className="m-nav" aria-label="Main">
@@ -2495,6 +2639,7 @@ export default function MobileApp() {
 
       {addOpen && (
         <AddSheet initialUrl={addInitial} initialFile={addFile}
+          quick={quick ?? QUICK_DEFAULTS} source={addSource}
           onClose={() => { setAddOpen(false); closeAdd(); }} />
       )}
       {detailId && <DetailSheet id={detailId} onClose={() => setDetailId(null)} />}

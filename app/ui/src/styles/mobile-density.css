@@ -105,6 +105,7 @@
 }
 /* Category filtering: container carries m-settings-show-<cat>. */
 .m-settings-show-downloads > .m-panel:not([data-category="downloads"]),
+.m-settings-show-quick > .m-panel:not([data-category="quick"]),
 .m-settings-show-network > .m-panel:not([data-category="network"]),
 .m-settings-show-media > .m-panel:not([data-category="media"]),
 .m-settings-show-appearance > .m-panel:not([data-category="appearance"]),

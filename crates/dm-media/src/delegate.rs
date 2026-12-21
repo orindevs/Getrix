@@ -82,6 +82,8 @@ pub struct JobSpec {
     pub embed_thumbnail: bool,
     /// Split output by chapters into separate files.
     pub split_chapters: bool,
+    /// Remove SponsorBlock segments (sponsor/self-promo/interaction).
+    pub sponsorblock: bool,
     /// Download subtitles (manual and automatic captions).
     pub write_subtitles: bool,
     /// Embed subtitles into the output file (`--embed-subs`, ffmpeg).
@@ -125,6 +127,7 @@ impl JobSpec {
             merge_output_format: None,
             embed_thumbnail: false,
             split_chapters: false,
+            sponsorblock: false,
             write_subtitles: false,
             embed_subtitles: false,
             subtitle_format: None,
@@ -251,6 +254,9 @@ impl JobSpec {
         if self.split_chapters {
             warnings.push("Chapter splitting skipped: no ffmpeg on this device.".into());
         }
+        if self.sponsorblock {
+            warnings.push("SponsorBlock removal skipped: no ffmpeg on this device.".into());
+        }
         if self.embed_subtitles || self.subtitle_format.is_some() {
             warnings.push(
                 "Subtitle embedding/conversion skipped: no ffmpeg on this device.                  Subtitles are saved as separate files."
@@ -320,6 +326,10 @@ impl JobSpec {
             }
             if self.split_chapters {
                 args.push("--split-chapters".into());
+            }
+            if self.sponsorblock {
+                args.push("--sponsorblock-remove".into());
+                args.push("sponsor,selfpromo,interaction".into());
             }
             if self.embed_subtitles {
                 args.push("--embed-subs".into());

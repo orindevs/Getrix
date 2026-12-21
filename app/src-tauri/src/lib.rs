@@ -2605,6 +2605,12 @@ const UI_SETTING_KEYS: &[&str] = &[
     "ui_accent",
     "ui_saved_filters",
     "ui_wifi_only",
+    "ui_quick_enabled",
+    "ui_quick_quality",
+    "ui_quick_auto_start",
+    "ui_quick_auto_probe",
+    "ui_quick_thumbnail",
+    "ui_quick_close_after_start",
 ];
 
 #[tauri::command]

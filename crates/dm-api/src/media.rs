@@ -379,6 +379,18 @@ mod inner {
             .get("split_chapters")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        spec.sponsorblock = p
+            .get("sponsorblock")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        // Filename template: preset ids only, never a raw template
+        // from the caller (path-traversal safe by construction).
+        spec.output_template = match opt_str(p, "output_template").as_deref() {
+            Some("title") => "%(title)s.%(ext)s".into(),
+            Some("channel_title") => "%(channel,uploader)s - %(title)s.%(ext)s".into(),
+            Some("date_title") => "%(upload_date)s - %(title)s.%(ext)s".into(),
+            _ => "%(title)s [%(id)s].%(ext)s".into(),
+        };
         spec.embed_subtitles = p
             .get("embed_subtitles")
             .and_then(Value::as_bool)
