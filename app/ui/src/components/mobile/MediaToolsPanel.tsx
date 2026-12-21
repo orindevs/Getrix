@@ -1,4 +1,4 @@
-// Settings > Media tools: yt-dlp version + self-update controls.
+// Settings > Updates: media tools — yt-dlp version + self-update controls.
 //
 // Full flavor: yt-dlp auto-updates in the background on app open (
 // SHA-256 verified against the publisher's sums before install, the
@@ -126,7 +126,7 @@ export function MediaToolsPanel() {
             .join(" · ");
 
   return (
-    <section className="m-panel" data-category="media">
+    <section className="m-panel" data-category="updates">
       <h2 className="m-panel-title">Media tools</h2>
       <p className="m-note">{versionLine}</p>
       {!pinned && status?.available !== false && isTauriRuntime() && (

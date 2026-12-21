@@ -17,12 +17,12 @@ import { LogoMark } from "../Logo";
 import {
   AlertIcon, CalendarIcon, CheckIcon, CopyIcon, DownloadIcon,
   DotsIcon, FilmIcon, FolderIcon, LayersIcon, LinkIcon, ListIcon,
-  HistoryIcon, MagnetIcon, RetryIcon, PauseIcon, PlayIcon, PlusIcon, SlidersIcon, TrashIcon, XIcon,
+  HistoryIcon, MagnetIcon, PauseIcon, PlayIcon, PlusIcon, SlidersIcon, TrashIcon, XIcon,
 } from "../icons";
 import { OrganizeView } from "./Organize";
 import { MediaToolsPanel } from "./MediaToolsPanel";
 
-type Tab = "downloads" | "history" | "updates" | "settings";
+type Tab = "downloads" | "history" | "settings";
 
 const ACTIVE = new Set(["queued", "probing", "downloading", "merging", "verifying"]);
 const STATE_LABEL: Record<string, string> = {
@@ -1559,18 +1559,6 @@ function AppUpdatePanel() {
   );
 }
 
-function UpdatesTab() {
-  return (
-    <>
-      <section className="m-panel">
-        <h2 className="m-panel-title">Getrix app</h2>
-        <AppUpdatePanel />
-      </section>
-      <MediaToolsPanel />
-    </>
-  );
-}
-
 /** History & stats from the real store: finished direct/torrent/media
  *  rows (completed, failed, cancelled) plus totals. No separate history
  *  backend exists, so nothing here is invented — clearing a row still
@@ -1681,7 +1669,7 @@ function SettingsTab() {
   const [wifiOnly, setWifiOnly] = useState<boolean | null>(null);
   const [sysStatus, setSysStatus] = useState<AndroidSystemStatus | null>(null);
   const [category, setCategory] = useState<
-    "all" | "downloads" | "network" | "media" | "appearance" | "organize" | "about"
+    "all" | "downloads" | "network" | "media" | "appearance" | "organize" | "updates" | "about"
   >("all");
   const [storage, setStorage] = useState<AndroidStorageStatus | null>(null);
   const [picking, setPicking] = useState(false);
@@ -1829,7 +1817,7 @@ function SettingsTab() {
   const categories = [
     ["all", "All"], ["downloads", "Downloads"], ["network", "Network"],
     ["media", "Media tools"], ["appearance", "Appearance"],
-    ["organize", "Organize"], ["about", "About"],
+    ["organize", "Organize"], ["updates", "Updates"], ["about", "About"],
   ] as const;
   return (
     <div className={`m-settings-grid m-settings-show-${category}`}>
@@ -2041,8 +2029,6 @@ function SettingsTab() {
         )}
       </section>
 
-      <MediaToolsPanel />
-
       <section className="m-panel" data-category="appearance">
         <h2 className="m-panel-title">Appearance &amp; alerts</h2>
         {switchRow(
@@ -2086,6 +2072,14 @@ function SettingsTab() {
         <OrganizeView initialSection="queues" />
       </section>
 
+      <section className="m-panel" data-category="updates">
+        <h2 className="m-panel-title">Updates</h2>
+        <p className="m-note">Getrix and yt-dlp, kept current automatically.</p>
+        <AppUpdatePanel />
+      </section>
+
+      <MediaToolsPanel />
+
       <section className="m-panel m-about" data-category="about">
         <LogoMark size={34} />
         <p className="m-about-name">Getrix</p>
@@ -2093,7 +2087,6 @@ function SettingsTab() {
           {IS_PLAY_SAFE ? "Google Play version" : "Full version"} · flavor: {GETRIX_FLAVOR}
         </p>
         <p className="m-note">Copyright 2026 Developed and Designed by Orin Developers</p>
-        <AppUpdatePanel />
       </section>
     </div>
   );
@@ -2234,16 +2227,14 @@ const NAV_LEFT: { tab: Tab; label: string; Icon: typeof DownloadIcon }[] = [
   { tab: "history", label: "History", Icon: HistoryIcon },
 ];
 const NAV_RIGHT: { tab: Tab; label: string; Icon: typeof DownloadIcon }[] = [
-  { tab: "updates", label: "Updates", Icon: RetryIcon },
   { tab: "settings", label: "Settings", Icon: SlidersIcon },
 ];
 const TITLES: Record<Tab, string> = {
-  downloads: "Downloads", history: "History", updates: "Updates", settings: "Settings",
+  downloads: "Downloads", history: "History", settings: "Settings",
 };
 const SUBTITLES: Record<Tab, string> = {
   downloads: "Video, torrents and files — one list",
   history: "Finished downloads and your totals",
-  updates: "App and yt-dlp, kept current automatically",
   settings: "Make Getrix yours",
 };
 
@@ -2456,7 +2447,6 @@ export default function MobileApp() {
         {tab === "downloads" && (
           <DownloadsTab onOpen={setDetailId} onAdd={() => openAdd()} />
         )}
-        {tab === "updates" && <UpdatesTab />}
         {tab === "history" && <HistoryTab onOpen={setDetailId} onAdd={() => openAdd()} />}
         {tab === "settings" && <SettingsTab />}
       </main>
@@ -2472,6 +2462,7 @@ export default function MobileApp() {
           <button type="button" className="m-fab" aria-label="Add download — paste any link" onClick={() => openAdd()}>
             <PlusIcon width={24} height={24} />
           </button>
+          <span className="m-fab-label" aria-hidden="true">Add</span>
         </span>
         {NAV_RIGHT.map(({ tab: t, label, Icon }) => (
           <button key={t} type="button" aria-current={tab === t ? "page" : undefined}

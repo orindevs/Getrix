@@ -109,6 +109,7 @@
 .m-settings-show-media > .m-panel:not([data-category="media"]),
 .m-settings-show-appearance > .m-panel:not([data-category="appearance"]),
 .m-settings-show-organize > .m-panel:not([data-category="organize"]),
+.m-settings-show-updates > .m-panel:not([data-category="updates"]),
 .m-settings-show-about > .m-panel:not([data-category="about"]) { display: none; }
 
 /* Bottom nav / FAB (footer shape kept, scaled) */

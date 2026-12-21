@@ -305,15 +305,15 @@
 .m-file-row input { width: 22px; height: 22px; accent-color: var(--m-amber); flex: none; }
 .m-file-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-/* Bottom nav — symmetric 5-slot premium amber glass: two tabs, smaller
-   raised center +, two tabs. Every slot equal width; active state is a
-   consistent pill behind the icon only. */
+/* Bottom nav — premium amber glass, four equal slots (Downloads,
+   History, raised +, Settings) so every item centre is equally spaced
+   with no empty gap; active state is a pill behind the icon only. */
 .m-nav {
   position: fixed; left: max(12px, env(safe-area-inset-left)); right: max(12px, env(safe-area-inset-right));
   bottom: calc(10px + env(safe-area-inset-bottom));
-  max-width: 560px; margin-inline: auto;
+  max-width: 480px; margin-inline: auto;
   z-index: 40;
-  display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); align-items: end;
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); align-items: end;
   background: var(--m-glass);
   -webkit-backdrop-filter: blur(18px) saturate(1.25); backdrop-filter: blur(18px) saturate(1.25);
   border: 1px solid var(--m-glass-line);
@@ -336,7 +336,13 @@
 .m-nav-on .m-nav-icon { background: var(--m-nav-wash); }
 .m-nav-on svg { color: var(--m-amber); animation: m-nav-pop 0.32s cubic-bezier(0.32, 1.5, 0.4, 1); }
 @keyframes m-nav-pop { 0% { transform: scale(0.8); } 60% { transform: scale(1.1); } 100% { transform: scale(1); } }
-.m-fab-slot { display: grid; place-items: center; min-height: 50px; }
+.m-fab-slot { display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 2px; min-height: 50px; }
+.m-fab-label { font-size: 11px; font-weight: 650; letter-spacing: .01em; color: var(--m-amber); line-height: 1; }
+.m-nav-btn { transition: transform var(--dur-micro) var(--ease-out), color var(--dur-micro) var(--ease-out); }
+.m-nav-btn:active { transform: scale(0.95); }
+.m-nav-btn:focus-visible, .m-fab:focus-visible { outline: 2px solid var(--m-amber); outline-offset: 2px; }
+.m-nav-icon { transition: background var(--dur-micro) var(--ease-out), transform var(--dur-micro) var(--ease-out); }
+.m-nav-on .m-nav-icon { transform: translateY(-1px); }
 .m-fab {
   width: 48px; height: 48px; margin-top: -24px;
   border: 3px solid var(--m-bg); border-radius: 17px;
@@ -344,6 +350,7 @@
   background: var(--m-amber); color: var(--m-amber-ink);
   box-shadow: 0 6px 16px color-mix(in oklab, var(--m-amber) 32%, transparent), inset 0 1px 0 rgba(255, 255, 255, 0.2);
   display: grid; place-items: center; cursor: pointer;
+  transition: transform var(--dur-micro) var(--ease-out), box-shadow var(--dur-micro) var(--ease-out);
 }
 /* Scale only: rotating + into × while opening Add reads as cancel. */
 .m-fab:active:not(:disabled) { transform: scale(0.94); }
