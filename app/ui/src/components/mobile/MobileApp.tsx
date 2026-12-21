@@ -260,6 +260,17 @@ function DetailSheet({ id, onClose }: { id: string; onClose: () => void }) {
   const remove = useStore((s) => s.remove);
   const askConfirm = useStore((s) => s.askConfirm);
   const [seeds, setSeeds] = useState<number | null>(null);
+  const segments = useStore((s) => s.segments.filter((x) => x.download_id === id));
+  const setSelected = useStore((s) => s.setSelected);
+  const [tfiles, setTfiles] = useState<{index:number;path:string[];length:number;downloaded:number;priority:string}[]>([]);
+  useEffect(() => { setSelected(id); }, [id, setSelected]);
+  useEffect(() => {
+    if (!d?.torrent || !isTauriRuntime()) return;
+    let live = true;
+    getTransport().command<{files:typeof tfiles}|null>("torrent_metadata",{id})
+      .then((m)=>{ if(live) setTfiles(m?.files ?? []); }).catch(()=>{ if(live) setTfiles([]); });
+    return ()=>{live=false;};
+  },[id, d?.torrent?.state]);
 
   // Seeds are only reported per-tracker by the backend; show the highest
   // tracker-reported count, labelled as such. No tracker data → "—".
@@ -294,13 +305,18 @@ function DetailSheet({ id, onClose }: { id: string; onClose: () => void }) {
     ["ETA", d.etaSeconds !== null && isActive ? formatEta(d.etaSeconds) : "—"],
     ["Source", hostOf(d.final_url ?? d.url) || d.source],
     ["Saved to", d.save_path || "—"],
+    ["Connections", d.source === "torrent" ? "—" : `${d.connections} segment${d.connections === 1 ? "" : "s"}`],
+    ["Speed limit", d.speed_limit_bps > 0 ? formatSpeed(d.speed_limit_bps) : "Unlimited"],
   ];
+  if (d.checksum_actual || d.checksum_expected) rows.push(["SHA-256", (d.checksum_actual ?? d.checksum_expected ?? "").slice(0, 16) + "…"]);
+
   if (d.torrent) {
     rows.push(
       ["Peers", String(d.torrent.peers)],
       ["Seeds (trackers)", seeds === null ? "—" : String(seeds)],
       ["Uploaded", formatBytes(d.torrent.uploaded)],
       ["Upload speed", formatSpeed(d.torrent.up_speed)],
+      ["Ratio", d.torrent.downloaded > 0 ? (d.torrent.uploaded / d.torrent.downloaded).toFixed(2) : "—"],
     );
   }
   return (
@@ -312,6 +328,32 @@ function DetailSheet({ id, onClose }: { id: string; onClose: () => void }) {
           <div key={k}><dt>{k}</dt><dd className="mono">{v}</dd></div>
         ))}
       </dl>
+      {segments.length > 1 && (
+        <div aria-label="Segment progress">
+          <p className="m-setting-label">Segments ({segments.length})</p>
+          {[...segments].sort((a,b)=>a.start-b.start).map((s)=>(
+            <div key={s.idx} className="m-seg-lane"><span>#{s.idx+1}</span>
+              <div className="m-progress"><div className="m-progress-fill" style={{width:`${s.end>s.start?Math.min(100,Math.round(s.downloaded/(s.end-s.start)*100)):0}%`}}/></div>
+              <span className="mono">{s.end>s.start?Math.round(s.downloaded/(s.end-s.start)*100):0}%</span></div>
+          ))}
+        </div>
+      )}
+      {tfiles.length > 0 && (
+        <div aria-label="Torrent files">
+          <p className="m-setting-label">Files ({tfiles.length})</p>
+          {tfiles.slice(0,50).map((f)=>(
+            <div key={f.index} className="m-seg-lane"><span className="m-file-name">{f.path.at(-1)}</span>
+              <span className="mono">{formatBytes(f.downloaded)} / {formatBytes(f.length)}</span>
+              <select aria-label={`Priority for ${f.path.at(-1)}`} value={f.priority}
+                onChange={(e)=>{const next=tfiles.map((x)=>x.index===f.index?e.target.value:x.priority);
+                  if(next.every((v)=>v==="skip")){toast.error("Select at least one file");return;}
+                  setTfiles(tfiles.map((x)=>x.index===f.index?{...x,priority:e.target.value}:x));
+                  void getTransport().command("torrent_set_files",{id,priorities:next}).catch((err:unknown)=>toast.error(errText(err)));}}>
+                <option value="skip">Skip</option><option value="normal">Normal</option><option value="high">High</option>
+              </select></div>
+          ))}
+        </div>
+      )}
       {d.error && <p className="m-error" role="alert">{d.error.message}</p>}
       <div className="m-btn-row">
         {isActive && <button type="button" className="m-btn m-btn-primary" onClick={() => act(pause(d.id))}>Pause</button>}
@@ -366,6 +408,15 @@ function formatLabel(f: MediaFormat): string {
  *  media_download commands; on Android those need the embedded yt-dlp
  *  runtime (Workstream A/C) — until it lands the backend error is shown
  *  honestly rather than simulated. */
+function thumbFor(url: string): string | null {
+  try { const m = JSON.parse(localStorage.getItem("getrix-thumbs") ?? "{}"); if (m[url]) return m[url]; } catch { /* ignore */ }
+  const yt = url.match(/(?:youtube\.com\/(?:watch\?v=|shorts\/|live\/)|youtu\.be\/)([\w-]{6,})/);
+  return yt ? `https://i.ytimg.com/vi/${yt[1]}/hqdefault.jpg` : null;
+}
+function saveThumb(url: string, thumb: string | null) {
+  if (!thumb) return;
+  try { const m = JSON.parse(localStorage.getItem("getrix-thumbs") ?? "{}"); m[url] = thumb; localStorage.setItem("getrix-thumbs", JSON.stringify(m)); } catch { /* ignore */ }
+}
 function MediaForm({ initialUrl, onDone }: { initialUrl: string; onDone: () => void }) {
   const refreshMediaJobs = useStore((s) => s.refreshMediaJobs);
   const [url, setUrl] = useState(initialUrl);
@@ -375,7 +426,11 @@ function MediaForm({ initialUrl, onDone }: { initialUrl: string; onDone: () => v
   const [busy, setBusy] = useState<"probe" | "download" | null>(null);
   const [error, setError] = useState("");
 
-  useEffect(() => { setUrl(initialUrl); setProbe(null); setFormatId(null); setError(""); }, [initialUrl]);
+  useEffect(() => { setUrl(initialUrl); setProbe(null); setFormatId(null); setError("");
+    // Share-sheet quick download: probe immediately so formats/thumbnail
+    // are ready without extra taps.
+    if (initialUrl.trim() && !playBlocksUrl(initialUrl)) void fetchFormatsRef.current(initialUrl.trim());
+  }, [initialUrl]);
 
   const blocked = playBlocksUrl(url);
   const formats = useMemo(
@@ -386,8 +441,9 @@ function MediaForm({ initialUrl, onDone }: { initialUrl: string; onDone: () => v
     [probe],
   );
 
-  const fetchFormats = async () => {
-    const target = url.trim();
+  const fetchFormatsRef = useRef<(u: string) => Promise<void>>(async () => {});
+  const fetchFormats = async (override?: string) => {
+    const target = (override ?? url).trim();
     if (!target || busy) return;
     if (playBlocksUrl(target)) { setError(PLAY_YOUTUBE_MESSAGE); return; }
     setBusy("probe"); setError("");
@@ -398,13 +454,14 @@ function MediaForm({ initialUrl, onDone }: { initialUrl: string; onDone: () => v
       if (!res?.probe || !Array.isArray(res.probe.formats)) {
         throw new Error("The media probe returned no format information. Try again.");
       }
-      setProbe(res.probe);
+      setProbe(res.probe); saveThumb(target, res.probe.thumbnail);
       setFormatId(null);
     } catch (e) {
       setError(errText(e));
     } finally { setBusy(null); }
   };
 
+  fetchFormatsRef.current = fetchFormats;
   const download = async () => {
     const target = url.trim();
     if (!target || busy) return;
@@ -461,6 +518,7 @@ function MediaForm({ initialUrl, onDone }: { initialUrl: string; onDone: () => v
       </button>
       {probe && (
         <div className="m-format-list" role="radiogroup" aria-label="Available formats">
+          {probe.thumbnail && <img className="m-thumb" src={probe.thumbnail} alt="" loading="lazy" />}
           <p className="m-format-title">{probe.title ?? "Choose a format"}</p>
           {formats.length === 0 && <p className="m-note">No downloadable formats were reported for this page.</p>}
           {formats.map((f) => (
@@ -706,6 +764,7 @@ function MediaTab() {
             const active = ["queued", "extracting", "downloading_video", "downloading_audio", "merging", "post_processing"].includes(job.state);
             return (
               <article key={job.id} className="m-card m-card-static" style={{ "--m-delay": `${Math.min(i, 5) * 0.04}s` } as CSSProperties}>
+                {thumbFor(job.url) && <img className="m-thumb" src={thumbFor(job.url) ?? undefined} alt="" loading="lazy" />}
                 <p className="m-card-name">{title}</p>
                 <p className="m-card-sub">{MEDIA_STAGE[job.state] ?? job.state}
                   {p.speed ? ` · ${formatSpeed(p.speed)}` : ""}
@@ -1220,6 +1279,15 @@ export default function MobileApp() {
   const [addOpen, setAddOpen] = useState(false);
   const [addInitial, setAddInitial] = useState("");
   const [detailId, setDetailId] = useState<string | null>(null);
+  // Animated splash: overlays the already-rendering app (never blocks
+  // init), fades out <1s; skipped entirely for reduced-motion.
+  const [splash, setSplash] = useState(() =>
+    typeof matchMedia === "undefined" || !matchMedia("(prefers-reduced-motion: reduce)").matches);
+  useEffect(() => {
+    if (!splash) return;
+    const id = setTimeout(() => setSplash(false), 950);
+    return () => clearTimeout(id);
+  }, [splash]);
 
   useEffect(() => {
     // Browser preview (no Tauri): render the shell with honest empty /
@@ -1295,6 +1363,14 @@ export default function MobileApp() {
 
   return (
     <div className="m-app">
+      {splash && (
+        <div className="m-splash" aria-hidden="true">
+          <div className="m-splash-glass">
+            <div className="m-splash-logo"><LogoMark size={88} /></div>
+            <div className="m-splash-word">Getrix</div>
+          </div>
+        </div>
+      )}
       <header className="m-header">
         <LogoMark size={28} />
         <div className="m-header-text">

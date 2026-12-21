@@ -1,4 +1,4 @@
-// Brand mark: orange G monogram (approved logo, assets/logo.png).
+// Brand mark: squares mark (brand app-icon, assets/logo.png).
 import logoUrl from "../assets/logo.png";
 
 export function LogoMark({ size = 20, bg = false }: { size?: number; bg?: boolean }) {

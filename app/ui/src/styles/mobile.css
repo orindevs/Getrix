@@ -442,3 +442,17 @@
   .m-progress-unknown { width: 100%; animation: m-progress-pulse 1.6s ease-in-out infinite !important; }
 }
 @keyframes m-progress-pulse { 0%, 100% { opacity: 0.35; } 50% { opacity: 0.9; } }
+
+/* Animated splash (amber glass, dark/light via tokens) */
+.m-splash{position:fixed;inset:0;z-index:200;display:grid;place-items:center;background:var(--color-paper);animation:m-splash-out 300ms ease 650ms both;pointer-events:none}
+.m-splash-glass{display:grid;justify-items:center;gap:16px;padding:36px 44px;border-radius:28px;background:var(--m-glass,rgba(201,138,75,.12));border:1px solid var(--color-rule);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);box-shadow:inset 0 1px 0 rgba(255,255,255,.18)}
+.m-splash-logo{animation:m-splash-logo 650ms cubic-bezier(.2,.9,.25,1.2) both}
+.m-splash-word{font-size:28px;font-weight:600;letter-spacing:-.03em;color:var(--color-ink);animation:m-splash-word 500ms ease 180ms both}
+@keyframes m-splash-logo{from{opacity:0;transform:scale(.6) translateY(14px)}to{opacity:1;transform:scale(1) translateY(0)}}
+@keyframes m-splash-word{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+@keyframes m-splash-out{to{opacity:0;visibility:hidden}}
+@media (prefers-reduced-motion: reduce){.m-splash{display:none}}
+
+.m-seg-lane{display:flex;align-items:center;gap:10px;padding:4px 0;font-size:12px}.m-seg-lane .m-progress{flex:1}.m-file-name{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+.m-thumb{width:100%;aspect-ratio:16/9;object-fit:cover;border-radius:14px;margin-bottom:8px;background:var(--color-rule)}

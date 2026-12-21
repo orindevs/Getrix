@@ -119,7 +119,7 @@ class GetrixDownloadService : Service() {
             if (paused) "Paused" else if (percent in 0..100) "$percent%" else "Downloading\u2026"
         }
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle(title)
             .setContentText(text)
             .setProgress(100, percent.coerceIn(0, 100), percent < 0 && !paused)

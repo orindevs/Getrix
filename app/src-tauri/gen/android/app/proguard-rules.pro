@@ -19,3 +19,8 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+# Rust JNI bridges look up Kotlin classes/methods by name at runtime
+# (YtDlpBridge.runJson, GetrixBridge, AndroidSystem, ShareIntake...).
+# R8 must not rename or strip them (release media probe broke without).
+-keep class com.getrix.app.** { *; }
+-keep class com.chaquo.python.** { *; }

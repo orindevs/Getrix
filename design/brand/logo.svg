@@ -1,7 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
-  <!-- Getrix mark: two sky blocks split by the orange signal line (docs/08 §4.4 splash). -->
-  <rect width="1024" height="1024" fill="#141210"/>
-  <rect x="168" y="232" width="296" height="560" fill="#6ea8e0"/>
-  <rect x="560" y="232" width="296" height="560" fill="#6ea8e0"/>
-  <rect x="492" y="232" width="40" height="560" fill="#e87c2e"/>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256"><rect width="256" height="256" rx="58" fill="#141210"/><g transform="translate(38 38) scale(0.703)"><rect x="28" y="28" width="56" height="56" rx="16" fill="#F97C3D" fill-opacity="1"/><rect x="172" y="28" width="56" height="56" rx="16" fill="#F97C3D" fill-opacity="1"/><rect x="100" y="100" width="56" height="56" rx="16" fill="#6ea8e0" fill-opacity="1"/><rect x="28" y="172" width="56" height="56" rx="16" fill="#ece7dd" fill-opacity="0.22"/><rect x="172" y="172" width="56" height="56" rx="16" fill="#ece7dd" fill-opacity="0.22"/></g></svg>
