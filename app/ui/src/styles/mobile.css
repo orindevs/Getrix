@@ -305,15 +305,15 @@
 .m-file-row input { width: 22px; height: 22px; accent-color: var(--m-amber); flex: none; }
 .m-file-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-/* Bottom nav — premium amber glass, four equal slots (Downloads,
-   History, raised +, Settings) so every item centre is equally spaced
-   with no empty gap; active state is a pill behind the icon only. */
+/* Bottom nav — premium amber glass, three equal slots (Home, raised
+   center +, Settings), symmetric around the +; active state is a pill
+   behind the icon only. */
 .m-nav {
   position: fixed; left: max(12px, env(safe-area-inset-left)); right: max(12px, env(safe-area-inset-right));
   bottom: calc(10px + env(safe-area-inset-bottom));
-  max-width: 480px; margin-inline: auto;
+  max-width: 440px; margin-inline: auto;
   z-index: 40;
-  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); align-items: end;
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: end;
   background: var(--m-glass);
   -webkit-backdrop-filter: blur(18px) saturate(1.25); backdrop-filter: blur(18px) saturate(1.25);
   border: 1px solid var(--m-glass-line);
@@ -580,3 +580,23 @@
 .m-changelog{max-height:180px;overflow-y:auto;border:1px solid var(--m-line);border-radius:var(--m-r-md);padding:10px 12px;margin:8px 0;background:var(--m-bg)}
 .m-changelog p{margin:2px 0;word-break:break-word}
 .m-update-panel{margin-top:10px}
+
+/* Home: compact stats strip + Active/History section headers */
+.m-stats-strip {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1px;
+  margin: 2px 0 12px; padding: 10px 6px; overflow: hidden;
+  border: 1px solid var(--m-glass-line); border-radius: var(--m-r-lg);
+  background: var(--m-glass);
+  -webkit-backdrop-filter: blur(14px) saturate(1.2); backdrop-filter: blur(14px) saturate(1.2);
+  box-shadow: inset 0 1px 0 color-mix(in oklab, #fff 12%, transparent);
+}
+.m-stat-mini { display: flex; flex-direction: column; align-items: center; gap: 1px; text-align: center; min-width: 0; }
+.m-stat-mini strong { font-size: 15px; letter-spacing: -.01em; color: var(--m-text); white-space: nowrap; }
+.m-stat-mini span { font-size: 10px; line-height: 1.2; color: var(--m-muted); white-space: nowrap; }
+.m-home-section { font-size: 15px; font-weight: 650; letter-spacing: -.01em; margin: 18px 2px 10px; color: var(--m-text); }
+.m-home-section .mono { color: var(--m-muted); font-size: 12.5px; font-weight: 500; }
+.m-home-section-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.m-home-section-row .m-home-section { margin-bottom: 10px; }
+.m-home-section-row .m-chip-row { margin: 18px 0 10px; }
+.m-home-section-row .m-chip-row { align-items: center; }
+.m-chip.m-chip-small { height: 32px; min-height: 32px; padding: 4px 12px; font-size: 12px; align-self: center; }

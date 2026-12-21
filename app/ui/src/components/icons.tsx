@@ -36,6 +36,7 @@ export const ClockIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><circle
 export const CircleDashedIcon = (p: P) => (<svg aria-hidden="true" {...base(p)} strokeDasharray="4.5 3.5"><circle cx="12" cy="12" r="8.5" /></svg>);
 export const LayersIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><path d="M12 3l9 5-9 5-9-5 9-5z" /><path d="M3 13l9 5 9-5" /></svg>);
 export const ListIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><path d="M9 6h12M9 12h12M9 18h12" /><path d="M4 6h.01M4 12h.01M4 18h.01" strokeWidth={2.6} /></svg>);
+export const HomeIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><path d="M4 11.5L12 4l8 7.5" /><path d="M6.5 9.5V20h11V9.5" /><path d="M10 20v-5h4v5" /></svg>);
 export const HistoryIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><path d="M3.5 12a8.5 8.5 0 1 0 2.5-6L3.5 8.5" /><path d="M3.5 3.5v5h5" /><path d="M12 7.5V12l3 2" /></svg>);
 export const FilmIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><rect x="3" y="4" width="18" height="16" /><path d="M7.5 4v16M16.5 4v16M3 8.5h4.5M3 15.5h4.5M16.5 8.5H21M16.5 15.5H21" /></svg>);
 export const MagnetIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><path d="M6 4v7a6 6 0 0 0 12 0V4" /><path d="M6 4h5v5H6zM13 4h5v5h-5z" /></svg>);

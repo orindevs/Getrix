@@ -17,12 +17,12 @@ import { LogoMark } from "../Logo";
 import {
   AlertIcon, CalendarIcon, CheckIcon, CopyIcon, DownloadIcon,
   DotsIcon, FilmIcon, FolderIcon, LayersIcon, LinkIcon, ListIcon,
-  HistoryIcon, MagnetIcon, PauseIcon, PlayIcon, PlusIcon, SlidersIcon, TrashIcon, XIcon,
+  HomeIcon, MagnetIcon, PauseIcon, PlayIcon, PlusIcon, SlidersIcon, TrashIcon, XIcon,
 } from "../icons";
 import { OrganizeView } from "./Organize";
 import { MediaToolsPanel } from "./MediaToolsPanel";
 
-type Tab = "downloads" | "history" | "settings";
+type Tab = "home" | "settings";
 
 const ACTIVE = new Set(["queued", "probing", "downloading", "merging", "verifying"]);
 const STATE_LABEL: Record<string, string> = {
@@ -1280,10 +1280,11 @@ function MediaJobCard({ job, index = 0 }: { job: MediaJobRow; index?: number }) 
 
 type ListFilter = "all" | "media" | "torrents" | "direct" | "active" | "done";
 
-/** The one Downloads screen: direct files, media jobs and torrents in a
- *  single list, filtered by kind/status chips. Adding happens only via
- *  the center + smart sheet. */
-function DownloadsTab({ onOpen, onAdd }: {
+/** Home: the one screen for everything — active downloads on top,
+ *  history (completed / failed / cancelled) below, compact totals.
+ *  Direct files, media jobs and torrents share the list; adding
+ *  happens only via the center + smart sheet. */
+function HomeTab({ onOpen, onAdd }: {
   onOpen: (id: string) => void; onAdd: () => void;
 }) {
   const downloads = useStore((s) => s.downloads);
@@ -1300,6 +1301,7 @@ function DownloadsTab({ onOpen, onAdd }: {
   const [queueFilter, setQueueFilter] = useState("__all__");
   const [categoryFilter, setCategoryFilter] = useState("__all__");
   const [filterOpen, setFilterOpen] = useState(false);
+  const [historyFilter, setHistoryFilter] = useState<"all" | "completed" | "failed">("all");
 
   useEffect(() => {
     void refreshJobs();
@@ -1365,11 +1367,40 @@ function DownloadsTab({ onOpen, onAdd }: {
     return rows;
   }, [jobs, filter, q, sort, orgFiltered]);
 
+  // Home sections: everything still in flight (incl. paused) first,
+  // finished rows under History with their own completed/failed filter.
+  const finishedD = (d: ViewDownload) => ["completed", "failed", "cancelled"].includes(d.state);
+  const finishedJ = (j: (typeof jobs)[number]) => ["done", "failed", "cancelled"].includes(j.state);
+  const activeDownloads = shownDownloads.filter((d) => !finishedD(d));
+  const activeJobs = shownJobs.filter((j) => !finishedJ(j));
+  const historyDownloads = shownDownloads.filter((d) => finishedD(d)
+    && (historyFilter === "all" ? true
+      : historyFilter === "completed" ? d.state === "completed" : d.state !== "completed"));
+  const historyJobs = shownJobs.filter((j) => finishedJ(j)
+    && (historyFilter === "all" ? true
+      : historyFilter === "completed" ? j.state === "done" : j.state !== "done"));
+  const allFinishedD = downloads.filter(finishedD);
+  const allFinishedJ = jobs.filter(finishedJ);
+  const completedCount = allFinishedD.filter((d) => d.state === "completed").length
+    + allFinishedJ.filter((j) => j.state === "done").length;
+  const failedCount = allFinishedD.length + allFinishedJ.length - completedCount;
+  const totalBytes = allFinishedD.reduce((n, d) => n + (d.size ?? d.downloaded), 0)
+    + allFinishedJ.reduce((n, j) => n + (j.progress.total_bytes ?? j.progress.downloaded_bytes ?? 0), 0);
+  const stats: [string, string][] = [
+    ["Completed", String(completedCount)],
+    ["Downloaded", formatBytes(totalBytes)],
+    ["Failed", String(failedCount)],
+    ["In library", String(downloads.length + jobs.length)],
+  ];
+  const activeTotal = activeDownloads.length + activeJobs.length;
+  const historyTotal = historyDownloads.length + historyJobs.length;
+  const hasHistory = allFinishedD.length + allFinishedJ.length > 0;
+
   const chips: [ListFilter, string][] = [
     ["all", "All"], ["media", "Media"], ["torrents", "Torrents"],
     ["direct", "Direct"], ["active", "Active"], ["done", "Done"],
   ];
-  const empty = shownDownloads.length === 0 && shownJobs.length === 0;
+  const empty = activeTotal === 0 && historyTotal === 0;
   const filtersActive = filter !== "all" || sort !== "newest" || orgFiltered;
   const resetFilters = () => {
     setFilter("all"); setSort("newest");
@@ -1377,6 +1408,13 @@ function DownloadsTab({ onOpen, onAdd }: {
   };
   return (
     <>
+      {downloads.length + jobs.length > 0 && (
+        <div className="m-stats-strip" aria-label="Download statistics">
+          {stats.map(([label, value]) => (
+            <div key={label} className="m-stat-mini"><strong>{value}</strong><span>{label}</span></div>
+          ))}
+        </div>
+      )}
       <div className="m-search-row">
         <input type="search" value={query} placeholder="Search name or link"
           aria-label="Search downloads by name or link" autoCapitalize="off" autoCorrect="off"
@@ -1465,11 +1503,42 @@ function DownloadsTab({ onOpen, onAdd }: {
           <button type="button" className="m-btn m-btn-primary" onClick={onAdd}>Add download</button>
         </div>
       ) : (
-        <div className="m-card-list">
-          {shownJobs.map((job, i) => <MediaJobCard key={job.id} job={job} index={i} />)}
-          {shownDownloads.map((d, i) => <DownloadCard key={d.id} d={d} index={i} onOpen={onOpen} />)}
+        <>
+          {activeTotal > 0 && (
+            <section aria-label="Active downloads">
+              <h2 className="m-home-section">Active <span className="mono">{activeTotal}</span></h2>
+              <div className="m-card-list">
+                {activeJobs.map((job, i) => <MediaJobCard key={job.id} job={job} index={i} />)}
+                {activeDownloads.map((d, i) => <DownloadCard key={d.id} d={d} index={i} onOpen={onOpen} />)}
+              </div>
+            </section>
+          )}
+          {(historyTotal > 0 || (hasHistory && filter !== "active")) && (
+            <section aria-label="History">
+              <div className="m-home-section-row">
+                <h2 className="m-home-section">History <span className="mono">{historyTotal}</span></h2>
+                <div className="m-chip-row" role="tablist" aria-label="Filter history">
+                  {([["all", "All"], ["completed", "Completed"], ["failed", "Failed"]] as const).map(([f, label]) => (
+                    <button key={f} type="button" role="tab" aria-selected={historyFilter === f}
+                      className={historyFilter === f ? "m-chip m-chip-small m-chip-on" : "m-chip m-chip-small"}
+                      onClick={() => setHistoryFilter(f)}>
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              {historyTotal === 0 ? (
+                <p className="m-note">Nothing {historyFilter} here yet.</p>
+              ) : (
+                <div className="m-card-list">
+                  {historyJobs.map((job, i) => <MediaJobCard key={job.id} job={job} index={i} />)}
+                  {historyDownloads.map((d, i) => <DownloadCard key={d.id} d={d} index={i} onOpen={onOpen} />)}
+                </div>
+              )}
+            </section>
+          )}
           <p className="m-note m-gesture-hint">Swipe a card for quick actions · long-press for details</p>
-        </div>
+        </>
       )}
     </>
   );
@@ -1556,66 +1625,6 @@ function AppUpdatePanel() {
         <p className="m-note">This Play version updates through Google Play.</p>
       )}
     </div>
-  );
-}
-
-/** History & stats from the real store: finished direct/torrent/media
- *  rows (completed, failed, cancelled) plus totals. No separate history
- *  backend exists, so nothing here is invented — clearing a row still
- *  happens from its card/detail actions. */
-function HistoryTab({ onOpen, onAdd }: { onOpen: (id: string) => void; onAdd: () => void }) {
-  const downloads = useStore((s) => s.downloads);
-  const jobs = useStore((s) => s.mediaJobs);
-  const refreshJobs = useStore((s) => s.refreshMediaJobs);
-  const [filter, setFilter] = useState<"all" | "completed" | "failed">("all");
-  useEffect(() => { void refreshJobs(); }, [refreshJobs]);
-  const finished = downloads.filter((d) => ["completed", "failed", "cancelled"].includes(d.state));
-  const finishedJobs = jobs.filter((j) => ["done", "failed", "cancelled"].includes(j.state));
-  const completed = finished.filter((d) => d.state === "completed").length
-    + finishedJobs.filter((j) => j.state === "done").length;
-  const failed = finished.length + finishedJobs.length - completed;
-  const totalBytes = finished.reduce((n, d) => n + (d.size ?? d.downloaded), 0)
-    + finishedJobs.reduce((n, j) => n + (j.progress.total_bytes ?? j.progress.downloaded_bytes ?? 0), 0);
-  const shown = [...finished]
-    .filter((d) => filter === "all" ? true : filter === "completed" ? d.state === "completed" : d.state !== "completed")
-    .sort((a, b) => b.updated_at - a.updated_at);
-  const shownJobs = finishedJobs.filter((j) =>
-    filter === "all" ? true : filter === "completed" ? j.state === "done" : j.state !== "done");
-  const stats: [string, string][] = [
-    ["Completed", String(completed)],
-    ["Downloaded", formatBytes(totalBytes)],
-    ["Failed / cancelled", String(failed)],
-    ["In library", String(downloads.length + jobs.length)],
-  ];
-  return (
-    <>
-      <div className="m-stats-grid" aria-label="Download statistics">
-        {stats.map(([label, value]) => (
-          <div key={label} className="m-stat"><strong>{value}</strong><span>{label}</span></div>
-        ))}
-      </div>
-      <div className="m-chip-row m-chip-scroll" role="tablist" aria-label="Filter history">
-        {([["all", "All"], ["completed", "Completed"], ["failed", "Failed"]] as const).map(([f, label]) => (
-          <button key={f} type="button" role="tab" aria-selected={filter === f}
-            className={filter === f ? "m-chip m-chip-on" : "m-chip"} onClick={() => setFilter(f)}>
-            {label}
-          </button>
-        ))}
-      </div>
-      {shown.length === 0 && shownJobs.length === 0 ? (
-        <div className="m-empty">
-          <HistoryIcon width={28} height={28} />
-          <p>No finished downloads yet.</p>
-          <p className="m-note">Completed, failed and cancelled downloads will appear here with your totals.</p>
-          <button type="button" className="m-btn m-btn-primary" onClick={onAdd}>Add download</button>
-        </div>
-      ) : (
-        <div className="m-card-list">
-          {shownJobs.map((job, i) => <MediaJobCard key={job.id} job={job} index={i} />)}
-          {shown.map((d, i) => <DownloadCard key={d.id} d={d} index={i} onOpen={onOpen} />)}
-        </div>
-      )}
-    </>
   );
 }
 
@@ -2223,18 +2232,16 @@ function OnboardingSteps({ step, setStep, close, savePath }: {
 }
 
 const NAV_LEFT: { tab: Tab; label: string; Icon: typeof DownloadIcon }[] = [
-  { tab: "downloads", label: "Downloads", Icon: DownloadIcon },
-  { tab: "history", label: "History", Icon: HistoryIcon },
+  { tab: "home", label: "Home", Icon: HomeIcon },
 ];
 const NAV_RIGHT: { tab: Tab; label: string; Icon: typeof DownloadIcon }[] = [
   { tab: "settings", label: "Settings", Icon: SlidersIcon },
 ];
 const TITLES: Record<Tab, string> = {
-  downloads: "Downloads", history: "History", settings: "Settings",
+  home: "Home", settings: "Settings",
 };
 const SUBTITLES: Record<Tab, string> = {
-  downloads: "Video, torrents and files — one list",
-  history: "Finished downloads and your totals",
+  home: "Video, torrents and files — one list",
   settings: "Make Getrix yours",
 };
 
@@ -2266,7 +2273,7 @@ export default function MobileApp() {
   );
   const activeCount = useStore((s) => s.downloads.filter((d) => ACTIVE.has(d.state)).length);
 
-  const [tab, setTab] = useState<Tab>("downloads");
+  const [tab, setTab] = useState<Tab>("home");
   const [addOpen, setAddOpen] = useState(false);
   const [addInitial, setAddInitial] = useState("");
   const [addFile, setAddFile] = useState<File | null>(null);
@@ -2297,7 +2304,7 @@ export default function MobileApp() {
       setAddFile(new File([new Uint8Array(externalTorrent.bytes)], externalTorrent.name,
         { type: "application/x-bittorrent" }));
     }
-    setTab("downloads"); setAddOpen(true); clearExternal();
+    setTab("home"); setAddOpen(true); clearExternal();
   }, [externalTorrent, clearExternal]);
   // Mobile has no review banner: promote queued share/deep-link
   // inputs straight into their flow.
@@ -2306,7 +2313,7 @@ export default function MobileApp() {
   useEffect(() => {
     if (!mediaDraft) return;
     setAddInitial(mediaDraft); setAddFile(null);
-    setTab("downloads"); setAddOpen(true); setMediaDraft(null);
+    setTab("home"); setAddOpen(true); setMediaDraft(null);
   }, [mediaDraft, setMediaDraft]);
   useEffect(() => {
     if (addDialog?.initialUrl) { setAddInitial(addDialog.initialUrl); setAddFile(null); setAddOpen(true); }
@@ -2410,7 +2417,7 @@ export default function MobileApp() {
         <div className="m-header-text">
           <p className="m-eyebrow">Getrix{IS_PLAY_SAFE ? " · Play" : ""}</p>
           <h1>{TITLES[tab]}</h1>
-          <p className="m-header-sub">{tab === "downloads" && activeCount > 0
+          <p className="m-header-sub">{tab === "home" && activeCount > 0
             ? `${activeCount} downloading now` : SUBTITLES[tab]}</p>
         </div>
         <div className="m-header-logo" aria-hidden="true"><LogoMark size={30} /></div>
@@ -2444,10 +2451,9 @@ export default function MobileApp() {
               onClick={dismissClipboard}><XIcon width={16} height={16} /></button>
           </div>
         )}
-        {tab === "downloads" && (
-          <DownloadsTab onOpen={setDetailId} onAdd={() => openAdd()} />
+        {tab === "home" && (
+          <HomeTab onOpen={setDetailId} onAdd={() => openAdd()} />
         )}
-        {tab === "history" && <HistoryTab onOpen={setDetailId} onAdd={() => openAdd()} />}
         {tab === "settings" && <SettingsTab />}
       </main>
 
