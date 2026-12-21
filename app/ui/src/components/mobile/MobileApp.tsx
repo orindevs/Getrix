@@ -1,10 +1,10 @@
 // Mobile layout: bottom nav + center FAB, bottom sheets, download cards.
 // Reuses the desktop store/transport — every action below calls the same
 // backend commands as the desktop UI (Wi-Fi-only via the ui_wifi_only UI
-// setting, battery/system status via the android_* Tauri commands). Where
-// a capability does not exist yet (MediaStore publish), the UI says so
-// instead of faking it (TODO markers).
+// setting, battery/system status and the SAF/MediaStore storage
+// destination via the android_* Tauri commands).
 import "../../styles/mobile.css";
+import "../../styles/mobile-density.css";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Toaster, toast } from "sonner";
@@ -15,9 +15,12 @@ import { errText, getTransport, isTauriRuntime } from "../../lib/transport";
 import type { MediaFormat, MediaProbeInfo, ThemePref, ViewDownload } from "../../lib/types";
 import { LogoMark } from "../Logo";
 import {
-  AlertIcon, CheckIcon, CopyIcon, DownloadIcon, DotsIcon, FilmIcon, LinkIcon,
+  AlertIcon, CalendarIcon, CheckIcon, ChevronRightIcon, CopyIcon, DownloadIcon,
+  DotsIcon, FilmIcon, FolderIcon, LayersIcon, LinkIcon, ListIcon,
   MagnetIcon, PauseIcon, PlayIcon, PlusIcon, SlidersIcon, TrashIcon, XIcon,
 } from "../icons";
+import { OrganizeView, type OrganizeSection } from "./Organize";
+import { MediaToolsPanel } from "./MediaToolsPanel";
 
 type Tab = "downloads" | "media" | "torrents" | "settings";
 type Filter = "all" | "active" | "paused" | "done" | "failed";
@@ -311,6 +314,9 @@ function DetailSheet({ id, onClose }: { id: string; onClose: () => void }) {
   const remove = useStore((s) => s.remove);
   const askConfirm = useStore((s) => s.askConfirm);
   const [seeds, setSeeds] = useState<number | null>(null);
+  const queues = useStore((s) => s.queues);
+  const categories = useStore((s) => s.categories);
+  const [assignBusy, setAssignBusy] = useState(false);
   const segments = useStore((s) => s.segments.filter((x) => x.download_id === id));
   const setSelected = useStore((s) => s.setSelected);
   const [tfiles, setTfiles] = useState<{index:number;path:string[];length:number;downloaded:number;priority:string}[]>([]);
@@ -358,6 +364,8 @@ function DetailSheet({ id, onClose }: { id: string; onClose: () => void }) {
     ["Saved to", d.save_path || "—"],
     ["Connections", d.source === "torrent" ? "—" : `${d.connections} segment${d.connections === 1 ? "" : "s"}`],
     ["Speed limit", d.speed_limit_bps > 0 ? formatSpeed(d.speed_limit_bps) : "Unlimited"],
+    ["Queue", queues.find((q) => q.id === d.queue_id)?.name ?? "—"],
+    ["Category", categories.find((c) => c.id === d.category_id)?.name ?? "None"],
   ];
   if (d.checksum_actual || d.checksum_expected) rows.push(["SHA-256", (d.checksum_actual ?? d.checksum_expected ?? "").slice(0, 16) + "…"]);
 
@@ -405,6 +413,45 @@ function DetailSheet({ id, onClose }: { id: string; onClose: () => void }) {
           ))}
         </div>
       )}
+      <div className="m-org-times">
+        <label className="m-field">
+          <span>Move to queue</span>
+          <select className="m-select" value={d.queue_id} disabled={assignBusy || isActive}
+            aria-label={`Queue for ${d.name}`}
+            onChange={(e) => {
+              const queueId = e.target.value;
+              if (queueId === d.queue_id) return;
+              setAssignBusy(true);
+              void getTransport().command("move_to_queue", { id: d.id, queue_id: queueId })
+                .then(() => toast.success("Moved to queue"))
+                .catch((err: unknown) => toast.error(errText(err)))
+                .finally(() => setAssignBusy(false));
+            }}>
+            {queues.length === 0 && <option value={d.queue_id}>Current queue</option>}
+            {queues.map((q) => <option key={q.id} value={q.id}>{q.name}</option>)}
+          </select>
+        </label>
+        <label className="m-field">
+          <span>Category</span>
+          <select className="m-select" value={d.category_id ?? ""} disabled={assignBusy}
+            aria-label={`Category for ${d.name}`}
+            onChange={(e) => {
+              const categoryId = e.target.value || null;
+              setAssignBusy(true);
+              void getTransport().command("download_set_category",
+                { id: d.id, category_id: categoryId })
+                .then(() => toast.success(categoryId ? "Category set" : "Category cleared"))
+                .catch((err: unknown) => toast.error(errText(err)))
+                .finally(() => setAssignBusy(false));
+            }}>
+            <option value="">None</option>
+            {categories.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+          </select>
+        </label>
+      </div>
+      {isActive
+        ? <p className="m-note">Pause this download before moving it to another queue.</p>
+        : <p className="m-note">Category changes label the download; the file itself isn't moved.</p>}
       {d.error && <p className="m-error" role="alert">{d.error.message}</p>}
       <div className="m-btn-row">
         {isActive && <button type="button" className="m-btn m-btn-primary" onClick={() => act(pause(d.id))}>Pause</button>}
@@ -440,15 +487,23 @@ function DetailSheet({ id, onClose }: { id: string; onClose: () => void }) {
   );
 }
 
-// Honest Android limit: no ffmpeg, so separate video+audio streams can't
-// be merged — presets pick the best single combined file instead, which
-// can be below the named resolution on sites that split streams.
-const MEDIA_PRESETS = [
-  { id: "best", label: "Best", hint: "Best combined file with audio (Android can't merge separate streams)" },
-  { id: "1080p", label: "1080p", hint: "Up to 1080p combined file; may be lower where streams are split" },
-  { id: "720p", label: "720p", hint: "Up to 720p combined file; may be lower where streams are split" },
-  { id: "audio", label: "Audio", hint: "Audio only" },
-] as const;
+// Bundled ffmpeg (arm64) merges separate video+audio streams, so
+// presets promise merged quality. Where ffmpeg is absent (x86_64
+// emulator builds) the probe response reports ffmpeg_available=false
+// and hints fall back to honest combined-file wording.
+function mediaPresets(ffmpeg: boolean) {
+  return ffmpeg ? [
+    { id: "best", label: "Best", hint: "Highest quality video with audio, merged" },
+    { id: "1080p", label: "1080p", hint: "Up to 1080p video with audio, merged" },
+    { id: "720p", label: "720p", hint: "Up to 720p video with audio, merged" },
+    { id: "audio", label: "Audio", hint: "Audio only" },
+  ] : [
+    { id: "best", label: "Best", hint: "Best combined file with audio (no merging on this device)" },
+    { id: "1080p", label: "1080p", hint: "Up to 1080p combined file; may be lower where streams are split" },
+    { id: "720p", label: "720p", hint: "Up to 720p combined file; may be lower where streams are split" },
+    { id: "audio", label: "Audio", hint: "Audio only" },
+  ];
+}
 const SUB_LANG_CAP = 40;
 const PLAYLIST_SHOW_CAP = 100;
 
@@ -484,6 +539,7 @@ function MediaForm({ initialUrl, onDone }: { initialUrl: string; onDone: () => v
   const [subsOn, setSubsOn] = useState(false);
   const [subLangs, setSubLangs] = useState<string[]>([]);
   const [entrySel, setEntrySel] = useState<boolean[]>([]);
+  const [ffmpegAvailable, setFfmpegAvailable] = useState(true);
 
   useEffect(() => { setUrl(initialUrl); setProbe(null); setFormatId(null); setError("");
     setSubsOn(false); setSubLangs([]); setEntrySel([]);
@@ -512,6 +568,7 @@ function MediaForm({ initialUrl, onDone }: { initialUrl: string; onDone: () => v
   const selectedEntries = entries.filter((e, i) => entrySel[i] && e.url);
   const subtitlePayload = () => ({
     write_subtitles: subsOn && subLangs.length > 0,
+    embed_subtitles: subsOn && subLangs.length > 0 && ffmpegAvailable,
     subtitle_langs: subsOn ? subLangs.slice(0, 32) : [],
   });
   const subsInvalid = subsOn && subLangs.length === 0;
@@ -523,13 +580,14 @@ function MediaForm({ initialUrl, onDone }: { initialUrl: string; onDone: () => v
     if (playBlocksUrl(target)) { setError(PLAY_YOUTUBE_MESSAGE); return; }
     setBusy("probe"); setError("");
     try {
-      const res = await getTransport().command<{ probe: MediaProbeInfo }>("media_probe", {
+      const res = await getTransport().command<{ probe: MediaProbeInfo; ffmpeg_available?: boolean }>("media_probe", {
         url: target, open_picker: true,
       });
       if (!res?.probe || !Array.isArray(res.probe.formats)) {
         throw new Error("The media probe returned no format information. Try again.");
       }
       setProbe(res.probe); saveThumb(target, res.probe.thumbnail);
+      if (typeof res.ffmpeg_available === "boolean") setFfmpegAvailable(res.ffmpeg_available);
       setFormatId(null); setSubsOn(false); setSubLangs([]);
       setEntrySel((res.probe.entries ?? []).map((e) => Boolean(e.url)));
     } catch (e) {
@@ -551,8 +609,6 @@ function MediaForm({ initialUrl, onDone }: { initialUrl: string; onDone: () => v
       await getTransport().command("media_download", {
         ...payload,
         embed_thumbnail: false, split_chapters: false,
-        // Sidecar subtitle files only — embedding needs ffmpeg, which
-        // Android doesn't have here.
         ...subtitlePayload(), mode: "delegate",
       });
       toast.success("Media download added");
@@ -609,7 +665,7 @@ function MediaForm({ initialUrl, onDone }: { initialUrl: string; onDone: () => v
       {blocked && <p className="m-error" role="alert">{PLAY_YOUTUBE_MESSAGE}</p>}
       <p className="m-label">Quality</p>
       <div className="m-quality-grid" role="radiogroup" aria-label="Quality preset">
-        {MEDIA_PRESETS.map((p) => (
+        {mediaPresets(ffmpegAvailable).map((p) => (
           <button key={p.id} type="button" role="radio" aria-checked={preset === p.id && !formatId}
             className={preset === p.id && !formatId ? "m-quality m-quality-on" : "m-quality"}
             onClick={() => { setPreset(p.id); setFormatId(null); }}>
@@ -647,7 +703,7 @@ function MediaForm({ initialUrl, onDone }: { initialUrl: string; onDone: () => v
           <div className="m-setting-row">
             <div>
               <p>Subtitles</p>
-              <p className="m-note">Saved as separate subtitle files next to the video — embedding needs ffmpeg, which Android doesn't have here.</p>
+              <p className="m-note">{ffmpegAvailable ? "Embedded into the video file, with sidecar copies next to it." : "Saved as separate subtitle files next to the video — embedding needs ffmpeg, which this device doesn't have."}</p>
             </div>
             <button type="button" className={subsOn ? "m-switch m-switch-on" : "m-switch"}
               role="switch" aria-checked={subsOn} aria-label="Download subtitles"
@@ -732,6 +788,14 @@ function AddSheet({ initialUrl, onClose, goTab }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [sequential, setSequential] = useState(false);
+  const queues = useStore((s) => s.queues);
+  const categories = useStore((s) => s.categories);
+  const [queueId, setQueueId] = useState("__default__");
+  const [categoryId, setCategoryId] = useState("__auto__");
+  const assignParams: Record<string, unknown> = {
+    ...(queueId === "__default__" ? {} : { queue_id: queueId }),
+    ...(categoryId === "__auto__" ? {} : { category_id: categoryId }),
+  };
   const expanded = useMemo(
     () => (kind === "link" ? expandPatterns(text) : { urls: [] as string[], error: null }),
     [kind, text],
@@ -750,7 +814,7 @@ function AddSheet({ initialUrl, onClose, goTab }: {
       if (kind === "torrent") {
         // Add-time only: the snapshot doesn't expose a torrent's current
         // sequential state, so there is no honest detail toggle yet.
-        const seq = sequential ? { torrent_sequential: true } : {};
+        const seq = { ...(sequential ? { torrent_sequential: true } : {}), ...assignParams };
         if (file) {
           if (file.size > 512 * 1024) throw new Error("Torrent files are limited to 512 KiB.");
           await getTransport().command("torrent_add_file", { metainfo_base64: await fileToBase64(file), ...seq });
@@ -770,10 +834,10 @@ function AddSheet({ initialUrl, onClose, goTab }: {
           throw new Error("Links must start with http:// or https://. Magnet links belong under Torrent.");
         }
         if (urls.length === 1) {
-          await addDownload({ url: urls[0] });
+          await addDownload({ url: urls[0], ...assignParams });
           toast.success("Download added");
         } else {
-          const result = await addBatch(urls, {});
+          const result = await addBatch(urls, assignParams);
           toast.success(`${result.added.length} of ${urls.length} downloads added`);
           if (result.failed.length > 0) {
             setError(`${result.failed.length} link(s) could not be added: ${result.failed[0]?.message ?? "unknown error"}`);
@@ -847,6 +911,31 @@ function AddSheet({ initialUrl, onClose, goTab }: {
               {file && <span className="m-note">{file.name} · {formatBytes(file.size)}</span>}
             </label>
           )}
+          <div className="m-org-times">
+            <label className="m-field">
+              <span>Queue</span>
+              <select className="m-select" value={queueId} disabled={busy}
+                aria-label="Queue for the new download"
+                onChange={(e) => setQueueId(e.target.value)}>
+                <option value="__default__">Default queue</option>
+                {queues.filter((q, i) => i > 0).map((q) => (
+                  <option key={q.id} value={q.id}>{q.name}</option>
+                ))}
+              </select>
+            </label>
+            <label className="m-field">
+              <span>Category</span>
+              <select className="m-select" value={categoryId} disabled={busy}
+                aria-label="Category for the new download"
+                onChange={(e) => setCategoryId(e.target.value)}>
+                <option value="__auto__">Auto by file type</option>
+                {categories.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+              </select>
+            </label>
+          </div>
+          {queues.length <= 1 && categories.length === 0 && (
+            <p className="m-note">Create queues and categories under Organize on the Downloads tab.</p>
+          )}
           {blocked && <p className="m-error" role="alert">{PLAY_YOUTUBE_MESSAGE}</p>}
           {error && !blocked && <p className="m-error" role="alert">{error}</p>}
           <button type="button" className="m-btn m-btn-primary m-btn-block"
@@ -863,13 +952,21 @@ function AddSheet({ initialUrl, onClose, goTab }: {
   );
 }
 
-function DownloadsTab({ onOpen, onAdd }: { onOpen: (id: string) => void; onAdd: () => void }) {
+function DownloadsTab({ onOpen, onAdd, onOrganize }: {
+  onOpen: (id: string) => void; onAdd: () => void;
+  onOrganize: (section: OrganizeSection) => void;
+}) {
   const downloads = useStore((s) => s.downloads);
   const ready = useStore((s) => s.ready);
   const snapshotUnavailable = useStore((s) => s.snapshotUnavailable || s.snapshotListenerFailed);
   const [filter, setFilter] = useState<Filter>("all");
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState<"newest" | "name" | "size" | "progress">("newest");
+  const queues = useStore((s) => s.queues);
+  const categories = useStore((s) => s.categories);
+  const rules = useStore((s) => s.rules);
+  const [queueFilter, setQueueFilter] = useState("__all__");
+  const [categoryFilter, setCategoryFilter] = useState("__all__");
   const counts = useMemo(() => ({
     all: downloads.length,
     active: downloads.filter((d) => ACTIVE.has(d.state)).length,
@@ -885,6 +982,9 @@ function DownloadsTab({ onOpen, onAdd }: { onOpen: (id: string) => void; onAdd: 
       : filter === "paused" ? d.state === "paused"
       : filter === "done" ? d.state === "completed"
       : d.state === "failed")
+      && (queueFilter === "__all__" || d.queue_id === queueFilter)
+      && (categoryFilter === "__all__"
+        || (categoryFilter === "__none__" ? d.category_id === null : d.category_id === categoryFilter))
       && (!q || d.name.toLowerCase().includes(q) || d.url.toLowerCase().includes(q)
           || (d.final_url ?? "").toLowerCase().includes(q)));
     const by: Record<typeof sort, (a: ViewDownload, b: ViewDownload) => number> = {
@@ -894,12 +994,28 @@ function DownloadsTab({ onOpen, onAdd }: { onOpen: (id: string) => void; onAdd: 
       progress: (a, b) => (b.progress ?? -1) - (a.progress ?? -1),
     };
     return [...rows].sort(by[sort]);
-  }, [downloads, filter, query, sort]);
+  }, [downloads, filter, query, sort, queueFilter, categoryFilter]);
   const chips: [Filter, string][] = [
     ["all", "All"], ["active", "Active"], ["paused", "Paused"], ["done", "Done"], ["failed", "Failed"],
   ];
+  const shortcuts: { section: OrganizeSection; label: string; count: number; Icon: typeof ListIcon }[] = [
+    { section: "queues", label: "Queues", count: queues.length, Icon: ListIcon },
+    { section: "schedule", label: "Schedule", count: -1, Icon: CalendarIcon },
+    { section: "categories", label: "Categories", count: categories.length, Icon: FolderIcon },
+    { section: "rules", label: "Rules", count: rules.length, Icon: LayersIcon },
+  ];
   return (
     <>
+      <div className="m-org-shortcuts" role="group" aria-label="Organize downloads">
+        {shortcuts.map(({ section, label, count, Icon }) => (
+          <button key={section} type="button" className="m-org-shortcut"
+            onClick={() => onOrganize(section)}>
+            <Icon width={20} height={20} />
+            {label}
+            <span className="m-note">{count >= 0 ? `${count} saved` : "start times"}</span>
+          </button>
+        ))}
+      </div>
       <div className="m-search-row">
         <input type="search" value={query} placeholder="Search name or link"
           aria-label="Search downloads by name or link" autoCapitalize="off" autoCorrect="off"
@@ -925,6 +1041,27 @@ function DownloadsTab({ onOpen, onAdd }: { onOpen: (id: string) => void; onAdd: 
           </button>
         ))}
       </div>
+      {(queues.length > 1 || categories.length > 0) && (
+        <div className="m-org-times">
+          <label className="m-field">
+            <span>Queue</span>
+            <select className="m-select" value={queueFilter} aria-label="Filter by queue"
+              onChange={(e) => setQueueFilter(e.target.value)}>
+              <option value="__all__">All queues</option>
+              {queues.map((q) => <option key={q.id} value={q.id}>{q.name}</option>)}
+            </select>
+          </label>
+          <label className="m-field">
+            <span>Category</span>
+            <select className="m-select" value={categoryFilter} aria-label="Filter by category"
+              onChange={(e) => setCategoryFilter(e.target.value)}>
+              <option value="__all__">All categories</option>
+              <option value="__none__">No category</option>
+              {categories.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+            </select>
+          </label>
+        </div>
+      )}
       {snapshotUnavailable && (
         <p className="m-banner" role="status">Download updates are unavailable right now; this list may be out of date.</p>
       )}
@@ -934,6 +1071,8 @@ function DownloadsTab({ onOpen, onAdd }: { onOpen: (id: string) => void; onAdd: 
         <div className="m-empty">
           <DownloadIcon width={28} height={28} />
           <p>{query.trim() ? `No downloads match “${query.trim()}”.`
+            : queueFilter !== "__all__" || categoryFilter !== "__all__"
+              ? "No downloads in this queue/category selection."
             : filter === "all" ? "No downloads yet." : `No ${filter} downloads.`}</p>
           <p className="m-note">Tap + to add a link, media page or torrent — or share one to Getrix from another app.</p>
           <button type="button" className="m-btn m-btn-primary" onClick={onAdd}>Add download</button>
@@ -1166,6 +1305,17 @@ type AndroidSystemStatus = {
   batteryOptimized?: boolean; notifications?: boolean;
 };
 
+/** android_storage_status: SAF picked folder vs MediaStore default. */
+type AndroidStorageStatus = {
+  available?: boolean;
+  mode?: "saf" | "mediastore";
+  name?: string | null;
+  uri?: string | null;
+  writable?: boolean;
+  defaultLabel?: string;
+  lastError?: string | null;
+};
+
 /** Same ids/labels/swatches as desktop SettingsView ACCENT_PRESETS
  *  (tokens.css); light variants keep swatch contrast on paper. */
 const ACCENT_PRESETS = [
@@ -1177,7 +1327,7 @@ const ACCENT_PRESETS = [
   { id: "teal", label: "Teal", swatch: "oklch(70% 0.12 190)", swatchLight: "oklch(48% 0.13 190)" },
 ] as const;
 
-function SettingsTab() {
+function SettingsTab({ onOrganize }: { onOrganize: (section: OrganizeSection) => void }) {
   const settings = useStore((s) => s.settings);
   const settingsStatus = useStore((s) => s.settingsStatus);
   const diskFree = useStore((s) => s.diskFreeBytes);
@@ -1190,10 +1340,20 @@ function SettingsTab() {
   const setAccent = useStore((s) => s.setAccent);
   const setOnboardingOpen = useStore((s) => s.setOnboardingOpen);
   const [savePath, setSavePath] = useState<string | null>(null);
+  const [proxyUrl, setProxyUrl] = useState<string | null>(null);
+  const [loginSite, setLoginSite] = useState("");
+  const [loginStatus, setLoginStatus] = useState<{
+    signed_in: boolean; hosts: string[]; cookie_count: number;
+  } | null>(null);
   // Wi-Fi-only lives in the ui_wifi_only UI setting (backend gate reads it
   // before starting downloads); null = not loaded / unavailable.
   const [wifiOnly, setWifiOnly] = useState<boolean | null>(null);
   const [sysStatus, setSysStatus] = useState<AndroidSystemStatus | null>(null);
+  const [category, setCategory] = useState<
+    "all" | "downloads" | "network" | "media" | "appearance" | "organize" | "about"
+  >("all");
+  const [storage, setStorage] = useState<AndroidStorageStatus | null>(null);
+  const [picking, setPicking] = useState(false);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -1204,8 +1364,86 @@ function SettingsTab() {
     invoke<AndroidSystemStatus>("android_system_status")
       .then((st) => { if (live && st && typeof st === "object") setSysStatus(st); })
       .catch(() => { if (live) setSysStatus(null); });
-    return () => { live = false; };
+    const refreshStorage = () => {
+      invoke<AndroidStorageStatus>("android_storage_status")
+        .then((st) => { if (live && st && typeof st === "object") setStorage(st); })
+        .catch(() => { if (live) setStorage(null); });
+    };
+    refreshStorage();
+    const refreshLogin = () => {
+      invoke<{ signed_in: boolean; hosts: string[]; cookie_count: number }>(
+        "android_login_status",
+      )
+        .then((st) => { if (live) setLoginStatus(st); })
+        .catch(() => { if (live) setLoginStatus(null); });
+    };
+    refreshLogin();
+    const refresh = () => { refreshStorage(); refreshLogin(); };
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      live = false;
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", refresh);
+    };
   }, []);
+
+  const pickFolder = async () => {
+    setPicking(true);
+    try {
+      const launched = await invoke<boolean>("android_pick_storage_folder");
+      if (!launched) {
+        toast.error("Folder picker isn't available right now");
+        setPicking(false);
+        return;
+      }
+      // The system picker runs outside the webview; poll the status
+      // until the persisted folder changes (or give up quietly — the
+      // focus listener above still refreshes on return).
+      const before = storage?.uri ?? null;
+      for (let i = 0; i < 240; i += 1) {
+        await new Promise((r) => window.setTimeout(r, 500));
+        const st = await invoke<AndroidStorageStatus>("android_storage_status")
+          .catch(() => null);
+        if (st && typeof st === "object") {
+          setStorage(st);
+          if ((st.uri ?? null) !== before) {
+            toast.success(`Downloads will save to ${st.name ?? "the selected folder"}`);
+            break;
+          }
+          if (st.lastError) break;
+        }
+      }
+    } catch (e) {
+      toast.error(errText(e));
+    } finally {
+      setPicking(false);
+    }
+  };
+
+  const clearFolder = async () => {
+    try {
+      const st = await invoke<AndroidStorageStatus>("android_clear_storage_folder");
+      if (st && typeof st === "object") setStorage(st);
+      toast.success("Downloads will save to Downloads/Getrix");
+    } catch (e) {
+      toast.error(errText(e));
+    }
+  };
+
+  const openLogin = (url: string) => {
+    void invoke("android_login_open", { url })
+      .then(() => toast.info("Sign in, then tap Save & done"))
+      .catch((e: unknown) => toast.error(errText(e)));
+  };
+  const clearLogin = () => {
+    void invoke("android_login_clear")
+      .then(() => {
+        setLoginStatus({ signed_in: false, hosts: [], cookie_count: 0 });
+        toast.success("Signed out — saved cookies deleted");
+      })
+      .catch((e: unknown) => toast.error(errText(e)));
+  };
 
   const toggleWifiOnly = () => {
     if (wifiOnly === null) return;
@@ -1257,9 +1495,23 @@ function SettingsTab() {
       : `Currently on ${sysStatus.wifi ? "Wi-Fi" : "mobile data"}${sysStatus.metered ? " (metered)" : ""}.`
     : "";
 
+  const categories = [
+    ["all", "All"], ["downloads", "Downloads"], ["network", "Network"],
+    ["media", "Media tools"], ["appearance", "Appearance"],
+    ["organize", "Organize"], ["about", "About"],
+  ] as const;
   return (
-    <>
-      <section className="m-panel">
+    <div className={`m-settings-grid m-settings-show-${category}`}>
+      <nav className="m-settings-cats" aria-label="Settings categories">
+        {categories.map(([id, label]) => (
+          <button key={id} type="button" aria-pressed={category === id}
+            className={category === id ? "m-settings-cat m-settings-cat-on" : "m-settings-cat"}
+            onClick={() => setCategory(id)}>
+            {label}
+          </button>
+        ))}
+      </nav>
+      <section className="m-panel" data-category="downloads">
         <h2 className="m-panel-title">Storage</h2>
         {settingsStatus === "unavailable" ? (
           <p className="m-note" role="status">Settings are unavailable right now.</p>
@@ -1286,16 +1538,48 @@ function SettingsTab() {
             </label>
             <p className="m-note">
               {diskFree !== null ? `${formatBytes(diskFree)} free on this storage. ` : ""}
-              {/* TODO(android): SAF folder picker + MediaStore.Downloads publish
-                  live in the Kotlin layer; until then this is the raw path. */}
-              A system folder picker arrives with the Android storage layer.
+              Downloads finish in the app folder above, then a copy is
+              saved to the destination below so other apps can open it.
+              Videos and audio also appear in your gallery and music apps.
             </p>
+            <div className="m-setting-row">
+              <div>
+                <p>Save completed downloads to</p>
+                <p className="m-note">
+                  {!storage || storage.available === false
+                    ? "Unavailable in this build."
+                    : storage.mode === "saf"
+                      ? storage.writable
+                        ? `${storage.name ?? "Selected folder"} (picked folder)`
+                        : `${storage.name ?? "Selected folder"} is no longer writable — ` +
+                          "completed downloads fall back to Downloads/Getrix. Pick it again to restore access."
+                      : "Downloads/Getrix"}
+                </p>
+                {storage?.lastError ? (
+                  <p className="m-note" role="status">{storage.lastError}</p>
+                ) : null}
+              </div>
+            </div>
+            <div className="m-btn-row">
+              <button type="button" className="m-btn m-btn-small"
+                disabled={!isTauriRuntime() || picking || storage?.available === false}
+                onClick={() => void pickFolder()}>
+                {picking ? "Picking…" : storage?.mode === "saf" ? "Change folder" : "Choose folder"}
+              </button>
+              {storage?.mode === "saf" ? (
+                <button type="button" className="m-btn m-btn-small"
+                  disabled={!isTauriRuntime() || picking}
+                  onClick={() => void clearFolder()}>
+                  Use Downloads/Getrix
+                </button>
+              ) : null}
+            </div>
           </>
         )}
       </section>
 
-      <section className="m-panel">
-        <h2 className="m-panel-title">Network</h2>
+      <section className="m-panel" data-category="network">
+        <h2 className="m-panel-title">Network &amp; speed</h2>
         {switchRow(
           "Wi-Fi only",
           wifiOnly === null
@@ -1324,7 +1608,77 @@ function SettingsTab() {
         )}
       </section>
 
-      <section className="m-panel">
+      <section className="m-panel" data-category="network">
+        <h2 className="m-panel-title">Proxy</h2>
+        <label className="m-field">
+          <span>Proxy address</span>
+          <span className="m-input-row">
+            <input value={proxyUrl ?? settings?.proxy_url ?? ""} autoCapitalize="off" autoCorrect="off"
+              inputMode="url" placeholder="socks5://127.0.0.1:1080"
+              onChange={(e) => setProxyUrl(e.target.value)} />
+            <button type="button" className="m-btn m-btn-small"
+              disabled={!settings || proxyUrl === null || proxyUrl.trim() === (settings?.proxy_url ?? "")}
+              onClick={() => {
+                if (proxyUrl !== null) {
+                  save({ proxy_url: proxyUrl.trim() });
+                  setProxyUrl(null);
+                }
+              }}>
+              Save
+            </button>
+          </span>
+        </label>
+        <p className="m-note">
+          Applies to direct downloads and media (yt-dlp) right away, and to
+          torrents when the torrent engine restarts. Torrents need a
+          socks5:// or socks5h:// proxy — with an http proxy they are
+          blocked rather than connecting directly. Leave empty for no proxy.
+        </p>
+        {settings?.proxy_url ? (
+          <button type="button" className="m-btn"
+            onClick={() => { save({ proxy_url: "" }); setProxyUrl(null); }}>
+            Turn proxy off
+          </button>
+        ) : null}
+      </section>
+
+      <section className="m-panel" data-category="media">
+        <h2 className="m-panel-title">Sign-in for downloads</h2>
+        <p className="m-note">
+          {loginStatus?.signed_in
+            ? `Signed in for ${loginStatus.hosts.join(", ") || "saved sites"} (${loginStatus.cookie_count} cookies). Media downloads use this session automatically.`
+            : "Sign in inside Getrix so age-restricted, members-only or bot-checked media can download. Cookies stay in app-private storage on this phone."}
+        </p>
+        {!IS_PLAY_SAFE && (
+          <button type="button" className="m-btn" disabled={!isTauriRuntime()}
+            onClick={() => openLogin("https://www.youtube.com/")}>
+            Sign in to YouTube
+          </button>
+        )}
+        <label className="m-field">
+          <span>Other site</span>
+          <span className="m-input-row">
+            <input value={loginSite} autoCapitalize="off" autoCorrect="off"
+              inputMode="url" placeholder="https://example.com/login"
+              onChange={(e) => setLoginSite(e.target.value)} />
+            <button type="button" className="m-btn m-btn-small"
+              disabled={!isTauriRuntime() || !loginSite.trim()}
+              onClick={() => {
+                const raw = loginSite.trim();
+                openLogin(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`);
+              }}>
+              Sign in
+            </button>
+          </span>
+        </label>
+        {loginStatus?.signed_in && (
+          <button type="button" className="m-btn" onClick={clearLogin}>
+            Sign out and delete cookies
+          </button>
+        )}
+      </section>
+
+      <section className="m-panel" data-category="network">
         <h2 className="m-panel-title">Torrents</h2>
         {switchRow(
           "DHT peer discovery",
@@ -1334,7 +1688,7 @@ function SettingsTab() {
         )}
       </section>
 
-      <section className="m-panel">
+      <section className="m-panel" data-category="downloads">
         <h2 className="m-panel-title">Background downloads</h2>
         <p className="m-note">
           {sysStatus?.batteryOptimized
@@ -1356,8 +1710,10 @@ function SettingsTab() {
         )}
       </section>
 
-      <section className="m-panel">
-        <h2 className="m-panel-title">App</h2>
+      <MediaToolsPanel />
+
+      <section className="m-panel" data-category="appearance">
+        <h2 className="m-panel-title">Appearance &amp; alerts</h2>
         {switchRow(
           "Notifications",
           "Tell me when downloads finish or fail.",
@@ -1393,7 +1749,28 @@ function SettingsTab() {
         </button>
       </section>
 
-      <section className="m-panel m-about">
+      <section className="m-panel" data-category="organize">
+        <h2 className="m-panel-title">Organize</h2>
+        <p className="m-note">Named queues with their own limits, weekly start times, category folders and routing rules.</p>
+        <div className="m-btn-row">
+          <button type="button" className="m-btn" onClick={() => onOrganize("queues")}>
+            <ListIcon width={16} height={16} /> Queues
+          </button>
+          <button type="button" className="m-btn" onClick={() => onOrganize("schedule")}>
+            <CalendarIcon width={16} height={16} /> Schedule
+          </button>
+        </div>
+        <div className="m-btn-row">
+          <button type="button" className="m-btn" onClick={() => onOrganize("categories")}>
+            <FolderIcon width={16} height={16} /> Categories
+          </button>
+          <button type="button" className="m-btn" onClick={() => onOrganize("rules")}>
+            <LayersIcon width={16} height={16} /> Rules
+          </button>
+        </div>
+      </section>
+
+      <section className="m-panel m-about" data-category="about">
         <LogoMark size={34} />
         <p className="m-about-name">Getrix</p>
         <p className="m-note">
@@ -1401,7 +1778,7 @@ function SettingsTab() {
         </p>
         <p className="m-note">Copyright 2026 Developed and Designed by Orin Developers</p>
       </section>
-    </>
+    </div>
   );
 }
 
@@ -1427,57 +1804,110 @@ function OnboardingSteps({ step, setStep, close, savePath }: {
 }) {
   const ref = useModalLayer<HTMLDivElement>(close);
   const titleId = useId();
+  const touchX = useRef<number | null>(null);
   // Announce each step to assistive tech by moving focus to its heading.
   useEffect(() => {
     ref.current?.querySelector<HTMLElement>("[data-modal-heading]")?.focus();
   }, [step, ref]);
   const steps = [
     {
+      Icon: DownloadIcon,
       title: "Welcome to Getrix",
       body: "Fast, resumable downloads for direct links, media pages and torrents — all on this device, no account.",
     },
     {
+      Icon: LinkIcon,
       title: "Share to Getrix",
       body: "In your browser or video app, tap Share and choose Getrix. The link lands here ready to download — pick a format and go.",
     },
     {
+      Icon: FolderIcon,
       title: "Where files land",
       body: savePath
         ? `Downloads are saved to ${savePath}. You can change the folder any time in Settings → Storage.`
         : "Downloads are saved to the folder shown in Settings → Storage, where you can also see how much space is free.",
     },
     {
+      Icon: MagnetIcon,
       title: "Torrents and your IP",
       body: "Torrents connect directly to other people: peers and trackers can see your IP address while a torrent runs. Direct and media downloads only talk to the site you're downloading from.",
     },
     {
+      Icon: CheckIcon,
       title: "Downloads keep going",
       body: "Active downloads show in a notification with pause and resume, so you can leave the app while files finish. Android may ask permission to show notifications when your first download starts — if you decline, downloads still run and progress stays in the app.",
     },
   ];
   const last = step === steps.length - 1;
+  const current = steps[step] ?? steps[0]!;
+  const go = useCallback((n: number) => {
+    setStep(Math.min(steps.length - 1, Math.max(0, n)));
+  }, [setStep, steps.length]);
+  const next = useCallback(() => { if (last) close(); else go(step + 1); }, [last, close, go, step]);
+  // Arrow keys mirror swipe; Escape/Tab stay with the modal layer.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "ArrowRight") next();
+      else if (e.key === "ArrowLeft") go(step - 1);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [next, go, step]);
   return (
     <div ref={ref} className="m-onboard" role="dialog" aria-modal="true" aria-labelledby={titleId}>
-      <LogoMark size={56} />
-      <h2 id={titleId} tabIndex={-1} data-modal-heading>{steps[step]?.title}</h2>
-      <p>{steps[step]?.body}</p>
-      {IS_PLAY_SAFE && step === 1 && (
-        <p className="m-note">Note: YouTube links can't be downloaded in the Google Play version.</p>
-      )}
-      <p className="m-note" aria-live="polite">Step {step + 1} of {steps.length}</p>
-      <div className="m-onboard-dots" aria-hidden="true">
-        {steps.map((_, i) => <span key={i} className={i === step ? "m-dot m-dot-on" : "m-dot"} />)}
+      <div className="m-onboard-top">
+        <LogoMark size={26} />
+        <div className="m-onboard-progress" role="progressbar"
+          aria-valuemin={1} aria-valuemax={steps.length} aria-valuenow={step + 1}
+          aria-label={`Step ${step + 1} of ${steps.length}`}>
+          <div className="m-onboard-progress-fill"
+            style={{ width: `${((step + 1) / steps.length) * 100}%` }} />
+        </div>
+        {!last && (
+          <button type="button" className="m-onboard-skip" onClick={close}>Skip</button>
+        )}
       </div>
-      <button type="button" className="m-btn m-btn-primary m-btn-block"
-        onClick={() => (last ? close() : setStep(step + 1))}>
-        {last ? "Start downloading" : "Next"}
-      </button>
-      {step > 0 && (
-        <button type="button" className="m-btn m-btn-ghost" onClick={() => setStep(step - 1)}>Back</button>
-      )}
-      {!last && (
-        <button type="button" className="m-btn m-btn-ghost" onClick={close}>Skip</button>
-      )}
+      <div key={step} className="m-onboard-card"
+        onTouchStart={(e) => { touchX.current = e.touches[0]?.clientX ?? null; }}
+        onTouchEnd={(e) => {
+          const startX = touchX.current;
+          touchX.current = null;
+          const endX = e.changedTouches[0]?.clientX;
+          if (startX === null || endX === undefined) return;
+          if (startX - endX > 48) next();
+          else if (endX - startX > 48) go(step - 1);
+        }}>
+        <div className="m-onboard-icon" aria-hidden="true">
+          <current.Icon width={28} height={28} />
+        </div>
+        <p className="m-onboard-count">Step {step + 1} of {steps.length}</p>
+        <h2 id={titleId} tabIndex={-1} data-modal-heading>{current.title}</h2>
+        <p>{current.body}</p>
+        {IS_PLAY_SAFE && step === 1 && (
+          <p className="m-note">Note: YouTube links can't be downloaded in the Google Play version.</p>
+        )}
+      </div>
+      <div className="m-onboard-foot">
+        <div className="m-onboard-dots">
+          {steps.map((s, i) => (
+            <button key={s.title} type="button" onClick={() => go(i)}
+              aria-label={`Go to step ${i + 1}: ${s.title}`}
+              aria-current={i === step ? "step" : undefined}>
+              <span className={i === step ? "m-dot m-dot-on" : "m-dot"} aria-hidden="true" />
+            </button>
+          ))}
+        </div>
+        <div className="m-onboard-actions">
+          {step > 0 && (
+            <button type="button" className="m-btn m-btn-ghost" onClick={() => go(step - 1)}>
+              Back
+            </button>
+          )}
+          <button type="button" className="m-btn m-btn-primary m-btn-block" onClick={next}>
+            {last ? "Start downloading" : "Next"}
+          </button>
+        </div>
+      </div>
     </div>
   );
 }
@@ -1525,6 +1955,9 @@ export default function MobileApp() {
   const activeCount = useStore((s) => s.downloads.filter((d) => ACTIVE.has(d.state)).length);
 
   const [tab, setTab] = useState<Tab>("downloads");
+  // Organize (queues/schedule/categories/rules) overlays the current tab
+  // instead of taking a fifth footer slot; Back returns to that tab.
+  const [organize, setOrganize] = useState<OrganizeSection | null>(null);
   const [addOpen, setAddOpen] = useState(false);
   const [addInitial, setAddInitial] = useState("");
   const [detailId, setDetailId] = useState<string | null>(null);
@@ -1604,7 +2037,7 @@ export default function MobileApp() {
   // entry per open layer (onboarding > confirm > add/detail). Closing via
   // UI consumes its entry silently; Back (popstate) closes topmost-first.
   const layerDepth = (onboardingOpen ? 1 : 0) + (confirm ? 1 : 0)
-    + (addOpen ? 1 : 0) + (detailId ? 1 : 0);
+    + (addOpen ? 1 : 0) + (detailId ? 1 : 0) + (organize ? 1 : 0);
   const depthRef = useRef(0);
   const suppressPopRef = useRef(0);
   const closeTopRef = useRef<() => void>(() => undefined);
@@ -1613,6 +2046,7 @@ export default function MobileApp() {
     else if (confirm) askConfirm(null);
     else if (addOpen) { setAddOpen(false); closeAdd(); }
     else if (detailId) setDetailId(null);
+    else if (organize) setOrganize(null);
   };
   useEffect(() => {
     const prev = depthRef.current;
@@ -1650,10 +2084,18 @@ export default function MobileApp() {
         </div>
       )}
       <header className="m-header">
+        {organize && (
+          <button type="button" className="m-icon-btn" aria-label="Back"
+            onClick={() => setOrganize(null)}>
+            <ChevronRightIcon width={22} height={22} style={{ transform: "rotate(180deg)" }} />
+          </button>
+        )}
         <div className="m-header-text">
           <p className="m-eyebrow">Getrix{IS_PLAY_SAFE ? " · Play" : ""}</p>
-          <h1>{TITLES[tab]}</h1>
-          <p className="m-header-sub">{activeCount > 0 ? `${activeCount} downloading now` : SUBTITLES[tab]}</p>
+          <h1>{organize ? "Organize" : TITLES[tab]}</h1>
+          <p className="m-header-sub">{organize
+            ? "Queues, schedule, categories and rules"
+            : activeCount > 0 ? `${activeCount} downloading now` : SUBTITLES[tab]}</p>
         </div>
         <div className="m-header-logo" aria-hidden="true"><LogoMark size={30} /></div>
       </header>
@@ -1686,16 +2128,25 @@ export default function MobileApp() {
               onClick={dismissClipboard}><XIcon width={16} height={16} /></button>
           </div>
         )}
-        {tab === "downloads" && <DownloadsTab onOpen={setDetailId} onAdd={() => openAdd()} />}
-        {tab === "media" && <MediaTab />}
-        {tab === "torrents" && <TorrentsTab onOpen={setDetailId} />}
-        {tab === "settings" && <SettingsTab />}
+        {organize ? (
+          <OrganizeView key={organize} initialSection={organize} />
+        ) : (
+          <>
+            {tab === "downloads" && (
+              <DownloadsTab onOpen={setDetailId} onAdd={() => openAdd()}
+                onOrganize={setOrganize} />
+            )}
+            {tab === "media" && <MediaTab />}
+            {tab === "torrents" && <TorrentsTab onOpen={setDetailId} />}
+            {tab === "settings" && <SettingsTab onOrganize={setOrganize} />}
+          </>
+        )}
       </main>
 
       <nav className="m-nav" aria-label="Main">
         {NAV.slice(0, 2).map(({ tab: t, label, Icon }) => (
-          <button key={t} type="button" aria-current={tab === t ? "page" : undefined}
-            className={tab === t ? "m-nav-btn m-nav-on" : "m-nav-btn"} onClick={() => setTab(t)}>
+          <button key={t} type="button" aria-current={tab === t && !organize ? "page" : undefined}
+            className={tab === t && !organize ? "m-nav-btn m-nav-on" : "m-nav-btn"} onClick={() => { setOrganize(null); setTab(t); }}>
             <Icon width={20} height={20} /><span>{label}</span>
           </button>
         ))}
@@ -1703,8 +2154,8 @@ export default function MobileApp() {
           <PlusIcon width={28} height={28} />
         </button>
         {NAV.slice(2).map(({ tab: t, label, Icon }) => (
-          <button key={t} type="button" aria-current={tab === t ? "page" : undefined}
-            className={tab === t ? "m-nav-btn m-nav-on" : "m-nav-btn"} onClick={() => setTab(t)}>
+          <button key={t} type="button" aria-current={tab === t && !organize ? "page" : undefined}
+            className={tab === t && !organize ? "m-nav-btn m-nav-on" : "m-nav-btn"} onClick={() => { setOrganize(null); setTab(t); }}>
             <Icon width={20} height={20} /><span>{label}</span>
           </button>
         ))}

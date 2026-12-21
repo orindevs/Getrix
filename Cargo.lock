@@ -792,6 +792,7 @@ name = "dm-torrent"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "dm-core",
  "fs_at",
  "leaky-bucket",
  "librqbit",

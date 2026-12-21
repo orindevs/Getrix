@@ -59,7 +59,8 @@ impl Progress {
 }
 
 /// Download options (docs/02 §5 defaults: 4 connections, cap 32).
-#[derive(Debug, Clone)]
+/// Manual Debug below: headers/proxy may carry credentials.
+#[derive(Clone)]
 pub struct DownloadOptions {
     /// Parallel connections (1..=32).
     pub connections: usize,
@@ -93,6 +94,30 @@ pub struct DownloadOptions {
     /// the probe and every range request. Range/If-Range are managed by
     /// the engine and always win over same-named entries here.
     pub headers: Vec<(String, String)>,
+    /// Proxy URL (`http(s)://` / `socks5(h)://`, credentials allowed)
+    /// applied to the probe and every range request. `None` = direct.
+    /// An invalid value fails the download; it never falls back to a
+    /// direct connection (that would leak the user's real IP).
+    pub proxy: Option<String>,
+}
+
+impl std::fmt::Debug for DownloadOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DownloadOptions")
+            .field("connections", &self.connections)
+            .field("dest_dir", &self.dest_dir)
+            .field("filename", &self.filename)
+            .field("headers", &format!("[{} redacted]", self.headers.len()))
+            .field(
+                "proxy",
+                &self.proxy.as_deref().map(|p| {
+                    dm_core::proxy::parse_proxy_url(p)
+                        .map(|v| v.redacted())
+                        .unwrap_or_else(|_| "[invalid proxy]".into())
+                }),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for DownloadOptions {
@@ -111,6 +136,7 @@ impl Default for DownloadOptions {
             max_retries: 5,
             stall_timeout: Duration::from_secs(15),
             headers: Vec::new(),
+            proxy: None,
         }
     }
 }

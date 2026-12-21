@@ -38,6 +38,9 @@ pub mod safe_storage_android;
 pub mod safe_storage_windows;
 pub mod security;
 pub mod selection;
+/// Play-before-download helpers: media classification, subtitle
+/// pairing and HTTP range parsing for the stream endpoint.
+pub mod streaming;
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, path::PathBuf};
 #[derive(Debug, thiserror::Error, Serialize, Clone, PartialEq, Eq)]

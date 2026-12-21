@@ -45,29 +45,46 @@ object AndroidSystem {
         GetrixDownloadService.stop(context)
     }
 
-    /** Completion notification; tap opens the downloaded file. */
+    /**
+     * Completion notification; tap opens the downloaded file. [path] is
+     * the published content:// URI (SAF/MediaStore) when publish
+     * succeeded, else the app-private file path (FileProvider).
+     */
     @JvmStatic
     fun notifyComplete(context: Context, title: String, path: String) {
         ensureChannel(context, CHANNEL_DONE, "Completed downloads")
-        val file = path.takeIf { it.isNotEmpty() }?.let { File(it) }
-        val openIntent = if (file != null && file.isFile) {
-            val uri = runCatching {
-                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-            }.getOrNull()
-            if (uri != null) {
-                val ext = file.extension.lowercase()
-                val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+        val published = path.takeIf { it.startsWith("content://") }
+            ?.let { runCatching { Uri.parse(it) }.getOrNull() }
+        val file = path.takeIf { it.isNotEmpty() && published == null }?.let { File(it) }
+        val openIntent = when {
+            published != null -> {
+                val mime = runCatching { context.contentResolver.getType(published) }
+                    .getOrNull() ?: "*/*"
                 Intent(Intent.ACTION_VIEW)
-                    .setDataAndType(uri, mime)
+                    .setDataAndType(published, mime)
                     .addFlags(
                         Intent.FLAG_GRANT_READ_URI_PERMISSION or
                             Intent.FLAG_ACTIVITY_NEW_TASK,
                     )
-            } else {
-                openAppIntent(context)
             }
-        } else {
-            openAppIntent(context)
+            file != null && file.isFile -> {
+                val uri = runCatching {
+                    FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                }.getOrNull()
+                if (uri != null) {
+                    val ext = file.extension.lowercase()
+                    val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+                    Intent(Intent.ACTION_VIEW)
+                        .setDataAndType(uri, mime)
+                        .addFlags(
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                Intent.FLAG_ACTIVITY_NEW_TASK,
+                        )
+                } else {
+                    openAppIntent(context)
+                }
+            }
+            else -> openAppIntent(context)
         }
         val pending = PendingIntent.getActivity(
             context,

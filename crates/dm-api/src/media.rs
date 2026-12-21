@@ -9,6 +9,18 @@
 //! probes only, for the format picker.
 
 use dm_core::DmError;
+
+/// Global defaults applied to media probe/download when the request
+/// does not specify its own: the configured proxy (Settings) and
+/// the Android in-app-login cookies file (`--cookies`). Explicit
+/// per-request `proxy` / cookie fields always win.
+#[derive(Debug, Clone, Default)]
+pub struct MediaDefaults {
+    /// Validated proxy URL, when configured.
+    pub proxy: Option<String>,
+    /// App-private Netscape cookies file from in-app login.
+    pub cookies_file: Option<std::path::PathBuf>,
+}
 #[cfg(feature = "media-ytdlp")]
 use serde_json::json;
 use serde_json::Value;
@@ -256,7 +268,7 @@ mod inner {
         p.get(key).and_then(Value::as_str).map(str::to_owned)
     }
 
-    fn cookies_from(p: &Value) -> CookiesMode {
+    fn cookies_from(p: &Value, defaults: &MediaDefaults) -> CookiesMode {
         if let Some(header) = opt_str(p, "cookie_header") {
             return CookiesMode::Header(header);
         }
@@ -267,7 +279,16 @@ mod inner {
             let browser = opt_str(p, "browser").unwrap_or_else(|| "chrome".into());
             return CookiesMode::Browser(browser);
         }
+        // In-app login session (Android WebView export): the whole
+        // point is that probe/download just use it.
+        if let Some(file) = &defaults.cookies_file {
+            return CookiesMode::File(file.clone());
+        }
         CookiesMode::None
+    }
+
+    fn proxy_from(p: &Value, defaults: &MediaDefaults) -> Option<String> {
+        opt_str(p, "proxy").or_else(|| defaults.proxy.clone())
     }
 
     fn output_dir(p: &Value) -> PathBuf {
@@ -314,10 +335,27 @@ mod inner {
         }
     }
 
-    fn build_spec(p: &Value, url: &str, selector: &str) -> JobSpec {
+    /// ffmpeg for yt-dlp `--ffmpeg-location`: the bundled LGPL
+    /// `libffmpeg.so` on Android (both flavors; `None` on x86_64 /
+    /// when the build script was skipped, keeping the honest
+    /// no-ffmpeg downgrade), managed/system ffmpeg on desktop.
+    fn resolve_ffmpeg() -> Option<PathBuf> {
+        #[cfg(target_os = "android")]
+        {
+            dm_media::android::ffmpeg_location()
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            media_manager()
+                .components
+                .resolve_binary(ComponentKind::Ffmpeg)
+        }
+    }
+
+    fn build_spec(p: &Value, url: &str, selector: &str, defaults: &MediaDefaults) -> JobSpec {
         let mgr = media_manager();
         let mut spec = JobSpec::new(url, selector, output_dir(p));
-        spec.cookies = cookies_from(p);
+        spec.cookies = cookies_from(p, defaults);
         // Extension "Send cookies" consent: download with the user's
         // own signed-in browser session (local yt-dlp read) so a
         // probe that passed via the cookie fallback also downloads.
@@ -326,9 +364,9 @@ mod inner {
                 spec.cookies = CookiesMode::Browser(browser);
             }
         }
-        spec.proxy = opt_str(p, "proxy");
+        spec.proxy = proxy_from(p, defaults);
         spec.js_runtime = resolve_js_runtime();
-        spec.ffmpeg_location = mgr.components.resolve_binary(ComponentKind::Ffmpeg);
+        spec.ffmpeg_location = resolve_ffmpeg();
         if let Some(preset) = opt_str(p, "preset") {
             spec.audio_format = preset_audio_format(&preset).map(str::to_owned);
         }
@@ -432,13 +470,14 @@ mod inner {
         p: &Value,
         url: &str,
         selector: &str,
+        defaults: &MediaDefaults,
     ) -> Option<Result<String, DmError>> {
         let mgr = media_manager();
         let binary = mgr.components.resolve_binary(ComponentKind::YtDlp)?;
         let opts = ProbeOptions {
-            cookies: cookies_from(p),
+            cookies: cookies_from(p, defaults),
             fallback_browser: opt_str(p, "browser_cookies"),
-            proxy: opt_str(p, "proxy"),
+            proxy: proxy_from(p, defaults),
             js_runtime: resolve_js_runtime(),
             flat_playlist: false,
             ..ProbeOptions::default()
@@ -490,7 +529,7 @@ mod inner {
         if chosen.is_empty() {
             return None;
         }
-        let spec = build_spec(p, url, selector);
+        let spec = build_spec(p, url, selector, defaults);
         if spec.audio_format.is_some() && chosen.len() == 1 {
             return None;
         }
@@ -529,7 +568,7 @@ mod inner {
     }
 
     /// Handle one media/components command.
-    pub fn dispatch_media(cmd: &str, p: &Value) -> Result<Value, DmError> {
+    pub fn dispatch_media(cmd: &str, p: &Value, defaults: &MediaDefaults) -> Result<Value, DmError> {
         let mgr = media_manager();
         // A07 (desktop surface): validate the dangerous string fields
         // even for desktop callers. Extension callers never reach
@@ -603,6 +642,8 @@ mod inner {
                         let opts = ProbeOptions {
                             timeout: Duration::from_secs(10),
                             flat_playlist: true,
+                            cookies: cookies_from(p, defaults),
+                            proxy: proxy_from(p, defaults),
                             js_runtime: resolve_js_runtime(),
                             ..ProbeOptions::default()
                         };
@@ -635,9 +676,9 @@ mod inner {
                     .unwrap_or(false);
                 let binary = resolve_ytdlp()?;
                 let opts = ProbeOptions {
-                    cookies: cookies_from(p),
+                    cookies: cookies_from(p, defaults),
                     fallback_browser: opt_str(p, "browser_cookies"),
-                    proxy: opt_str(p, "proxy"),
+                    proxy: proxy_from(p, defaults),
                     js_runtime: resolve_js_runtime(),
                     flat_playlist: p
                         .get("flat_playlist")
@@ -657,11 +698,11 @@ mod inner {
                 // labels must say so; the probe carries
                 // best_combined_height + per-format video_only
                 // warnings for the exact-format picker.
-                let ffmpeg_available = !cfg!(target_os = "android")
-                    || mgr
-                        .components
-                        .resolve_binary(ComponentKind::Ffmpeg)
-                        .is_some();
+                // Desktop yt-dlp may still find a system ffmpeg on
+                // PATH even when resolve_ffmpeg is None; Android
+                // availability is exactly the bundled binary.
+                let ffmpeg_available =
+                    !cfg!(target_os = "android") || resolve_ffmpeg().is_some();
                 let mut resp = json!({
                     "probe": probe_value,
                     "preset": preset,
@@ -676,15 +717,15 @@ mod inner {
                 if let Some(selector) = preset.as_deref().and_then(preset_selector) {
                     let accelerated = opt_str(p, "mode").as_deref() == Some("accelerated");
                     let started = if accelerated {
-                        match try_start_accelerated(p, &url, selector) {
+                        match try_start_accelerated(p, &url, selector, defaults) {
                             Some(res) => res,
                             None => {
-                                let spec = build_spec(p, &url, selector);
+                                let spec = build_spec(p, &url, selector, defaults);
                                 mgr.start_download(&binary, spec).map_err(map_err)
                             }
                         }
                     } else {
-                        let spec = build_spec(p, &url, selector);
+                        let spec = build_spec(p, &url, selector, defaults);
                         mgr.start_download(&binary, spec).map_err(map_err)
                     };
                     match started {
@@ -718,15 +759,15 @@ mod inner {
                 let binary = resolve_ytdlp()?;
                 let accelerated = opt_str(p, "mode").as_deref() == Some("accelerated");
                 let job_id = if accelerated {
-                    match try_start_accelerated(p, &url, &selector) {
+                    match try_start_accelerated(p, &url, &selector, defaults) {
                         Some(res) => res?,
                         None => {
-                            let spec = build_spec(p, &url, &selector);
+                            let spec = build_spec(p, &url, &selector, defaults);
                             mgr.start_download(&binary, spec).map_err(map_err)?
                         }
                     }
                 } else {
-                    let spec = build_spec(p, &url, &selector);
+                    let spec = build_spec(p, &url, &selector, defaults);
                     mgr.start_download(&binary, spec).map_err(map_err)?
                 };
                 let snap = mgr.snapshot(&job_id).map_err(map_err)?;
@@ -835,17 +876,60 @@ mod inner {
             )),
         }
     }
+
+    #[cfg(test)]
+    mod defaults_tests {
+        use super::*;
+
+        fn defaults() -> MediaDefaults {
+            MediaDefaults {
+                proxy: Some("socks5://127.0.0.1:1080".into()),
+                cookies_file: Some(PathBuf::from("/data/login-cookies/cookies.txt")),
+            }
+        }
+
+        #[test]
+        fn defaults_apply_and_explicit_fields_win() {
+            let d = defaults();
+            let empty = json!({});
+            assert_eq!(proxy_from(&empty, &d).as_deref(), Some("socks5://127.0.0.1:1080"));
+            assert_eq!(
+                cookies_from(&empty, &d),
+                CookiesMode::File(PathBuf::from("/data/login-cookies/cookies.txt"))
+            );
+            let spec = build_spec(&empty, "https://example.com/v", "best", &d);
+            assert_eq!(spec.proxy.as_deref(), Some("socks5://127.0.0.1:1080"));
+            assert_eq!(
+                spec.cookies.args(),
+                vec!["--cookies".to_string(), "/data/login-cookies/cookies.txt".to_string()]
+            );
+            let explicit =
+                json!({"proxy": "http://127.0.0.1:8080", "cookies_file": "/tmp/other.txt"});
+            assert_eq!(proxy_from(&explicit, &d).as_deref(), Some("http://127.0.0.1:8080"));
+            assert_eq!(
+                cookies_from(&explicit, &d),
+                CookiesMode::File(PathBuf::from("/tmp/other.txt"))
+            );
+            let none = MediaDefaults::default();
+            assert_eq!(proxy_from(&empty, &none), None);
+            assert_eq!(cookies_from(&empty, &none), CookiesMode::None);
+        }
+    }
 }
 
 /// Handle one `media_*` / `components_*` command.
-pub fn dispatch_media(cmd: &str, p: &Value) -> Result<Value, DmError> {
+pub fn dispatch_media(
+    cmd: &str,
+    p: &Value,
+    defaults: &MediaDefaults,
+) -> Result<Value, DmError> {
     #[cfg(feature = "media-ytdlp")]
     {
-        inner::dispatch_media(cmd, p)
+        inner::dispatch_media(cmd, p, defaults)
     }
     #[cfg(not(feature = "media-ytdlp"))]
     {
-        let _ = (cmd, p);
+        let _ = (cmd, p, defaults);
         Err(DmError::new(
             "media_disabled",
             "media support is not built into this build",

@@ -12,7 +12,7 @@ use crate::when_done::{Countdown, CountdownEvent, Executor};
 use crate::when_done_setting::{self, WhenDone};
 use dm_core::{scheme_accepted, url_host, DmError, DownloadState};
 use dm_engine::{
-    probe::{probe_client, probe_with_headers},
+    probe::{probe_client_with_proxy, probe_with_headers},
     start, DownloadOptions, EngineError, Running, Sidecar,
 };
 use dm_store::{DownloadRow, ListFilter, NewDownload, SegmentRow, Store, StoreError};
@@ -169,6 +169,9 @@ pub struct DownloadManager {
     store: Arc<Mutex<Store>>,
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     torrents: Mutex<TorrentRuntime>,
+    /// Lazily started loopback stream endpoint for torrent playback.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    stream_server: Mutex<Option<Arc<crate::torrent_stream::StreamServer>>>,
     running: Arc<Mutex<HashMap<String, Arc<RunCtl>>>>,
     self_arc: Mutex<Option<std::sync::Weak<DownloadManager>>>,
     stopped: AtomicBool,
@@ -778,6 +781,8 @@ impl DownloadManager {
             store: Arc::new(Mutex::new(store)),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             torrents: Mutex::new(TorrentRuntime::default()),
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            stream_server: Mutex::new(None),
             running: Arc::new(Mutex::new(HashMap::new())),
             self_arc: Mutex::new(None),
             stopped: AtomicBool::new(false),
@@ -1222,6 +1227,7 @@ impl DownloadManager {
                     | "torrent_set_files"
                     | "torrent_set_limits"
                     | "torrent_set_sequential"
+                    | "torrent_play"
             )
         {
             return Err(DmError::new("stopped", "Manager is shutting down"));
@@ -1233,7 +1239,24 @@ impl DownloadManager {
         if row.source != "torrent" {
             return Err(DmError::new("invalid", "Download is not a torrent"));
         }
+        if command == "torrent_stream_stop" {
+            if let Some(server) = self
+                .stream_server
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            {
+                server.revoke_download(id);
+            }
+            return Ok(json!({"stopped":true}));
+        }
         let mut runtime = self.torrents.lock().unwrap_or_else(|e| e.into_inner());
+        if command == "torrent_play" {
+            // Play is an explicit user start: it opens a stopped
+            // torrent (paused, verified) instead of requiring the
+            // user to resume first and find the file again.
+            return self.torrent_play(&store, &row, &mut runtime, payload);
+        }
         if !runtime.jobs.contains_key(id) {
             if command == "torrent_recheck"
                 && matches!(row.state, DownloadState::Paused | DownloadState::Queued)
@@ -1458,6 +1481,270 @@ impl DownloadManager {
         }
     }
 
+    /// The loopback stream endpoint, started on first Play. The
+    /// opener resolves (download, file) to a fresh engine stream at
+    /// request time, so removing the torrent closes access even if a
+    /// URL was copied elsewhere.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    fn stream_server(&self) -> Result<Arc<crate::torrent_stream::StreamServer>, DmError> {
+        let mut slot = self.stream_server.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(server) = slot.as_ref() {
+            return Ok(server.clone());
+        }
+        let weak = self
+            .self_arc
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| DmError::new("torrent_error", "Streaming is unavailable"))?;
+        let opener: crate::torrent_stream::StreamOpener =
+            Arc::new(move |download_id: &str, file_index: usize| {
+                let manager = weak
+                    .upgrade()
+                    .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "gone"))?;
+                let (backend, torrent_id) = {
+                    let runtime = manager.torrents.lock().unwrap_or_else(|e| e.into_inner());
+                    match (runtime.backend.clone(), runtime.jobs.get(download_id)) {
+                        (Some(backend), Some(id)) => (backend, id.clone()),
+                        _ => {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::NotFound,
+                                "torrent is not open",
+                            ))
+                        }
+                    }
+                };
+                backend
+                    .open_file_stream(&torrent_id, file_index)
+                    .map(|stream| {
+                        Box::new(stream) as Box<dyn crate::torrent_stream::StreamReader>
+                    })
+                    .map_err(|e| std::io::Error::other(e.to_string()))
+            });
+        let server = crate::torrent_stream::StreamServer::start(opener).map_err(|e| {
+            DmError::new(
+                "torrent_stream_unavailable",
+                format!("Could not start the local streaming server: {e}"),
+            )
+        })?;
+        *slot = Some(server.clone());
+        Ok(server)
+    }
+
+    /// Play one video/audio file of a torrent before it finishes:
+    /// raise its priority, enable sequential downloading, resume the
+    /// torrent if the file is incomplete, and return a loopback
+    /// capability URL for the built-in player or an external
+    /// VLC/mpv handoff. Caller holds the store and runtime locks.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    fn torrent_play(
+        &self,
+        store: &Store,
+        row: &DownloadRow,
+        runtime: &mut TorrentRuntime,
+        payload: &serde_json::Value,
+    ) -> Result<serde_json::Value, DmError> {
+        use dm_torrent::streaming::{builtin_player_supported, classify, mime_type, MediaKind};
+        use serde_json::json;
+        let file_index = payload
+            .get("file_index")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| DmError::new("invalid", "file_index must be an unsigned integer"))?;
+        let player = payload
+            .get("player")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("builtin");
+        if !matches!(player, "builtin" | "external" | "vlc" | "mpv") {
+            return Err(DmError::new(
+                "invalid",
+                "player must be builtin, external, vlc or mpv",
+            ));
+        }
+        let (backend, torrent_id) = self.ensure_torrent_open_paused(store, row, runtime)?;
+        let metadata = backend
+            .metadata(&torrent_id)
+            .map_err(torrent_error)?
+            .ok_or_else(|| DmError::new("torrent_error", "Torrent metadata is unavailable"))?;
+        let file = metadata.files.get(file_index).ok_or_else(|| {
+            DmError::new("invalid", "That file is not part of this torrent")
+        })?;
+        let kind = classify(&file.path).filter(|k| *k != MediaKind::Subtitle).ok_or_else(|| {
+            DmError::new(
+                "invalid",
+                "Only video and audio files can be played while downloading",
+            )
+        })?;
+        let subtitle_indexes = dm_torrent::streaming::subtitle_siblings(&metadata.files, file_index);
+
+        // Persist the streaming-friendly controls (played file High,
+        // its subtitles at least Normal, sequential on) with the
+        // same apply/rollback discipline as manual control edits, so
+        // a restart keeps downloading in play order.
+        let previous: Vec<FilePriority> =
+            metadata.files.iter().map(|f| f.priority).collect();
+        let mut priorities = previous.clone();
+        priorities[file_index] = FilePriority::High;
+        for &sub in &subtitle_indexes {
+            if priorities[sub] == FilePriority::Skip {
+                priorities[sub] = FilePriority::Normal;
+            }
+        }
+        let previous_sequential = backend.sequential(&torrent_id).map_err(torrent_error)?;
+        if priorities != previous || !previous_sequential {
+            let mut record = store
+                .torrent_resume(&row.id)
+                .map_err(|e| e.to_dm_error())?
+                .ok_or_else(|| {
+                    DmError::new(
+                        "invalid_torrent_record",
+                        "Torrent restart record is missing",
+                    )
+                })?;
+            if record.priorities.len() != priorities.len() {
+                return Err(DmError::new(
+                    "invalid_torrent_record",
+                    "Stored torrent selection is invalid",
+                ));
+            }
+            record.priorities = priorities
+                .iter()
+                .map(|p| match p {
+                    FilePriority::Skip => 0,
+                    FilePriority::Normal => 1,
+                    FilePriority::High => 2,
+                })
+                .collect();
+            record.sequential = true;
+            let apply_priorities = priorities.clone();
+            Self::persist_torrent_control(
+                runtime,
+                store,
+                &row.id,
+                &record,
+                || {
+                    backend.set_file_priorities(&torrent_id, &apply_priorities)?;
+                    backend.set_sequential(&torrent_id, true)
+                },
+                || {
+                    backend.set_file_priorities(&torrent_id, &previous)?;
+                    backend.set_sequential(&torrent_id, previous_sequential)
+                },
+            )?;
+        }
+
+        // Resume only when playback actually needs more pieces; a
+        // completed file plays from disk without restarting the
+        // torrent (or disturbing a seeding/paused state).
+        let complete = file.downloaded >= file.length;
+        if !complete
+            && backend.stats(&torrent_id).map_err(torrent_error)?.state == TorrentState::Paused
+        {
+            backend.resume(&torrent_id).map_err(torrent_error)?;
+            if store
+                .update_state(&row.id, DownloadState::Downloading)
+                .is_err()
+            {
+                if backend.pause(&torrent_id).is_err() {
+                    runtime.dispatch_blocked = true;
+                }
+                return Err(DmError::new(
+                    "torrent_error",
+                    "Could not record the torrent as downloading",
+                ));
+            }
+            self.when_done
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .work_started();
+        }
+
+        let server = self.stream_server()?;
+        let filename = file
+            .path
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "file".to_owned());
+        let url = server
+            .register(
+                &row.id,
+                file_index,
+                &filename,
+                mime_type(&file.path),
+                crate::torrent_stream::StreamTransform::None,
+            )
+            .map_err(|e| DmError::new("torrent_stream_unavailable", e.to_string()))?;
+        let mut subtitles = Vec::new();
+        let mut subtitle_urls = Vec::new();
+        for &sub in &subtitle_indexes {
+            let sub_file = &metadata.files[sub];
+            let sub_name = sub_file
+                .path
+                .last()
+                .cloned()
+                .unwrap_or_else(|| "subtitles".to_owned());
+            let ext = dm_torrent::streaming::extension(&sub_file.path).unwrap_or_default();
+            // .srt is converted to WebVTT so the built-in player's
+            // <track> can use it; external players get the same URL
+            // (VLC/mpv both accept WebVTT) or the original .ass/.vtt.
+            let (mime, transform) = if ext == "srt" {
+                (
+                    "text/vtt; charset=utf-8",
+                    crate::torrent_stream::StreamTransform::SrtToVtt,
+                )
+            } else {
+                (
+                    mime_type(&sub_file.path),
+                    crate::torrent_stream::StreamTransform::None,
+                )
+            };
+            let sub_url = server
+                .register(&row.id, sub, &sub_name, mime, transform)
+                .map_err(|e| DmError::new("torrent_stream_unavailable", e.to_string()))?;
+            subtitle_urls.push(sub_url.clone());
+            subtitles.push(json!({
+                "index": sub,
+                "filename": sub_name,
+                "url": sub_url,
+                // What the built-in player can attach as a <track>.
+                "builtin_track": ext == "srt" || ext == "vtt",
+            }));
+        }
+
+        let (launched, launched_player, launch_error) = if player == "builtin" {
+            (false, None, None)
+        } else {
+            let preferred = match player {
+                "vlc" => Some(crate::torrent_stream::ExternalPlayer::Vlc),
+                "mpv" => Some(crate::torrent_stream::ExternalPlayer::Mpv),
+                _ => None,
+            };
+            match crate::torrent_stream::launch_external(preferred, &url, &subtitle_urls) {
+                Ok(used) => (true, Some(used.name()), None),
+                // Not a command failure: the URL is still returned so
+                // the UI can offer the built-in player / copy URL.
+                Err(message) => (false, None, Some(message)),
+            }
+        };
+
+        Ok(json!({
+            "url": url,
+            "file_index": file_index,
+            "filename": filename,
+            "mime": mime_type(&file.path),
+            "kind": if kind == MediaKind::Video { "video" } else { "audio" },
+            "builtin_supported": builtin_player_supported(&file.path),
+            "length": file.length,
+            "downloaded": file.downloaded,
+            "complete": complete,
+            "subtitles": subtitles,
+            "player": player,
+            "launched": launched,
+            "launched_player": launched_player,
+            "launch_error": launch_error,
+        }))
+    }
+
     /// Adds a download, applying site/rule/default resolution, then pumps.
     pub fn add_download(&self, params: &AddParams) -> Result<DownloadRow, DmError> {
         if !scheme_accepted(&params.url) {
@@ -1652,7 +1939,7 @@ impl DownloadManager {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
-    fn torrent_network_settings(store: &Store) -> (u16, bool) {
+    fn torrent_network_settings(store: &Store) -> (u16, bool, Option<String>) {
         let port = store
             .get_setting("torrent_listen_port")
             .ok()
@@ -1665,12 +1952,19 @@ impl DownloadManager {
             .flatten()
             .map(|value| value != "0")
             .unwrap_or(true);
-        (port, dht)
+        // Invalid stored proxy: pass it through raw so backend
+        // creation fails closed with a clear error instead of
+        // silently connecting directly.
+        let proxy = match crate::configured_proxy(store) {
+            Ok(proxy) => proxy,
+            Err(_) => store.get_setting("proxy_url").ok().flatten(),
+        };
+        (port, dht, proxy)
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     fn torrent_backend(&self) -> Result<Arc<RqbitBackend>, DmError> {
-        let (port, dht) =
+        let (port, dht, proxy) =
             Self::torrent_network_settings(&self.store.lock().unwrap_or_else(|e| e.into_inner()));
         let mut runtime = self.torrents.lock().unwrap_or_else(|e| e.into_inner());
         if runtime.backend.is_none() {
@@ -1678,8 +1972,14 @@ impl DownloadManager {
                 self.global_bandwidth.clone(),
             ));
             runtime.backend = Some(Arc::new(
-                RqbitBackend::with_network_options(Vec::new(), Some(budget), port, dht)
-                    .map_err(torrent_error)?,
+                RqbitBackend::with_network_options_and_proxy(
+                    Vec::new(),
+                    Some(budget),
+                    port,
+                    dht,
+                    proxy,
+                )
+                .map_err(torrent_error)?,
             ));
         }
         runtime
@@ -2001,10 +2301,16 @@ impl DownloadManager {
             let budget = Arc::new(crate::torrent_budget::SharedTorrentDownloadBudget(
                 self.global_bandwidth.clone(),
             ));
-            let (port, dht) = Self::torrent_network_settings(store);
+            let (port, dht, proxy) = Self::torrent_network_settings(store);
             runtime.backend = Some(Arc::new(
-                RqbitBackend::with_network_options(Vec::new(), Some(budget), port, dht)
-                    .map_err(torrent_error)?,
+                RqbitBackend::with_network_options_and_proxy(
+                    Vec::new(),
+                    Some(budget),
+                    port,
+                    dht,
+                    proxy,
+                )
+                .map_err(torrent_error)?,
             ));
         }
         let backend = runtime
@@ -2336,6 +2642,15 @@ impl DownloadManager {
                             backend.remove(&torrent_id, false).map_err(torrent_error)?;
                         }
                         runtime.jobs.remove(id);
+                    }
+                    // Playback capability URLs die with the torrent.
+                    if let Some(server) = self
+                        .stream_server
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                    {
+                        server.revoke_download(id);
                     }
                 }
                 store.delete_download(id).map_err(|e| e.to_dm_error())?;
@@ -2776,9 +3091,27 @@ fn monitor_run(
             engine_headers.push(("Referer".to_owned(), referer.clone()));
         }
     }
+    // Global proxy setting, read at dispatch so changes apply to new
+    // downloads without a restart. Invalid stored value fails closed.
+    let proxy = {
+        let store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
+        match crate::configured_proxy(&store) {
+            Ok(proxy) => proxy,
+            Err(e) => {
+                finish_unsuccessful(
+                    &store_arc,
+                    &running,
+                    &id,
+                    Some(DmError::new("invalid_proxy", format!("invalid proxy setting: {e}"))),
+                );
+                manager.pump();
+                return;
+            }
+        }
+    };
     // Probe to learn final URL / filename / validators (with the same
     // forwarded headers the engine will use for range requests).
-    let client = match probe_client() {
+    let client = match probe_client_with_proxy(proxy.as_deref()) {
         Ok(c) => c,
         Err(e) => {
             finish_unsuccessful(&store_arc, &running, &id, Some(e.to_dm_error()));
@@ -2861,6 +3194,7 @@ fn monitor_run(
         #[cfg(feature = "experimental-publication-proof")]
         publication_proof_id: row.run_id.clone(),
         headers: engine_headers,
+        proxy,
         ..DownloadOptions::default()
     };
     let mut running_engine: Running = match start(&row.url, opts) {

@@ -31,16 +31,50 @@ fn header_str(headers: &reqwest::header::HeaderMap, name: &str) -> Option<String
         .map(|s| s.to_owned())
 }
 
+/// Apply the configured proxy (if any) to a client builder.
+/// Environment proxies are always disabled: the only proxy Getrix
+/// uses is the one the user configured in Settings, so behaviour
+/// never changes with `HTTP_PROXY` in the process environment.
+/// An invalid proxy is an error, never a silent direct connection.
+fn with_proxy(
+    builder: reqwest::blocking::ClientBuilder,
+    proxy: Option<&str>,
+) -> Result<reqwest::blocking::ClientBuilder, EngineError> {
+    let builder = builder.no_proxy();
+    match proxy {
+        None => Ok(builder),
+        Some(raw) => {
+            let validated = dm_core::proxy::parse_proxy_url(raw)
+                .map_err(|e| EngineError::Invalid(format!("invalid proxy: {e}")))?;
+            let proxy = reqwest::Proxy::all(&validated.url).map_err(|_| {
+                EngineError::Invalid(format!(
+                    "invalid proxy: {}",
+                    validated.redacted()
+                ))
+            })?;
+            Ok(builder.proxy(proxy))
+        }
+    }
+}
+
 /// Builds a probe client: follows up to 10 redirects, browser-ish
 /// User-Agent, 10s connect / 30s response timeouts.
 pub fn probe_client() -> Result<Client, EngineError> {
-    Client::builder()
-        .redirect(reqwest::redirect::Policy::limited(10))
-        .user_agent("Getrix/0.1 (+https://getrix.example.invalid)")
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|e| EngineError::Probe(e.to_string()))
+    probe_client_with_proxy(None)
+}
+
+/// Like [`probe_client`], routed through `proxy` when set.
+pub fn probe_client_with_proxy(proxy: Option<&str>) -> Result<Client, EngineError> {
+    with_proxy(
+        Client::builder()
+            .redirect(reqwest::redirect::Policy::limited(10))
+            .user_agent("Getrix/0.1 (+https://getrix.example.invalid)")
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30)),
+        proxy,
+    )?
+    .build()
+    .map_err(|e| EngineError::Probe(e.to_string()))
 }
 
 /// Builds the download client: no total timeout (large files on
@@ -58,6 +92,15 @@ pub fn download_client() -> Result<Client, EngineError> {
 /// thread abandoned on stall/cancel can still block on a silent but
 /// ACKing server; see C14 residual.)
 pub fn download_client_with_read_timeout(read_timeout: Duration) -> Result<Client, EngineError> {
+    download_client_with_proxy(read_timeout, None)
+}
+
+/// Like [`download_client_with_read_timeout`], routed through
+/// `proxy` when set (probe and range requests alike).
+pub fn download_client_with_proxy(
+    read_timeout: Duration,
+    proxy: Option<&str>,
+) -> Result<Client, EngineError> {
     let builder = Client::builder()
         .redirect(reqwest::redirect::Policy::limited(10))
         .user_agent("Getrix/0.1 (+https://getrix.example.invalid)")
@@ -71,7 +114,7 @@ pub fn download_client_with_read_timeout(read_timeout: Duration) -> Result<Clien
     let builder = builder.tcp_user_timeout(read_timeout);
     #[cfg(not(any(target_os = "android", target_os = "fuchsia", target_os = "linux")))]
     let _ = read_timeout;
-    builder
+    with_proxy(builder, proxy)?
         .build()
         .map_err(|e| EngineError::Probe(e.to_string()))
 }
@@ -228,5 +271,48 @@ mod tests {
         assert!(!text.contains("SUPERSECRET"), "{text}");
         assert!(!text.contains("sig=abc"), "{text}");
         assert!(!err.to_dm_error().message.contains("SUPERSECRET"));
+    }
+
+    #[test]
+    fn invalid_proxy_fails_closed() {
+        assert!(probe_client_with_proxy(Some("gopher://127.0.0.1:70")).is_err());
+        assert!(probe_client_with_proxy(Some("socks5://127.0.0.1")).is_err());
+        assert!(probe_client_with_proxy(Some("socks5://127.0.0.1:1080")).is_ok());
+        assert!(download_client_with_proxy(
+            Duration::from_secs(5),
+            Some("http://user:pass@127.0.0.1:8080"),
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn probe_actually_goes_through_http_proxy() {
+        use std::io::{Read, Write};
+        // One-shot HTTP proxy: records the request line (absolute URI
+        // proves proxying) and answers the HEAD probe directly.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 1234\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        let client =
+            probe_client_with_proxy(Some(&format!("http://127.0.0.1:{proxy_port}"))).unwrap();
+        // Unroutable origin: only the proxy can answer this.
+        let probed = probe("http://downloads.example.invalid/file.zip", &client).unwrap();
+        assert_eq!(probed.total, Some(1234));
+        assert!(probed.accepts_ranges);
+        let request = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            request.starts_with("HEAD http://downloads.example.invalid/file.zip"),
+            "{request}"
+        );
     }
 }

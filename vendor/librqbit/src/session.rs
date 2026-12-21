@@ -120,6 +120,9 @@ pub struct Session {
     reqwest_client: reqwest::Client,
     udp_tracker_client: UdpTrackerClient,
     disable_trackers: bool,
+    /// Getrix: a SOCKS5 proxy is configured; UDP trackers cannot use
+    /// it and would leak the real IP, so they are skipped.
+    disable_udp_trackers: bool,
 
     // Lifecycle management
     cancellation_token: CancellationToken,
@@ -716,7 +719,7 @@ impl Session {
             let proxy_config = match proxy_url {
                 Some(pu) => Some(
                     SocksProxyConfig::parse(pu)
-                        .with_context(|| format!("error parsing proxy url {pu}"))?,
+                        .context("error parsing proxy url")?,
                 ),
                 None => None,
             };
@@ -822,6 +825,7 @@ impl Session {
                     opts.concurrent_init_limit.unwrap_or(3),
                 )),
                 udp_tracker_client,
+                disable_udp_trackers: proxy_url.is_some(),
                 ratelimits: Limits::new(opts.ratelimits),
                 getrix_download_budget: opts.getrix_download_budget,
                 ipv4_only: opts.ipv4_only,
@@ -1658,6 +1662,9 @@ impl Session {
 
         if self.disable_trackers {
             trackers.clear();
+        }
+        if self.disable_udp_trackers {
+            trackers.retain(|t| t.scheme() != "udp");
         }
 
         if is_private && trackers.len() > 1 {

@@ -7,6 +7,7 @@ rust-version.workspace = true
 description = "Getrix BitTorrent backend and storage"
 
 [dependencies]
+dm-core = { path = "../dm-core" }
 serde.workspace = true
 thiserror.workspace = true
 sha1 = "0.10"
@@ -24,7 +25,7 @@ optional = true
 
 [dependencies.tokio]
 version = "1"
-features = ["rt-multi-thread", "net", "time"]
+features = ["rt-multi-thread", "net", "time", "io-util"]
 optional = true
 
 [dependencies.anyhow]

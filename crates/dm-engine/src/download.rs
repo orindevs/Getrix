@@ -10,7 +10,7 @@ use crate::error::EngineError;
 use crate::model::{DownloadOptions, Progress, Sidecar};
 use crate::plan::{lease_size, validate_completed, Planner};
 use crate::probe::{
-    download_client_with_read_timeout, probe_client, probe_with_headers, ProbeResult,
+    download_client_with_proxy, probe_client_with_proxy, probe_with_headers, ProbeResult,
 };
 use crate::util::{self, PositionalWriter, TokenBucket};
 use crate::Segment;
@@ -281,6 +281,8 @@ struct Shared {
     speed: Mutex<(u64, Instant, f64)>,
     /// Extra request headers from DownloadOptions (Cookie, Referer, ...).
     headers: Vec<(String, String)>,
+    /// Configured proxy, reused for signed-URL re-probes.
+    proxy: Option<String>,
     /// Lowercased host for session concurrency caps.
     host: String,
     /// Effective target concurrency (options min session cap).
@@ -410,7 +412,7 @@ impl Shared {
             }
             *last = Some(Instant::now());
         }
-        let Ok(client) = probe_client() else {
+        let Ok(client) = probe_client_with_proxy(self.proxy.as_deref()) else {
             return false;
         };
         let Ok(probed) = probe_with_headers(&self.orig_url, &client, &self.headers) else {
@@ -631,8 +633,9 @@ fn run(
         let (tx, rx) = mpsc::channel();
         let probe_url = url.clone();
         let probe_headers = opts.headers.clone();
+        let probe_proxy = opts.proxy.clone();
         let _ = std::thread::Builder::new().spawn(move || {
-            let result = probe_client()
+            let result = probe_client_with_proxy(probe_proxy.as_deref())
                 .and_then(|client| probe_with_headers(&probe_url, &client, &probe_headers));
             let _ = tx.send(result);
         });
@@ -802,10 +805,11 @@ fn run(
         .min(session_host_cap(&host_key).unwrap_or(usize::MAX))
         .max(1);
     let shared = Arc::new(Shared {
-        client: download_client_with_read_timeout(
+        client: download_client_with_proxy(
             opts.stall_timeout
                 .saturating_mul(2)
                 .saturating_add(Duration::from_secs(5)),
+            opts.proxy.as_deref(),
         )?,
         url: Mutex::new(probed.final_url.clone()),
         final_url: probed.final_url.clone(),
@@ -827,6 +831,7 @@ fn run(
         last_url_refresh: Mutex::new(None),
         speed: Mutex::new((resumed_bytes, Instant::now(), 0.0)),
         headers: opts.headers.clone(),
+        proxy: opts.proxy.clone(),
         host: host_key,
         target_concurrency,
         concurrency_cap: AtomicUsize::new(target_concurrency),

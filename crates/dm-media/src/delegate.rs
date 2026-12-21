@@ -1571,9 +1571,12 @@ impl MediaManager {
         self.prune_terminal();
         let n = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
         let id = format!("media-{n}");
-        let ffmpeg = self
-            .components
-            .resolve_binary(crate::components::ComponentKind::Ffmpeg);
+        // The spec's ffmpeg wins: on Android it is the bundled
+        // libffmpeg.so, which the component registry does not know.
+        let ffmpeg = spec.ffmpeg_location.clone().or_else(|| {
+            self.components
+                .resolve_binary(crate::components::ComponentKind::Ffmpeg)
+        });
         let job = crate::accelerated::AcceleratedJob::start(
             id.clone(),
             spec,
@@ -1812,6 +1815,45 @@ mod tests {
         ] {
             assert!(args.iter().any(|a| a == flag), "{flag} in {joined}");
         }
+    }
+
+    #[test]
+    fn args_with_bundled_android_ffmpeg_merge_convert_embed() {
+        // Android shape (forced player client) WITH the bundled
+        // libffmpeg.so: merge selector survives, audio conversion
+        // and subtitle embedding are emitted, and yt-dlp is pointed
+        // at the jniLibs executable (it derives libffprobe.so).
+        let mut s = JobSpec::new(
+            "https://www.youtube.com/watch?v=x",
+            "bv*[height<=1080]+ba/b[height<=1080]",
+            PathBuf::from("/tmp/out"),
+        );
+        s.audio_format = Some("mp3".into());
+        s.merge_output_format = Some("mkv".into());
+        s.embed_subtitles = true;
+        s.subtitle_format = Some("srt".into());
+        s.ffmpeg_location = Some(PathBuf::from(
+            "/data/app/com.getrix.app/lib/arm64/libffmpeg.so",
+        ));
+        assert!(s.warnings_for(false).is_empty());
+        let args = s.args_for(false, false, true);
+        let joined = args.join(" ");
+        for pair in [
+            ["-f", "bv*[height<=1080]+ba/b[height<=1080]"],
+            ["--audio-format", "mp3"],
+            ["--merge-output-format", "mkv"],
+            ["--convert-subs", "srt"],
+            [
+                "--ffmpeg-location",
+                "/data/app/com.getrix.app/lib/arm64/libffmpeg.so",
+            ],
+        ] {
+            assert!(args.windows(2).any(|w| w == pair), "{pair:?} in {joined}");
+        }
+        assert!(args.iter().any(|a| a == "-x"), "{joined}");
+        assert!(args.iter().any(|a| a == "--embed-subs"), "{joined}");
+        // No sidecar subtitle download needed when embedding.
+        assert!(!args.iter().any(|a| a == "--write-subs"), "{joined}");
     }
 
     #[test]

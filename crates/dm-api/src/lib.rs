@@ -15,11 +15,14 @@ pub mod manager;
 pub mod media;
 /// Authorization policy for the read-only remote UI (HTTPS grant + LAN grant).
 pub mod remote_access;
+/// Paired-device remote control: pairing codes, device tokens,
+/// action validation and safe status projection (LAN only).
+pub mod remote_control;
 /// Bounded remote HTTP request parser (used by `remote_listener`).
 pub mod remote_http;
 /// Remote connection admission primitive (applied by `remote_listener`).
 pub mod remote_limits;
-/// Plain-HTTP LAN listener for the read-only phone dashboard (GET-only).
+/// Plain-HTTP LAN listener for the phone dashboard + remote control.
 pub mod remote_listener;
 /// Pure read-only remote request handler; not connected to a listener.
 pub mod remote_protocol;
@@ -36,6 +39,10 @@ pub mod torrent_budget;
 /// Explicit, non-queue-integrated helpers for validated torrent restart records.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
 pub mod torrent_records;
+/// Loopback capability-URL HTTP endpoint + VLC/mpv handoff for
+/// playing a torrent file before it finishes downloading.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+pub mod torrent_stream;
 /// Queue-idle countdown and execution primitives.
 pub mod when_done;
 /// Storage representation for the inactive when-done setting.
@@ -81,6 +88,31 @@ pub fn default_data_dir() -> std::path::PathBuf {
         }
     }
     std::path::PathBuf::from(".").join(APP_IDENTIFIER)
+}
+
+/// Global proxy setting (`proxy_url`), validated. `Ok(None)` = off.
+/// A corrupt stored value is an error: callers must fail closed
+/// rather than silently connecting directly.
+pub fn configured_proxy(store: &dm_store::Store) -> Result<Option<String>, String> {
+    let raw = store
+        .get_setting("proxy_url")
+        .map_err(|e| e.to_string())?;
+    Ok(dm_core::proxy::proxy_setting(raw.as_deref())?.map(|p| p.url))
+}
+
+/// App-private Netscape cookies file written by the Android in-app
+/// login (WebView) flow. Lives under the data dir (app-private on
+/// Android), never in a user-visible download folder.
+pub fn login_cookies_path() -> std::path::PathBuf {
+    default_data_dir().join("login-cookies").join("cookies.txt")
+}
+
+/// The login cookies file when it exists and is non-empty; media
+/// probe/download then pass it to yt-dlp as `--cookies <file>`.
+pub fn login_cookies_file() -> Option<std::path::PathBuf> {
+    let path = login_cookies_path();
+    let meta = std::fs::metadata(&path).ok()?;
+    (meta.is_file() && meta.len() > 0).then_some(path)
 }
 
 pub use manager::DownloadManager;

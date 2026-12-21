@@ -7,36 +7,31 @@ import java.io.File
 
 /**
  * Chaquopy-backed runner: CPython 3.12 in-process, official yt-dlp
- * zipapp bundled as an asset and copied to private storage on first
- * use (zip is importable via sys.path; see src/main/python/yt_dlp_runner.py).
- * Subclasses set the flavor policy. All calls blocking — off-main only.
+ * zipapp bundled as an asset (zip is importable via sys.path; see
+ * src/main/python/yt_dlp_runner.py). Subclasses set the flavor policy:
+ * Play always executes the bundled pinned copy; Full may execute a
+ * checksum-verified self-update (YtDlpUpdater, with rollback).
+ * All calls blocking — off-main only.
  */
 abstract class ChaquopyYtDlpRunner(
     private val youtubeEnabled: Boolean,
     private val selfUpdateAllowed: Boolean,
 ) : YtDlpRunner {
 
-    @Synchronized
+    /** Active zipapp for this flavor. Caller holds RUN_LOCK. */
     private fun zipapp(context: Context): File {
         if (!Python.isStarted()) Python.start(AndroidPlatform(context.applicationContext))
-        val dir = File(context.filesDir, "yt-dlp").apply { mkdirs() }
-        // Full flavor self-update replaces this file after signature/hash
-        // verification (TODO Phase 2, with rollback to the bundled copy).
-        val zip = File(dir, "yt-dlp.zip")
-        if (!zip.exists() || zip.length() == 0L) {
-            val tmp = File(dir, "yt-dlp.zip.tmp")
-            context.assets.open("yt-dlp").use { input ->
-                tmp.outputStream().use { input.copyTo(it) }
-            }
-            if (!tmp.renameTo(zip)) tmp.copyTo(zip, overwrite = true)
-        }
-        return zip
+        return YtDlpUpdater.activeZipapp(context, selfUpdateAllowed)
+    }
+
+    private fun versionOf(context: Context, zip: File): String {
+        if (!Python.isStarted()) Python.start(AndroidPlatform(context.applicationContext))
+        val mod = Python.getInstance().getModule("yt_dlp_runner")
+        return mod.callAttr("yt_dlp_version", zip.absolutePath).toString()
     }
 
     override fun version(context: Context): String = synchronized(RUN_LOCK) {
-        val zip = zipapp(context)
-        val mod = Python.getInstance().getModule("yt_dlp_runner")
-        mod.callAttr("yt_dlp_version", zip.absolutePath).toString()
+        versionOf(context, zipapp(context))
     }
 
     override fun run(context: Context, args: List<String>): Pair<Int, String> =
@@ -63,6 +58,50 @@ abstract class ChaquopyYtDlpRunner(
     }
 
     val canSelfUpdate: Boolean get() = selfUpdateAllowed
+
+    // ---- yt-dlp self-update (Full only; Play stays pinned) ---------
+
+    override fun updateStatusJson(context: Context): String =
+        YtDlpUpdater.statusJson(context, selfUpdateAllowed)
+
+    override fun updateNowJson(context: Context, force: Boolean): String {
+        if (!selfUpdateAllowed) return updateStatusJson(context)
+        // Download + verify outside RUN_LOCK (a slow network must not
+        // block media probes); only the swap takes the lock, so the
+        // zip is never replaced underneath a running yt-dlp. The
+        // smoke test runs the staged zip under the lock because it
+        // mutates interpreter-global state like any other run.
+        val smoke: (File) -> String = { staged ->
+            synchronized(RUN_LOCK) { versionOf(context, staged) }
+        }
+        return when (val result =
+            YtDlpUpdater.checkAndStage(context, true, force, smoke)) {
+            is YtDlpUpdater.CheckResult.Ready -> synchronized(RUN_LOCK) {
+                YtDlpUpdater.commit(context, true, result.prepared)
+            }
+            else -> updateStatusJson(context)
+        }
+    }
+
+    override fun rollbackJson(context: Context): String =
+        synchronized(RUN_LOCK) {
+            YtDlpUpdater.rollback(context, selfUpdateAllowed)
+        }
+
+    override fun setAutoUpdateJson(context: Context, enabled: Boolean): String {
+        if (selfUpdateAllowed) YtDlpUpdater.setAutoUpdateEnabled(context, enabled)
+        return updateStatusJson(context)
+    }
+
+    override fun maybeAutoUpdate(context: Context) {
+        if (!selfUpdateAllowed) return
+        val smoke: (File) -> String = { staged ->
+            synchronized(RUN_LOCK) { versionOf(context, staged) }
+        }
+        YtDlpUpdater.maybeAutoUpdate(
+            context, true, smoke,
+        ) { commit -> synchronized(RUN_LOCK) { commit() } }
+    }
 
     companion object {
         private val RUN_LOCK = Any()

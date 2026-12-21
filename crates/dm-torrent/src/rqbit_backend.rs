@@ -16,8 +16,9 @@ use crate::{
 };
 pub use librqbit::limits::GetrixDownloadBudget;
 use librqbit::{
-    storage::StorageFactoryExt, AddTorrent, AddTorrentOptions, AddTorrentResponse, ListenerOptions,
-    ManagedTorrent, Session, SessionOptions, TorrentStatsState,
+    storage::StorageFactoryExt, AddTorrent, AddTorrentOptions, AddTorrentResponse,
+    ConnectionOptions, ListenerOptions, ManagedTorrent, Session, SessionOptions,
+    TorrentStatsState,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -64,6 +65,7 @@ impl Runtime {
         budget: Option<Arc<dyn GetrixDownloadBudget>>,
         listen_port: u16,
         dht_enabled: bool,
+        proxy: Option<String>,
     ) -> Result<Self, TorrentError> {
         let (tx, rx) = mpsc::sync_channel(1);
         let (stop, stop_rx) = mpsc::channel();
@@ -76,8 +78,19 @@ impl Runtime {
                         .enable_all()
                         .build()
                         .map_err(fail)?;
+                    // A SOCKS5 proxy carries peer TCP + HTTP(S)
+                    // trackers. DHT (UDP), the incoming listener and
+                    // UDP trackers (filtered in vendored librqbit
+                    // when a proxy is set) would bypass it and leak
+                    // the real IP, so they are off while proxied.
+                    let proxied = proxy.is_some();
                     let options = SessionOptions {
-                        dht: if initial_peers || !dht_enabled {
+                        connect: proxy.map(|proxy_url| ConnectionOptions {
+                            proxy_url: Some(proxy_url),
+                            enable_tcp: true,
+                            peer_opts: None,
+                        }),
+                        dht: if initial_peers || !dht_enabled || proxied {
                             None
                         } else {
                             Some(librqbit::DhtSessionConfig {
@@ -86,15 +99,19 @@ impl Runtime {
                             })
                         },
                         disable_local_service_discovery: true,
-                        listen: Some(ListenerOptions {
-                            listen_addr: if initial_peers {
-                                ([127, 0, 0, 1], 0).into()
-                            } else {
-                                ([0, 0, 0, 0], listen_port).into()
-                            },
-                            ipv4_only: true,
-                            ..Default::default()
-                        }),
+                        listen: if proxied {
+                            None
+                        } else {
+                            Some(ListenerOptions {
+                                listen_addr: if initial_peers {
+                                    ([127, 0, 0, 1], 0).into()
+                                } else {
+                                    ([0, 0, 0, 0], listen_port).into()
+                                },
+                                ipv4_only: true,
+                                ..Default::default()
+                            })
+                        },
                         ipv4_only: true,
                         getrix_download_budget: budget.clone(),
                         ..Default::default()
@@ -186,12 +203,99 @@ pub struct RqbitBackend {
     entries: Mutex<HashMap<String, Entry>>,
     operation: Mutex<()>,
     peers: Vec<SocketAddr>,
+    /// SOCKS5 proxy for peer/tracker traffic, when configured.
+    proxy: Option<String>,
     metadata_timeout: Duration,
     active_resolutions: AtomicUsize,
     /// Generation counter namespacing entry ids so a removed
     /// torrent's id can never address a later torrent (C21 ABA).
     next_generation: AtomicU64,
 }
+/// Blocking `Read + Seek` adapter over librqbit's async
+/// [`librqbit::FileStream`], for the loopback HTTP stream endpoint
+/// (thread-per-connection) and later the Android player bridge.
+///
+/// Each operation is spawned onto the torrent runtime and awaited
+/// from the calling thread: `FileStream` reads use
+/// `tokio::task::block_in_place` internally, which is only legal on
+/// a runtime worker thread, so `Handle::block_on` on the stream
+/// directly would panic. Spawning per operation keeps the stream on
+/// workers while the caller stays a plain blocking thread. The
+/// stream is moved into the task and back out, so at most one
+/// operation is in flight per stream.
+pub struct BlockingFileStream {
+    len: u64,
+    runtime: tokio::runtime::Handle,
+    stream: Option<librqbit::FileStream>,
+}
+
+impl BlockingFileStream {
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn run_op<T, F>(&mut self, op: F) -> std::io::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(librqbit::FileStream) -> std::pin::Pin<
+                Box<dyn Future<Output = (librqbit::FileStream, std::io::Result<T>)> + Send>,
+            > + Send
+            + 'static,
+    {
+        let stream = self
+            .stream
+            .take()
+            .ok_or_else(|| std::io::Error::other("torrent stream is closed"))?;
+        let task = self.runtime.spawn(op(stream));
+        // Await the worker from this blocking thread. A scoped thread
+        // avoids nested-runtime panics if the caller is itself async.
+        let joined = std::thread::scope(|s| {
+            s.spawn(|| self.runtime.block_on(task)).join()
+        })
+        .map_err(|_| std::io::Error::other("torrent stream worker panicked"))?;
+        let (stream, result) =
+            joined.map_err(|_| std::io::Error::other("torrent stream task failed"))?;
+        self.stream = Some(stream);
+        result
+    }
+}
+
+impl std::io::Read for BlockingFileStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        // Cap each engine read so one slow piece does not pin a huge
+        // allocation; HTTP handlers use 64 KiB buffers anyway.
+        let want = buf.len().min(1024 * 1024);
+        let (n, data) = self.run_op(move |mut stream| {
+            Box::pin(async move {
+                use tokio::io::AsyncReadExt;
+                let mut data = vec![0u8; want];
+                let result = stream.read(&mut data).await.map(|n| (n, data));
+                (stream, result)
+            })
+        })?;
+        buf[..n].copy_from_slice(&data[..n]);
+        Ok(n)
+    }
+}
+
+impl std::io::Seek for BlockingFileStream {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.run_op(move |mut stream| {
+            Box::pin(async move {
+                use tokio::io::AsyncSeekExt;
+                let result = stream.seek(pos).await;
+                (stream, result)
+            })
+        })
+    }
+}
+
 impl RqbitBackend {
     pub fn new() -> Result<Self, TorrentError> {
         Self::with_initial_peers(Vec::new())
@@ -215,6 +319,23 @@ impl RqbitBackend {
         listen_port: u16,
         dht_enabled: bool,
     ) -> Result<Self, TorrentError> {
+        Self::with_network_options_and_proxy(peers, budget, listen_port, dht_enabled, None)
+    }
+
+    /// Like [`Self::with_network_options`], with the global proxy
+    /// setting applied. Torrent traffic can only use SOCKS5: an
+    /// HTTP(S) proxy is rejected here (fail closed) rather than
+    /// silently connecting directly. While proxied, DHT, the
+    /// incoming listener and UDP trackers are disabled because they
+    /// cannot go through the proxy and would leak the real IP.
+    pub fn with_network_options_and_proxy(
+        peers: Vec<SocketAddr>,
+        budget: Option<Arc<dyn GetrixDownloadBudget>>,
+        listen_port: u16,
+        dht_enabled: bool,
+        proxy: Option<String>,
+    ) -> Result<Self, TorrentError> {
+        let proxy = validate_torrent_proxy(proxy)?;
         if peers.len() > 128 {
             return Err(TorrentError::Rejected("too many initial peers".into()));
         }
@@ -223,11 +344,12 @@ impl RqbitBackend {
         }
         let local_only = !peers.is_empty() && peers.iter().all(|peer| peer.ip().is_loopback());
         Ok(Self {
-            runtime: Runtime::new(local_only, budget, listen_port, dht_enabled)?,
+            runtime: Runtime::new(local_only, budget, listen_port, dht_enabled, proxy.clone())?,
             resolution_runtime: Mutex::new(None),
             entries: Mutex::new(HashMap::new()),
             operation: Mutex::new(()),
             peers,
+            proxy,
             metadata_timeout: Duration::from_secs(60),
             active_resolutions: AtomicUsize::new(0),
             next_generation: AtomicU64::new(0),
@@ -235,6 +357,52 @@ impl RqbitBackend {
     }
     pub fn listen_addr(&self) -> Option<SocketAddr> {
         self.runtime.session.listen_addr()
+    }
+
+    /// Open a seekable, blocking reader over one file of a managed
+    /// torrent for play-before-download streaming.
+    ///
+    /// Reads block until the piece covering the read position has
+    /// been downloaded and hash-verified; they never return
+    /// unverified or zero-filled bytes for missing pieces. While the
+    /// stream is open, librqbit prioritizes the pieces ahead of the
+    /// read position (and re-prioritizes on seek), so the caller
+    /// should also resume the torrent, raise the file's priority and
+    /// enable sequential mode — opening a stream on a paused torrent
+    /// only serves pieces that are already present. The caller owns
+    /// that policy (including persisting it); this is the mechanism.
+    pub fn open_file_stream(
+        &self,
+        id: &str,
+        file_index: usize,
+    ) -> Result<BlockingFileStream, TorrentError> {
+        let handle = self.handle(id)?;
+        // Validate the index against Getrix's own layout before
+        // handing it to the engine.
+        {
+            let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = entries
+                .get(id)
+                .ok_or_else(|| TorrentError::NotFound(id.into()))?;
+            ensure_active(entry)?;
+            if file_index >= entry.layout.files.len() {
+                return Err(TorrentError::Rejected("invalid file index".into()));
+            }
+        }
+        // stream() waits out the initial piece check; bound the wait
+        // so a wedged check cannot hang the HTTP handler forever.
+        let stream = self
+            .runtime
+            .run_timeout(
+                async move { handle.stream(file_index).await },
+                Duration::from_secs(120),
+            )?
+            .map_err(fail)?;
+        Ok(BlockingFileStream {
+            len: stream.len(),
+            runtime: self.runtime.handle.clone(),
+            stream: Some(stream),
+        })
     }
     /// Pause independent jobs concurrently in bounded batches, while excluding
     /// all other backend operations. Results retain input order. A failed stop
@@ -527,7 +695,7 @@ impl RqbitBackend {
         // Loopback-only listener, DHT off: metadata discovery can
         // only contact the (single) tracker in the sanitized magnet
         // plus explicitly configured initial peers (C17).
-        let runtime = Arc::new(Runtime::new(true, None, 0, false)?);
+        let runtime = Arc::new(Runtime::new(true, None, 0, false, self.proxy.clone())?);
         *slot = Some(runtime.clone());
         Ok(runtime)
     }
@@ -1443,16 +1611,20 @@ impl TorrentBackend for RqbitBackend {
             .filter_map(|(i, p)| (*p != FilePriority::Skip).then_some(i))
             .collect::<HashSet<_>>();
         // Entries lock is not held across the engine call (C20).
+        // update_only_files rejects initializing torrents, so wait
+        // out the initial piece check first (Play right after adding
+        // a torrent hits this). Bounded like the update itself.
         let session = self.runtime.session.clone();
         let handle_for_update = handle.clone();
         self.runtime
             .run_timeout(
                 async move {
+                    handle_for_update.wait_until_initialized().await?;
                     session
                         .update_only_files(&handle_for_update, &selected)
                         .await
                 },
-                Duration::from_secs(60),
+                Duration::from_secs(180),
             )?
             .map_err(fail)?;
         handle
@@ -1840,6 +2012,20 @@ impl TorrentBackend for RqbitBackend {
     }
 }
 
+/// Validate the global proxy for torrent use: SOCKS5 only.
+fn validate_torrent_proxy(proxy: Option<String>) -> Result<Option<String>, TorrentError> {
+    let Some(raw) = proxy else { return Ok(None) };
+    let parsed = dm_core::proxy::parse_proxy_url(&raw)
+        .map_err(|e| TorrentError::Rejected(format!("invalid proxy: {e}")))?;
+    if !parsed.is_socks() {
+        return Err(TorrentError::Rejected(format!(
+            "torrents need a SOCKS5 proxy; the configured {} proxy cannot carry peer traffic, so torrents are blocked instead of connecting directly. Change the proxy in Settings to socks5://… or turn it off.",
+            parsed.scheme
+        )));
+    }
+    Ok(Some(parsed.url))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1894,11 +2080,206 @@ mod tests {
     }
 
     #[test]
+    fn torrent_proxy_must_be_socks5() {
+        assert_eq!(validate_torrent_proxy(None).unwrap(), None);
+        assert_eq!(
+            validate_torrent_proxy(Some("socks5h://127.0.0.1:1080".into())).unwrap(),
+            Some("socks5h://127.0.0.1:1080".into())
+        );
+        // HTTP proxy: fail closed, never direct.
+        let err = validate_torrent_proxy(Some("http://127.0.0.1:8080".into())).unwrap_err();
+        assert!(err.to_string().contains("SOCKS5"), "{err}");
+        assert!(validate_torrent_proxy(Some("socks5://127.0.0.1".into())).is_err());
+    }
+
+    #[test]
+    fn proxied_session_has_no_listener() {
+        // Session creation must not contact the proxy; a dead
+        // loopback proxy is fine. No listener = no direct incoming
+        // peer connections bypassing the proxy.
+        let backend = RqbitBackend::with_network_options_and_proxy(
+            Vec::new(),
+            None,
+            0,
+            true,
+            Some("socks5://127.0.0.1:9".into()),
+        )
+        .unwrap();
+        assert!(backend.listen_addr().is_none());
+    }
+
+    #[test]
     fn rate_limits_clamped_not_rejected() {
         assert!(to_rate(TorrentLimits {
             download_bps: u64::MAX,
             upload_bps: 0,
         })
         .is_ok());
+    }
+
+    /// Legal-torrent streaming proof with self-created content: one
+    /// backend seeds over loopback, another streams the video file
+    /// (read + seek near the end) while the download is still
+    /// incomplete, throttled so it cannot finish first. Ignored by
+    /// default because it runs a real peer transfer; run with
+    /// `cargo test -p dm-torrent streams_before_download_completes -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "real loopback peer transfer; run explicitly"]
+    fn streams_before_download_completes() {
+        use sha1::{Digest, Sha1};
+        use std::io::{Read as _, Seek as _, SeekFrom};
+
+        fn bstr(out: &mut Vec<u8>, value: &[u8]) {
+            out.extend_from_slice(value.len().to_string().as_bytes());
+            out.push(b':');
+            out.extend_from_slice(value);
+        }
+        // 16 MiB of deterministic "video" + a small subtitle file.
+        let video: Vec<u8> = (0..16 * 1024 * 1024u32)
+            .map(|i| (i.wrapping_mul(31) % 251) as u8)
+            .collect();
+        let srt = b"1\n00:00:01,000 --> 00:00:02,000\nHello\n".to_vec();
+        let piece_length = 256 * 1024u64;
+        let mut pieces = Vec::new();
+        let mut all = video.clone();
+        all.extend_from_slice(&srt);
+        for chunk in all.chunks(piece_length as usize) {
+            pieces.extend_from_slice(&Sha1::digest(chunk));
+        }
+        let mut info = Vec::new();
+        info.extend_from_slice(b"d5:filesl");
+        for (name, len) in [("movie.mp4", video.len()), ("movie.srt", srt.len())] {
+            info.extend_from_slice(b"d6:lengthi");
+            info.extend_from_slice(len.to_string().as_bytes());
+            info.extend_from_slice(b"e4:pathl");
+            bstr(&mut info, name.as_bytes());
+            info.extend_from_slice(b"ee");
+        }
+        info.extend_from_slice(b"e4:name9:LegalTest12:piece lengthi");
+        info.extend_from_slice(piece_length.to_string().as_bytes());
+        info.extend_from_slice(b"e6:pieces");
+        bstr(&mut info, &pieces);
+        info.push(b'e');
+        let mut metainfo = b"d4:info".to_vec();
+        metainfo.extend_from_slice(&info);
+        metainfo.push(b'e');
+
+        let seed_dir = tempfile::tempdir().unwrap();
+        let seed_root = seed_dir.path().join("LegalTest");
+        std::fs::create_dir_all(&seed_root).unwrap();
+        std::fs::write(seed_root.join("movie.mp4"), &video).unwrap();
+        std::fs::write(seed_root.join("movie.srt"), &srt).unwrap();
+        // Safe storage rejects group/world-writable torrent paths;
+        // the test harness umask may create them that way.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in [
+                seed_dir.path().to_path_buf(),
+                seed_root.clone(),
+                seed_root.join("movie.mp4"),
+                seed_root.join("movie.srt"),
+            ] {
+                let mode = if path.is_dir() { 0o700 } else { 0o600 };
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+        }
+
+        let seeder = RqbitBackend::with_network_options(Vec::new(), None, 0, false).unwrap();
+        let seed_id = seeder
+            .restore(
+                metainfo.clone(),
+                AddOptions {
+                    save_path: seed_dir.path().to_path_buf(),
+                    paused: false,
+                },
+            )
+            .unwrap();
+        // Throttle upload so the leecher cannot finish before the
+        // stream reads below (16 MiB at 2 MiB/s).
+        seeder
+            .set_torrent_limits(
+                &seed_id,
+                TorrentLimits {
+                    download_bps: 0,
+                    upload_bps: 2 * 1024 * 1024,
+                },
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let stats = seeder.stats(&seed_id).unwrap();
+            if stats.downloaded >= all.len() as u64 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "seeder never verified: {stats:?}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let seed_addr = seeder.listen_addr().expect("seeder listener");
+        let seed_addr = SocketAddr::from(([127, 0, 0, 1], seed_addr.port()));
+
+        let leech_dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                leech_dir.path(),
+                std::fs::Permissions::from_mode(0o700),
+            )
+            .unwrap();
+        }
+        let leecher = RqbitBackend::with_initial_peers(vec![seed_addr]).unwrap();
+        let leech_id = leecher
+            .add(
+                TorrentSource::Metainfo(metainfo),
+                AddOptions {
+                    // Fresh adds create the job folder themselves.
+                    save_path: leech_dir.path().join("job"),
+                    paused: true,
+                },
+            )
+            .unwrap();
+        // No wait for the initial check: set_file_priorities must
+        // handle an initializing torrent (Play right after add).
+        leecher
+            .set_file_priorities(&leech_id, &[FilePriority::High, FilePriority::Normal])
+            .unwrap();
+        leecher.set_sequential(&leech_id, true).unwrap();
+        leecher.resume(&leech_id).unwrap();
+
+        let before = leecher.stats(&leech_id).unwrap().downloaded;
+        assert!(
+            before < video.len() as u64,
+            "download finished before streaming started ({before} bytes)"
+        );
+        let mut stream = leecher.open_file_stream(&leech_id, 0).unwrap();
+        assert_eq!(stream.len(), video.len() as u64);
+        let mut head = vec![0u8; 64 * 1024];
+        stream.read_exact(&mut head).unwrap();
+        assert_eq!(head, video[..64 * 1024]);
+        let mid = leecher.stats(&leech_id).unwrap().downloaded;
+        println!(
+            "streaming proof: downloaded {before} B at open, {mid} B after first read, \
+             file {} B",
+            video.len()
+        );
+        // Seek near the end: the priority window must fetch those
+        // pieces ahead of the sequential queue.
+        let tail_at = video.len() as u64 - 1000;
+        stream.seek(SeekFrom::Start(tail_at)).unwrap();
+        let mut tail = vec![0u8; 1000];
+        stream.read_exact(&mut tail).unwrap();
+        assert_eq!(tail, video[tail_at as usize..]);
+        drop(stream);
+
+        // Subtitle file streams too.
+        let mut sub = leecher.open_file_stream(&leech_id, 1).unwrap();
+        let mut sub_bytes = Vec::new();
+        sub.read_to_end(&mut sub_bytes).unwrap();
+        assert_eq!(sub_bytes, srt);
+        drop(sub);
+
+        leecher.remove(&leech_id, true).unwrap();
+        seeder.remove(&seed_id, false).unwrap();
     }
 }

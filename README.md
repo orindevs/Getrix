@@ -43,6 +43,14 @@ starting over.
 - **Looks the way you like** — light and dark themes with accent colours,
   a clean first-run setup that checks your browser connection live, and
   a tray icon with pause/resume-all controls.
+- **Signed-in downloads** — sign in to a site inside Getrix on Android
+  and your session cookies are used for that site's downloads; proxy
+  settings are applied to downloads, media and torrents.
+- **Remote control** — optionally control Getrix from another device on
+  your own network with a paired, authenticated connection (off by
+  default).
+- **Stream torrents** — start watching or listening to torrent media
+  while it is still downloading, on desktop.
 
 ## Getting started
 
@@ -61,9 +69,12 @@ starting over.
   unsigned/ad-hoc signed, so macOS may ask you to confirm on first open).
 - **Android** — arm64 APK (Android 7.0+) with background downloads,
   progress notifications with pause/resume/cancel, share-to-Getrix,
-  magnet and `.torrent` intake, video & audio downloads, torrents,
-  Wi-Fi-only mode, and dark/light amber-glass design. A Google Play
-  flavor without YouTube downloading is also built from the same code.
+  magnet and `.torrent` intake, video & audio downloads with built-in
+  merging and audio conversion, torrents, queues/scheduling/categories
+  under Organize, downloads saved to your Downloads folder, Wi-Fi-only
+  mode, and dark/light amber-glass design. The full APK keeps its media
+  tools up to date automatically. A Google Play flavor without YouTube
+  downloading is also built from the same code.
 
 ## License
 

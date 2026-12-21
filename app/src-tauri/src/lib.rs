@@ -666,6 +666,10 @@ fn snapshot_thread(app: tauri::AppHandle) {
     let mut fgs_at = Instant::now() - Duration::from_secs(10);
     #[cfg(target_os = "android")]
     let mut wifi_paused: HashSet<String> = HashSet::new();
+    #[cfg(target_os = "android")]
+    let mut prev_media_states: HashMap<String, String> = HashMap::new();
+    #[cfg(target_os = "android")]
+    let mut media_check_at = Instant::now() - Duration::from_secs(2);
     #[cfg(desktop)]
     let mut last_failure = Instant::now() - Duration::from_secs(3600);
     #[cfg(desktop)]
@@ -1043,20 +1047,65 @@ fn snapshot_thread(app: tauri::AppHandle) {
                 let store = manager.store().lock().unwrap();
                 !matches!(store.get_setting("ui_notifications"), Ok(Some(v)) if v == "0")
             };
-            if notifications_on {
-                for (name, id) in completed_names.iter().zip(completed_ids.iter()) {
-                    let path = rows.iter()
-                        .find(|r| r["id"].as_str() == Some(id.as_str()))
-                        .and_then(|r| {
-                            let sp = r["save_path"].as_str()?;
-                            let f = r["filename"].as_str()?;
-                            Some(Path::new(sp).join(f).to_string_lossy().into_owned())
-                        })
-                        .unwrap_or_default();
-                    dm_media::android::notify_complete(name, &path);
+            // Publish completed downloads to the picked SAF folder or
+            // MediaStore Downloads/Getrix (transition-only: history
+            // from before this feature is not mass-copied on launch),
+            // then notify with the published copy as the tap target.
+            for (name, id) in completed_names.iter().zip(completed_ids.iter()) {
+                if let Some(root) = rows.iter()
+                    .find(|r| r["id"].as_str() == Some(id.as_str()))
+                    .and_then(|r| {
+                        let sp = r["save_path"].as_str()?;
+                        let f = r["filename"].as_str()?;
+                        contained_download_file(sp, f).ok()
+                    })
+                {
+                    android_publish_and_notify(name.clone(), root, notifications_on);
+                } else if notifications_on {
+                    dm_media::android::notify_complete(name, "");
                 }
+            }
+            if notifications_on {
                 for (name, id) in failed_names.iter().zip(failed_ids.iter()) {
                     dm_media::android::notify_failed(name, id);
+                }
+            }
+            // Media (yt-dlp) jobs live outside the downloads table;
+            // publish on the transition to done. Jobs are in-memory
+            // only, so a first-sight "done" is a job that started and
+            // finished between checks, never old history.
+            if media_check_at.elapsed() >= Duration::from_secs(1) {
+                media_check_at = Instant::now();
+                if let Ok(media) = dispatch_command(&manager, "media_jobs", &json!({})) {
+                    let mut seen_media: HashSet<String> = HashSet::new();
+                    if let Some(items) = media["items"].as_array() {
+                        for job in items {
+                            let (Some(id), Some(state)) =
+                                (job["id"].as_str(), job["state"].as_str())
+                            else {
+                                continue;
+                            };
+                            seen_media.insert(id.to_owned());
+                            let was_done =
+                                prev_media_states.get(id).is_some_and(|p| p == "done");
+                            if state == "done" && !was_done {
+                                if let Some(final_path) = job["final_path"].as_str() {
+                                    let root = PathBuf::from(final_path);
+                                    let name = root
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| "Media download".into());
+                                    android_publish_and_notify(
+                                        name,
+                                        root,
+                                        notifications_on,
+                                    );
+                                }
+                            }
+                            prev_media_states.insert(id.to_owned(), state.to_owned());
+                        }
+                    }
+                    prev_media_states.retain(|id, _| seen_media.contains(id));
                 }
             }
             let active_rows: Vec<&Value> = rows.iter()
@@ -2615,6 +2664,279 @@ fn android_open_battery_settings(window: tauri::WebviewWindow) -> Result<(), Val
     Ok(())
 }
 
+/// App-private Netscape cookies file exported by in-app login.
+/// Must match dm_api::login_cookies_path() (GETRIX_DATA_DIR is set
+/// to this same data dir at startup).
+fn login_cookies_path(state: &AppState) -> std::path::PathBuf {
+    state.data_dir.join("login-cookies").join("cookies.txt")
+}
+
+/// Open the in-app sign-in WebView for `url` (https site / YouTube).
+/// Cookies are exported app-private and used via yt-dlp --cookies.
+#[tauri::command]
+fn android_login_open(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<(), Value> {
+    require_main_window(&window)?;
+    let url = url.trim().to_owned();
+    let lower = url.to_ascii_lowercase();
+    if url.len() > 2048
+        || !(lower.starts_with("https://") || lower.starts_with("http://"))
+        || url.chars().any(|c| c.is_control() || c == ' ')
+    {
+        return Err(dm_err_value(DmError::new(
+            "invalid",
+            "sign-in address must be an http(s) URL",
+        )));
+    }
+    // Play flavor: no YouTube sign-in either (compile-time gate).
+    #[cfg(feature = "play-safe")]
+    {
+        let host = lower
+            .split("://")
+            .nth(1)
+            .unwrap_or_default()
+            .split(['/', ':', '?', '#'])
+            .next()
+            .unwrap_or_default();
+        if host == "youtu.be"
+            || host.ends_with("youtube.com")
+            || host.ends_with("youtube-nocookie.com")
+        {
+            return Err(dm_err_value(DmError::new(
+                "unsupported",
+                "YouTube sign-in is not available in this build",
+            )));
+        }
+    }
+    #[cfg(target_os = "android")]
+    {
+        let path = login_cookies_path(&state);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if dm_media::android::login_open(&url, &path.to_string_lossy()) {
+            return Ok(());
+        }
+        return Err(dm_err_value(DmError::new(
+            "login_unavailable",
+            "could not open the sign-in view",
+        )));
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = &state;
+        Err(dm_err_value(DmError::new(
+            "unsupported",
+            "in-app sign-in is only available on Android",
+        )))
+    }
+}
+
+/// Login status for Settings: hosts + cookie count only, never values.
+#[tauri::command]
+fn android_login_status(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Value, Value> {
+    require_main_window(&window)?;
+    let path = login_cookies_path(&state);
+    let mut hosts: Vec<String> = Vec::new();
+    let mut count = 0usize;
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        for line in text.lines() {
+            if line.trim().is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut parts = line.split('\t');
+            if let Some(domain) = parts.next() {
+                if parts.count() >= 6 {
+                    count += 1;
+                    let host = domain.trim_start_matches('.').to_owned();
+                    if !host.is_empty() && !hosts.contains(&host) {
+                        hosts.push(host);
+                    }
+                }
+            }
+        }
+    }
+    hosts.sort();
+    let updated_at = std::fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
+    Ok(json!({
+        "signed_in": count > 0,
+        "hosts": hosts,
+        "cookie_count": count,
+        "updated_at": updated_at,
+    }))
+}
+
+/// Logout: delete the exported cookies file and clear the WebView
+/// cookie store, so neither yt-dlp nor the sign-in view stays
+/// signed in.
+#[tauri::command]
+fn android_login_clear(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), Value> {
+    require_main_window(&window)?;
+    let path = login_cookies_path(&state);
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(dm_err_value(DmError::new(
+                "login_clear_failed",
+                format!("could not delete saved cookies: {e}"),
+            )))
+        }
+    }
+    #[cfg(target_os = "android")]
+    dm_media::android::login_clear_webview();
+    Ok(())
+}
+
+/// SAF/MediaStore storage destination for mobile Settings > Storage:
+/// {available, mode:"saf"|"mediastore", name, uri, writable,
+///  defaultLabel:"Downloads/Getrix", lastError}
+#[tauri::command]
+fn android_storage_status(window: tauri::WebviewWindow) -> Result<Value, Value> {
+    require_main_window(&window)?;
+    #[cfg(target_os = "android")]
+    { Ok(dm_media::android::storage_status()) }
+    #[cfg(not(target_os = "android"))]
+    { Ok(json!({"available": false, "mode": "mediastore", "defaultLabel": "Downloads/Getrix"})) }
+}
+
+/// Launch the system folder picker (ACTION_OPEN_DOCUMENT_TREE); the
+/// picked tree permission is persisted Kotlin-side. Settings re-reads
+/// android_storage_status when the app regains focus.
+#[tauri::command]
+fn android_pick_storage_folder(window: tauri::WebviewWindow) -> Result<bool, Value> {
+    require_main_window(&window)?;
+    #[cfg(target_os = "android")]
+    { Ok(dm_media::android::pick_storage_folder()) }
+    #[cfg(not(target_os = "android"))]
+    { Ok(false) }
+}
+
+/// Forget the picked folder; back to MediaStore Downloads/Getrix.
+#[tauri::command]
+fn android_clear_storage_folder(window: tauri::WebviewWindow) -> Result<Value, Value> {
+    require_main_window(&window)?;
+    #[cfg(target_os = "android")]
+    { Ok(dm_media::android::clear_storage_folder()) }
+    #[cfg(not(target_os = "android"))]
+    { Ok(json!({"available": false, "mode": "mediastore", "defaultLabel": "Downloads/Getrix"})) }
+}
+
+/// yt-dlp version/update status for mobile Settings > Media tools.
+/// Full flavor self-updates (checksum-verified, rollback kept); the
+/// Play flavor reports pinned and never downloads code at runtime.
+#[tauri::command]
+fn android_ytdlp_status(window: tauri::WebviewWindow) -> Result<Value, Value> {
+    require_main_window(&window)?;
+    #[cfg(target_os = "android")]
+    { Ok(dm_media::android::ytdlp_update_status()) }
+    #[cfg(not(target_os = "android"))]
+    { Ok(json!({"available": false})) }
+}
+
+/// Manual yt-dlp update check + install. Network-bound and blocking,
+/// so it runs on a worker thread; the UI shows progress meanwhile.
+#[tauri::command]
+async fn android_ytdlp_update(window: tauri::WebviewWindow) -> Result<Value, Value> {
+    require_main_window(&window)?;
+    #[cfg(target_os = "android")]
+    {
+        tauri::async_runtime::spawn_blocking(dm_media::android::ytdlp_update_now)
+            .await
+            .map_err(|e| json!({"available": false, "lastError": e.to_string()}))
+    }
+    #[cfg(not(target_os = "android"))]
+    { Ok(json!({"available": false})) }
+}
+
+/// Roll yt-dlp back to the previous/bundled copy (Full flavor).
+#[tauri::command]
+async fn android_ytdlp_rollback(window: tauri::WebviewWindow) -> Result<Value, Value> {
+    require_main_window(&window)?;
+    #[cfg(target_os = "android")]
+    {
+        tauri::async_runtime::spawn_blocking(dm_media::android::ytdlp_rollback)
+            .await
+            .map_err(|e| json!({"available": false, "lastError": e.to_string()}))
+    }
+    #[cfg(not(target_os = "android"))]
+    { Ok(json!({"available": false})) }
+}
+
+/// Toggle background yt-dlp auto-update (Full flavor only).
+#[tauri::command]
+fn android_ytdlp_set_auto_update(
+    window: tauri::WebviewWindow,
+    enabled: bool,
+) -> Result<Value, Value> {
+    require_main_window(&window)?;
+    #[cfg(target_os = "android")]
+    { Ok(dm_media::android::ytdlp_set_auto_update(enabled)) }
+    #[cfg(not(target_os = "android"))]
+    { let _ = enabled; Ok(json!({"available": false})) }
+}
+
+/// Copy a just-completed download to the user-visible destination
+/// (picked SAF folder, else MediaStore Download/Getrix — video/audio
+/// collections so gallery/music apps see them), then post the
+/// completion notification pointing at the published copy. Runs on a
+/// worker thread: copying a large file must not stall the snapshot
+/// loop (FGS progress, Wi-Fi gate). Publish failure keeps the file in
+/// the app folder and the notification opens that copy instead.
+#[cfg(target_os = "android")]
+fn android_publish_and_notify(name: String, root: PathBuf, notify: bool) {
+    std::thread::Builder::new()
+        .name("getrix-publish".into())
+        .spawn(move || {
+            let targets = dm_media::publish_plan::publish_targets(&root);
+            let mut published_uri: Option<String> = None;
+            if targets.is_empty() {
+                eprintln!("getrix: nothing to publish for {name} ({})", root.display());
+            }
+            for target in &targets {
+                let (ok, uri, destination, error) = dm_media::android::publish_completed(
+                    &target.source.to_string_lossy(),
+                    &target.relative_dir,
+                );
+                if ok {
+                    if published_uri.is_none() {
+                        published_uri = uri;
+                    }
+                    eprintln!(
+                        "getrix: published {} to {}",
+                        target.source.display(),
+                        destination.as_deref().unwrap_or("Downloads/Getrix")
+                    );
+                } else {
+                    eprintln!(
+                        "getrix: publish failed for {}: {}",
+                        target.source.display(),
+                        error.as_deref().unwrap_or("unknown error")
+                    );
+                }
+            }
+            if notify {
+                let open_target = published_uri
+                    .unwrap_or_else(|| root.to_string_lossy().into_owned());
+                dm_media::android::notify_complete(&name, &open_target);
+            }
+        })
+        .ok();
+}
+
 /// Native application menu bar — macOS only (platform convention).
 /// Windows/Linux use the in-app hamburger menu in the header instead:
 /// the native Win32/GTK menu bar renders white and clashes with the
@@ -3177,6 +3499,16 @@ pub fn run() {
             set_ui_setting,
             android_system_status,
             android_open_battery_settings,
+            android_login_open,
+            android_login_status,
+            android_login_clear,
+            android_storage_status,
+            android_pick_storage_folder,
+            android_clear_storage_folder,
+            android_ytdlp_status,
+            android_ytdlp_update,
+            android_ytdlp_rollback,
+            android_ytdlp_set_auto_update,
             experimental_offline_export,
             experimental_site_capture,
             experimental_site_capture_cancel,

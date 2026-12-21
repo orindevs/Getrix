@@ -208,6 +208,15 @@ pub fn quickjs_runtime() -> Option<JsRuntime> {
     }
 }
 
+/// Bundled LGPL ffmpeg for yt-dlp `--ffmpeg-location`:
+/// `libffmpeg.so` in nativeLibraryDir (main jniLibs, both flavors;
+/// arm64 only — x86_64 emulator builds resolve to `None` and keep
+/// the honest no-ffmpeg downgrade). yt-dlp derives the ffprobe
+/// companion name `libffprobe.so` from this filename.
+pub fn ffmpeg_location() -> Option<PathBuf> {
+    crate::ffmpeg::bundled_ffmpeg_in(&native_lib_dir()?)
+}
+
 /// Drain queued share/deep-link intents from Kotlin GetrixBridge.
 /// Returns links (http/magnet/getrix/file path to copied .torrent).
 pub fn drain_incoming_links() -> Vec<String> {
@@ -368,6 +377,160 @@ pub fn open_battery_settings() {
         env.call_static_method(
             &class,
             "openBatterySettings",
+            "(Landroid/content/Context;)V",
+            &[JValue::Object(ctx)],
+        )
+        .ok()?;
+        Some(())
+    });
+}
+
+/// Call a Kotlin @JvmStatic (Context, String...) -> String method on an
+/// app class; "" on any JNI failure (exception cleared by with_env).
+fn call_string_method(class: &str, method: &str, args: &[&str]) -> String {
+    let class = class.to_owned();
+    let method = method.to_owned();
+    let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+    with_env(|env, ctx| {
+        let class = load_app_class(env, &class).ok()?;
+        let mut jargs: Vec<JValue> = vec![JValue::Object(ctx)];
+        let mut owned: Vec<JObject> = Vec::new();
+        for arg in &args {
+            owned.push(jstr(env, arg)?);
+        }
+        for obj in &owned {
+            jargs.push(JValue::Object(obj));
+        }
+        let sig = format!(
+            "(Landroid/content/Context;{})Ljava/lang/String;",
+            "Ljava/lang/String;".repeat(args.len())
+        );
+        let result = env.call_static_method(&class, &method, &sig, &jargs).ok()?;
+        let obj = result.l().ok()?;
+        let jstr: jni::objects::JString = obj.into();
+        env.get_string(&jstr).ok().map(String::from)
+    })
+    .unwrap_or_default()
+}
+
+/// Storage destination status for Settings:
+/// {available, mode:"saf"|"mediastore", name, uri, writable,
+///  defaultLabel:"Downloads/Getrix", lastError}
+pub fn storage_status() -> serde_json::Value {
+    let text = call_string_method("com.getrix.app.StorageFolder", "statusJson", &[]);
+    serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({"available": false}))
+}
+
+/// Launch the SAF folder picker (ACTION_OPEN_DOCUMENT_TREE). The pick
+/// is persisted Kotlin-side (takePersistableUriPermission); Settings
+/// re-reads storage_status() when the app regains focus. False when no
+/// activity is alive to host the picker.
+pub fn pick_storage_folder() -> bool {
+    with_env(|env, ctx| {
+        let class = load_app_class(env, "com.getrix.app.StorageFolder").ok()?;
+        let result = env
+            .call_static_method(
+                &class,
+                "pickFolder",
+                "(Landroid/content/Context;)Z",
+                &[JValue::Object(ctx)],
+            )
+            .ok()?;
+        result.z().ok()
+    })
+    .unwrap_or(false)
+}
+
+/// Forget the picked SAF folder (releases the persisted permission);
+/// completed downloads go back to MediaStore Downloads/Getrix.
+pub fn clear_storage_folder() -> serde_json::Value {
+    let text = call_string_method("com.getrix.app.StorageFolder", "clearFolder", &[]);
+    serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({"available": false}))
+}
+
+/// yt-dlp self-update status for Settings > Media tools:
+/// {available, selfUpdateAllowed, pinned, activeVersion,
+///  bundledVersion, previousVersion, autoUpdate, updating,
+///  lastCheckAt, lastError}. Play flavor reports pinned=true and the
+/// Kotlin side never touches the network there.
+pub fn ytdlp_update_status() -> serde_json::Value {
+    let text = call_string_method("com.getrix.app.YtDlpBridge", "updateStatusJson", &[]);
+    serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({"available": false}))
+}
+
+/// Manual yt-dlp check + install (Full flavor; checksum-verified,
+/// previous copy kept for rollback). Blocking network + smoke test —
+/// call off the UI/snapshot thread. Returns the status JSON.
+pub fn ytdlp_update_now() -> serde_json::Value {
+    let text = call_string_method("com.getrix.app.YtDlpBridge", "updateNowJson", &[]);
+    serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({"available": false}))
+}
+
+/// Roll yt-dlp back to the previous (or bundled pinned) copy.
+/// Returns the status JSON.
+pub fn ytdlp_rollback() -> serde_json::Value {
+    let text = call_string_method("com.getrix.app.YtDlpBridge", "rollbackJson", &[]);
+    serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({"available": false}))
+}
+
+/// Enable/disable background yt-dlp auto-update (Full flavor only;
+/// ignored when pinned). Returns the status JSON.
+pub fn ytdlp_set_auto_update(enabled: bool) -> serde_json::Value {
+    let text = call_string_method(
+        "com.getrix.app.YtDlpBridge",
+        "setAutoUpdateJson",
+        &[if enabled { "1" } else { "0" }],
+    );
+    serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({"available": false}))
+}
+
+/// Copy one finished file to the picked SAF folder or MediaStore
+/// Download/Getrix (video/audio collections, so gallery/music apps see
+/// them). Blocking copy — call off the snapshot/UI thread. Returns
+/// (ok, published content:// uri, destination label, error).
+pub fn publish_completed(
+    path: &str,
+    relative_dir: &str,
+) -> (bool, Option<String>, Option<String>, Option<String>) {
+    let text = call_string_method(
+        "com.getrix.app.PublishDownload",
+        "publishJson",
+        &[path, relative_dir],
+    );
+    crate::publish_plan::parse_publish_result(&text)
+}
+
+/// Open the in-app sign-in WebView (Kotlin LoginActivity) for
+/// `url`; exported cookies land at `cookies_path` (app-private).
+/// Returns false when the JNI call could not be made.
+pub fn login_open(url: &str, cookies_path: &str) -> bool {
+    with_env(|env, ctx| {
+        let class = load_app_class(env, "com.getrix.app.LoginCookies").ok()?;
+        let (u, path) = (jstr(env, url)?, jstr(env, cookies_path)?);
+        env.call_static_method(
+            &class,
+            "openLogin",
+            "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)V",
+            &[
+                JValue::Object(ctx),
+                JValue::Object(&u),
+                JValue::Object(&path),
+            ],
+        )
+        .ok()?;
+        Some(())
+    })
+    .is_some()
+}
+
+/// Logout: clear the WebView cookie store/storage (the exported
+/// cookies file itself is deleted by the Rust caller).
+pub fn login_clear_webview() {
+    with_env(|env, ctx| {
+        let class = load_app_class(env, "com.getrix.app.LoginCookies").ok()?;
+        env.call_static_method(
+            &class,
+            "clearLogin",
             "(Landroid/content/Context;)V",
             &[JValue::Object(ctx)],
         )

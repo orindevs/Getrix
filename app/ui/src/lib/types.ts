@@ -118,6 +118,8 @@ export interface BackendSettings {
   auto_extract: boolean;
   /** Days of history search archive to keep; 0 = forever. */
   history_retention_days: number;
+  /** Global proxy URL (http/https/socks5/socks5h); "" = direct. */
+  proxy_url: string;
 }
 
 export interface ProbeResult {

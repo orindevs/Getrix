@@ -1,0 +1,247 @@
+/* Mobile density + responsive scaling + settings categories +
+   onboarding redesign. Loaded AFTER mobile.css; overrides only.
+   Qasim: "looks very big on phone" — type, padding and chrome come
+   down ~12-18% while touch targets stay >=40px (44px for primary
+   actions). Three width bands:
+     <=360px  compact phones (small width, landscape splits)
+     361-599  standard phones
+     >=600px  large phones / foldables / tablets (two-column settings)
+   Height band: short landscape keeps onboarding usable. */
+
+.m-app {
+  --m-r-sm: 9px; --m-r-md: 12px; --m-r-lg: 16px; --m-r-xl: 20px;
+  --m-nav-h: 72px;
+  font-size: 14px;
+}
+
+/* Header: large-title kept, scaled down */
+.m-header { padding: calc(12px + env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) 4px max(16px, env(safe-area-inset-left)); gap: 8px; }
+.m-header h1 { font-size: 26px; }
+.m-header-sub { font-size: 12.5px; margin-top: 2px; }
+.m-eyebrow { font-size: 10px; }
+.m-header-logo { width: 40px; height: 40px; border-radius: 13px; }
+.m-main { padding: 4px max(16px, env(safe-area-inset-right)) calc(var(--m-nav-h) + 12px + env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left)); }
+.m-note { font-size: 12.5px; line-height: 1.4; }
+.m-error { font-size: 13px; }
+.m-section-title { font-size: 16px; margin: 18px 0 8px; }
+.m-empty { padding: 40px 20px 28px; gap: 8px; line-height: 1.45; }
+.m-empty svg { width: 36px; height: 36px; padding: 10px; border-radius: 15px; }
+.m-banner { padding: 8px 10px; font-size: 12.5px; border-radius: var(--m-r-md); }
+
+/* Cards / rows */
+.m-card-list { gap: 8px; }
+.m-card { padding: 12px; border-radius: var(--m-r-lg); }
+.m-card-kind { width: 38px; height: 38px; border-radius: 12px; }
+.m-card-name { font-size: 14.5px; }
+.m-card-sub, .m-card-meta, .m-card-error { font-size: 12.5px; }
+.m-card-meta { margin-top: 6px; gap: 4px 12px; }
+.m-progress { height: 5px; margin-top: 9px; }
+.m-chip-row { gap: 6px; margin: 6px 0; }
+.m-chip { min-height: 40px; padding: 6px 12px; font-size: 13px; }
+
+/* Buttons / forms */
+.m-btn { min-height: 46px; padding: 10px 16px; font-size: 14px; }
+.m-btn-small { min-height: 42px; padding: 6px 12px; font-size: 13px; }
+.m-btn-row { gap: 6px; margin-top: 10px; }
+.m-icon-btn { width: 42px; height: 42px; }
+.m-form { gap: 10px; }
+.m-field { font-size: 13px; gap: 5px; }
+.m-input-row input, .m-input-row textarea { padding: 11px 12px; font-size: 14.5px; min-height: 46px; }
+.m-segmented { margin-bottom: 10px; }
+.m-seg { min-height: 42px; font-size: 13.5px; padding: 8px 0; }
+.m-media-hero { gap: 10px; }
+.m-media-hero .m-input-row, .m-sheet .m-input-row { border-radius: 16px; }
+.m-media-hero .m-input-row input, .m-sheet .m-input-row input, .m-sheet .m-input-row textarea { min-height: 44px; font-size: 14.5px; }
+.m-quality-grid { gap: 8px; }
+.m-quality { padding: 12px; min-height: 68px; border-radius: 15px; }
+.m-quality-label { font-size: 15.5px; }
+.m-quality-hint { font-size: 12px; }
+.m-format-row { padding: 11px 12px; font-size: 13.5px; min-height: 46px; border-radius: 14px; }
+.m-file-row { min-height: 44px; padding: 8px 10px; font-size: 13px; }
+.m-search-row { border-radius: 16px; padding-left: 14px; margin-top: 6px; }
+.m-search-row input { font-size: 14.5px; min-height: 42px; }
+.m-subs, .m-playlist { padding: 12px; border-radius: 15px; gap: 6px; }
+.m-select { padding: 10px 12px; font-size: 14.5px; min-height: 46px; }
+
+/* Panels + settings look: flatter grouped list, small-caps titles,
+   hairline-separated rows instead of loose stacked blocks. */
+.m-panel { padding: 16px; margin-top: 8px; gap: 10px; border-radius: 18px; }
+.m-panel-title {
+  font-size: 12px; font-weight: 700; letter-spacing: 0.09em;
+  text-transform: uppercase; color: var(--m-muted);
+}
+.m-setting-row { gap: 12px; padding-block: 2px; }
+.m-setting-row p:first-child { font-size: 14px; font-weight: 550; }
+.m-setting-label { font-size: 14px; font-weight: 550; margin-top: 6px; }
+.m-switch { width: 52px; height: 42px; }
+.m-switch::before { inset: 7px 2px; }
+.m-switch span { width: 20px; height: 20px; margin-left: 7px; }
+.m-switch-on span { transform: translateX(18px); }
+.m-accent-row { gap: 6px; margin: 6px 0; }
+.m-accent-swatch { min-width: 50px; min-height: 52px; padding: 7px 4px; font-size: 11.5px; border-radius: var(--m-r-md); }
+.m-accent-dot { width: 20px; height: 20px; }
+.m-about-name { font-size: 16px; }
+.m-org-name { font-size: 15px; }
+.m-org-shortcut { min-height: 58px; border-radius: 14px; padding: 10px 2px 8px; }
+
+/* Settings category nav (sticky under the header) */
+.m-settings-cats {
+  position: sticky; top: 0; z-index: 5;
+  display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none;
+  padding: 8px 2px; margin: 0 -2px;
+  background: color-mix(in oklab, var(--m-bg) 88%, transparent);
+  -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px);
+}
+.m-settings-cats::-webkit-scrollbar { display: none; }
+.m-settings-cat {
+  flex: none; min-height: 38px; padding: 6px 13px; cursor: pointer;
+  border: 1px solid var(--m-line); border-radius: 999px;
+  background: var(--m-surface); color: var(--m-muted);
+  font-size: 13px; font-weight: 550;
+}
+.m-settings-cat-on {
+  background: var(--m-amber); border-color: var(--m-amber);
+  color: var(--m-amber-ink); font-weight: 650;
+}
+/* Category filtering: container carries m-settings-show-<cat>. */
+.m-settings-show-downloads .m-panel:not([data-category="downloads"]),
+.m-settings-show-network .m-panel:not([data-category="network"]),
+.m-settings-show-media .m-panel:not([data-category="media"]),
+.m-settings-show-appearance .m-panel:not([data-category="appearance"]),
+.m-settings-show-organize .m-panel:not([data-category="organize"]),
+.m-settings-show-about .m-panel:not([data-category="about"]) { display: none; }
+
+/* Bottom nav / FAB (footer shape kept, scaled) */
+.m-nav { border-radius: 22px; padding: 6px 8px; bottom: calc(8px + env(safe-area-inset-bottom)); }
+.m-nav-btn { min-height: 46px; font-size: 11.5px; padding: 5px 0 3px; gap: 2px; }
+.m-fab { width: 52px; height: 52px; border-radius: 17px; margin: 0 4px; }
+
+/* Sheets */
+.m-sheet { padding: 6px max(16px, env(safe-area-inset-right)) calc(16px + env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left)); }
+.m-sheet-head { margin-bottom: 10px; }
+.m-sheet-head h2 { font-size: 16.5px; }
+.m-detail-rows > div { padding: 7px 0; font-size: 13px; }
+.m-thumb { border-radius: 12px; margin-bottom: 6px; }
+.m-splash-glass { gap: 12px; padding: 28px 36px; border-radius: 24px; }
+.m-splash-word { font-size: 24px; }
+
+/* ── Onboarding redesign ──────────────────────────────────────────
+   Top bar (progress + Skip), centred step card with icon medallion,
+   clickable dots, fixed Back/Next footer. Swipe + arrow keys are
+   handled in the component; motion respects reduced-motion below. */
+.m-onboard {
+  justify-content: flex-start; gap: 0; text-align: left;
+  padding: calc(14px + env(safe-area-inset-top)) max(20px, env(safe-area-inset-right)) calc(16px + env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
+}
+.m-onboard-top {
+  width: 100%; max-width: 440px; margin-inline: auto;
+  display: flex; align-items: center; gap: 12px;
+}
+.m-onboard-progress {
+  flex: 1; height: 4px; border-radius: 2px; overflow: hidden;
+  background: color-mix(in oklab, var(--m-muted) 30%, var(--m-surface));
+}
+.m-onboard-progress-fill {
+  height: 100%; background: var(--m-amber); border-radius: 2px;
+  transition: width 0.32s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.m-onboard-skip {
+  flex: none; min-height: 40px; padding: 6px 10px; cursor: pointer;
+  border: 0; background: transparent; color: var(--m-muted);
+  font-size: 13.5px; font-weight: 600;
+}
+.m-onboard-card {
+  flex: 1; width: 100%; max-width: 440px; margin-inline: auto;
+  display: flex; flex-direction: column; justify-content: center;
+  gap: 12px; padding-block: 20px; touch-action: pan-y;
+  animation: m-onboard-step 0.3s cubic-bezier(0.22, 1, 0.36, 1);
+}
+@keyframes m-onboard-step {
+  from { opacity: 0; transform: translateX(14px); }
+  to { opacity: 1; transform: none; }
+}
+.m-onboard-icon {
+  width: 60px; height: 60px; border-radius: 19px;
+  display: grid; place-items: center; color: var(--m-amber);
+  background: var(--m-nav-wash); border: 1px solid var(--m-glass-line);
+  box-shadow: inset 0 1px 0 var(--m-glass-hi);
+}
+.m-onboard h2 { font-size: 25px; line-height: 1.15; }
+.m-onboard p { font-size: 14.5px; line-height: 1.55; max-width: 400px; }
+.m-onboard-count { font-size: 12px; font-weight: 650; letter-spacing: 0.07em; text-transform: uppercase; color: var(--m-muted); }
+.m-onboard-foot {
+  width: 100%; max-width: 440px; margin-inline: auto;
+  display: flex; flex-direction: column; gap: 10px;
+}
+.m-onboard-dots { justify-content: center; gap: 6px; }
+.m-onboard-dots button {
+  width: 28px; height: 28px; padding: 0; cursor: pointer;
+  border: 0; background: transparent; display: grid; place-items: center;
+}
+.m-dot { width: 7px; height: 7px; transition: width 0.25s ease, background 0.25s ease; }
+.m-dot-on { width: 20px; border-radius: 4px; }
+.m-onboard-actions { display: flex; gap: 8px; align-items: center; }
+.m-onboard-actions .m-btn-primary { flex: 1; }
+.m-onboard .m-btn-block { max-width: none; margin-top: 0; }
+
+/* ── Small widths ─────────────────────────────────────────────── */
+@media (max-width: 360px) {
+  .m-app { font-size: 13.5px; --m-nav-h: 68px; }
+  .m-header { padding-inline: max(12px, env(safe-area-inset-left)) max(12px, env(safe-area-inset-right)); }
+  .m-header h1 { font-size: 23px; }
+  .m-header-logo { width: 36px; height: 36px; border-radius: 12px; }
+  .m-main { padding-inline: max(12px, env(safe-area-inset-left)) max(12px, env(safe-area-inset-right)); }
+  .m-panel { padding: 14px; border-radius: 16px; }
+  .m-card { padding: 11px; }
+  .m-card-kind { width: 34px; height: 34px; }
+  .m-chip { padding: 6px 10px; font-size: 12.5px; }
+  .m-accent-swatch { min-width: 46px; }
+  .m-quality { padding: 10px; min-height: 62px; }
+  .m-quality-label { font-size: 14.5px; }
+  .m-nav-btn { font-size: 11px; }
+  .m-fab { width: 48px; height: 48px; }
+  .m-onboard { padding-inline: max(16px, env(safe-area-inset-left)) max(16px, env(safe-area-inset-right)); }
+  .m-onboard h2 { font-size: 22px; }
+  .m-onboard-icon { width: 52px; height: 52px; border-radius: 16px; }
+  .m-org-shortcuts { grid-template-columns: repeat(2, 1fr); }
+}
+
+/* ── Large widths: foldables / tablets ────────────────────────── */
+@media (min-width: 600px) {
+  .m-header, .m-main { max-width: 760px; }
+  .m-header h1 { font-size: 30px; }
+  .m-main { padding-inline: max(24px, env(safe-area-inset-left)) max(24px, env(safe-area-inset-right)); }
+  .m-nav { max-width: 620px; }
+  .m-sheet { max-width: 760px; }
+  .m-quality-grid { grid-template-columns: repeat(4, 1fr); }
+  .m-settings-grid {
+    display: grid; grid-template-columns: 1fr 1fr;
+    gap: 8px; align-items: start;
+  }
+  .m-settings-grid .m-panel { margin-top: 0; }
+  .m-settings-cats { grid-column: 1 / -1; }
+  .m-onboard-card, .m-onboard-top, .m-onboard-foot { max-width: 520px; }
+  .m-onboard h2 { font-size: 28px; }
+}
+@media (min-width: 900px) {
+  .m-header, .m-main { max-width: 880px; }
+}
+
+/* Short landscape: onboarding must not scroll its footer away. */
+@media (max-height: 480px) {
+  .m-onboard-card { padding-block: 10px; gap: 8px; }
+  .m-onboard-icon { width: 44px; height: 44px; border-radius: 14px; }
+  .m-onboard h2 { font-size: 21px; }
+  .m-onboard p { font-size: 13.5px; line-height: 1.45; }
+  .m-header h1 { font-size: 22px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .m-onboard-card { animation: none !important; }
+  .m-onboard-progress-fill, .m-dot { transition: none !important; }
+}
+@media (forced-colors: active) {
+  .m-settings-cat, .m-onboard-icon { border-color: CanvasText; }
+  .m-settings-cat-on { background: Highlight; color: HighlightText; forced-color-adjust: none; }
+  .m-onboard-progress-fill { background: Highlight; forced-color-adjust: none; }
+}

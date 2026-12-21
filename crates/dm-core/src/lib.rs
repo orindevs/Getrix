@@ -8,6 +8,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod error;
 pub mod new_output;
+pub mod proxy;
 pub mod rules;
 pub mod schedule;
 pub mod state;

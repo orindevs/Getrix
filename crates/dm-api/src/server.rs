@@ -19,7 +19,7 @@ use crate::manager::{AddParams, DownloadManager};
 use crate::{Envelope, MAX_MESSAGE_BYTES, PROTOCOL_VERSION};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use dm_core::{DmError, DownloadState, PatternType};
-use dm_engine::probe::{probe, probe_client};
+use dm_engine::probe::{probe, probe_client_with_proxy};
 use dm_store::{ListFilter, Store};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -272,6 +272,7 @@ impl ApiServer {
         }
         // Phone dashboard: restart a previously enabled LAN listener before
         // the UI asks for status (best effort; never blocks startup).
+        crate::remote_listener::register_manager(&manager);
         crate::remote_listener::autostart(&manager);
         Ok(Self {
             addr,
@@ -1200,7 +1201,24 @@ fn dispatch_inner(
     // Media/component commands are served by the dm-media manager
     // (docs/06); they do not touch the download queue manager.
     if cmd.starts_with("media_") || cmd.starts_with("components_") {
-        return crate::media::dispatch_media(cmd, p);
+        // Global defaults: configured proxy + Android in-app-login
+        // cookies file. Explicit per-request fields still win inside
+        // dispatch_media; extension callers cannot set those fields
+        // (authorize allowlist) but their probes/downloads do use
+        // the user's own proxy/login, which is the point of both.
+        let proxy = {
+            let store = manager.store().lock().unwrap_or_else(|e| e.into_inner());
+            crate::configured_proxy(&store)
+                .map_err(|e| DmError::new("invalid_proxy", format!("invalid proxy setting: {e}")))?
+        };
+        let defaults = crate::media::MediaDefaults {
+            proxy,
+            #[cfg(target_os = "android")]
+            cookies_file: crate::login_cookies_file(),
+            #[cfg(not(target_os = "android"))]
+            cookies_file: None,
+        };
+        return crate::media::dispatch_media(cmd, p, &defaults);
     }
     match cmd {
         "torrent_inspect" => inspect_torrent(p),
@@ -1333,7 +1351,12 @@ fn dispatch_inner(
         | "torrent_remove_tracker"
         | "torrent_set_files"
         | "torrent_set_limits"
-        | "torrent_set_sequential" => {
+        | "torrent_set_sequential"
+        // Desktop-only by construction: the extension/CLI allowlists
+        // in authorize() do not name these, so only the desktop UI
+        // can mint stream capability URLs or launch a player.
+        | "torrent_play"
+        | "torrent_stream_stop" => {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             return manager.torrent_command(&req_str(p, "id")?, cmd, p);
             #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
@@ -1476,7 +1499,14 @@ fn dispatch_inner(
                     format!("probe supports http/https only: {url}"),
                 ));
             }
-            let client = probe_client().map_err(|e| e.to_dm_error())?;
+            let proxy = {
+                let store = manager.store().lock().unwrap_or_else(|e| e.into_inner());
+                crate::configured_proxy(&store).map_err(|e| {
+                    DmError::new("invalid_proxy", format!("invalid proxy setting: {e}"))
+                })?
+            };
+            let client =
+                probe_client_with_proxy(proxy.as_deref()).map_err(|e| e.to_dm_error())?;
             let probed = probe(&url, &client).map_err(|e| e.to_dm_error())?;
             Ok(json!({
                 "final_url": probed.final_url,
@@ -1914,6 +1944,16 @@ fn dispatch_inner(
                 Err(message) => Err(DmError::new("remote_unavailable", message)),
             }
         }
+        // Desktop-only by allowlist construction: Extension/Cli
+        // authorize() deny every command not explicitly listed, so a
+        // loopback token or extension can never mint a pairing code
+        // or revoke devices.
+        "remote_pair_begin" => crate::remote_listener::begin_pairing()
+            .map_err(|message| DmError::new("remote_unavailable", message)),
+        "remote_revoke" => {
+            let id = req_str(p, "id")?;
+            Ok(crate::remote_listener::revoke_device(&id))
+        }
         "lookup_source" => {
             // Exact stored-URL match across the full database (used by the
             // add dialog's duplicate prompt before anything is created).
@@ -2180,6 +2220,13 @@ fn settings_payload(manager: &DownloadManager) -> Result<Value, DmError> {
             .filter(|n| (0..=36_500).contains(n))
             .unwrap_or(0),
         "ui_language": read("ui_language").unwrap_or_default(),
+        // Validated at save time; a corrupt stored value reads as
+        // off here but fails closed at dispatch (configured_proxy).
+        "proxy_url": dm_core::proxy::proxy_setting(read("proxy_url").as_deref())
+            .ok()
+            .flatten()
+            .map(|p| p.url)
+            .unwrap_or_default(),
     }))
 }
 
@@ -2276,6 +2323,18 @@ fn apply_settings(
                     })?;
                 writes.push(("history_retention_days", n.to_string()));
             }
+            "proxy_url" => {
+                let s = value
+                    .as_str()
+                    .ok_or_else(|| invalid("proxy_url must be a string"))?;
+                // Empty = off. Anything else must validate now, so a
+                // typo can never silently mean "direct connection".
+                let normalized = dm_core::proxy::proxy_setting(Some(s))
+                    .map_err(|e| invalid(format!("proxy_url: {e}")))?
+                    .map(|p| p.url)
+                    .unwrap_or_default();
+                writes.push(("proxy_url", normalized));
+            }
             "ui_language" => {
                 let s = value
                     .as_str()
@@ -2287,7 +2346,7 @@ fn apply_settings(
             }
             other => {
                 return Err(invalid(format!("unknown setting: {other}"))
-                    .with_hint("supported: auto_resume, max_parallel, global_speed_limit_bps, default_connections, default_save_path, on_complete, auto_extract, history_retention_days, torrent_listen_port, torrent_dht_enabled, ui_language"));
+                    .with_hint("supported: auto_resume, max_parallel, global_speed_limit_bps, default_connections, default_save_path, on_complete, auto_extract, history_retention_days, torrent_listen_port, torrent_dht_enabled, ui_language, proxy_url"));
             }
         }
     }
@@ -2680,6 +2739,15 @@ fn redact_secrets(value: &mut Value, caller: Caller) {
                             remove.push(key.clone());
                         }
                     }
+                    "proxy_url" => {
+                        if caller != Caller::Desktop {
+                            if let Some(raw) = v.as_str() {
+                                *v = json!(dm_core::proxy::parse_proxy_url(raw)
+                                    .map(|p| p.redacted())
+                                    .unwrap_or_default());
+                            }
+                        }
+                    }
                     "cookie"
                     | "authorization"
                     | "proxy-authorization"
@@ -2810,6 +2878,8 @@ mod tests {
             "history_search",
             "remote_set",
             "remote_status",
+            "remote_pair_begin",
+            "remote_revoke",
             "components_install",
             "components_rollback",
             "media_download",
@@ -2824,6 +2894,9 @@ mod tests {
             "get_details",
             "lookup_source",
             "torrent_add_magnet",
+            // Stream capability URLs / player launch are desktop-only.
+            "torrent_play",
+            "torrent_stream_stop",
         ] {
             let err =
                 dispatch_command_for_caller(&mgr, Caller::Extension, cmd, &json!({})).unwrap_err();
@@ -2875,9 +2948,14 @@ mod tests {
         let mgr = manager();
         for cmd in [
             "remote_set",
+            "remote_status",
+            "remote_pair_begin",
+            "remote_revoke",
             "components_install",
             "history_clear",
             "queue_create",
+            "torrent_play",
+            "torrent_stream_stop",
         ] {
             let err = dispatch_command_for_caller(&mgr, Caller::Cli, cmd, &json!({})).unwrap_err();
             assert_eq!(err.code, "forbidden", "{cmd}");
@@ -3023,6 +3101,48 @@ mod tests {
         assert!(settings.get("default_save_path").is_some());
         assert!(settings.get("torrent_listen_port").is_none());
         assert!(settings.get("auto_extract").is_none());
+    }
+
+    #[test]
+    fn proxy_setting_validated_and_redacted_for_non_desktop() {
+        let mgr = manager();
+        // Invalid proxy is rejected at save time, changing nothing.
+        assert!(dispatch_command(
+            &mgr,
+            "set_settings",
+            &json!({"values": {"proxy_url": "socks5://127.0.0.1"}}),
+        )
+        .is_err());
+        assert!(dispatch_command(
+            &mgr,
+            "set_settings",
+            &json!({"values": {"proxy_url": "gopher://127.0.0.1:70"}}),
+        )
+        .is_err());
+        let saved = dispatch_command(
+            &mgr,
+            "set_settings",
+            &json!({"values": {"proxy_url": "socks5h://user:SECRET@127.0.0.1:1080"}}),
+        )
+        .unwrap();
+        assert_eq!(saved["proxy_url"], "socks5h://user:SECRET@127.0.0.1:1080");
+        // CLI/extension callers never see proxy credentials.
+        for caller in [Caller::Cli, Caller::Extension] {
+            let settings =
+                dispatch_command_for_caller(&mgr, caller, "get_settings", &json!({})).unwrap();
+            assert!(
+                !settings.to_string().contains("SECRET"),
+                "{caller:?} leaked proxy credentials: {settings}"
+            );
+        }
+        // Empty turns it off.
+        let cleared = dispatch_command(
+            &mgr,
+            "set_settings",
+            &json!({"values": {"proxy_url": ""}}),
+        )
+        .unwrap();
+        assert_eq!(cleared["proxy_url"], "");
     }
 
     #[test]

@@ -19,6 +19,50 @@ object YtDlpBridge {
     @JvmStatic
     fun init(context: Context) {
         appContext = context.applicationContext
+        // Full flavor only (runner no-ops when pinned): throttled
+        // background yt-dlp auto-update, checksum-verified with
+        // rollback. Fire-and-forget; failures land in status lastError.
+        runCatching { YtDlp.runner.maybeAutoUpdate(context.applicationContext) }
+    }
+
+    // Settings > Media tools, called from Rust (dm-media android.rs)
+    // with the (Context, String...) -> String JNI shape. Blocking;
+    // Rust calls these off the main thread. Play returns pinned
+    // status and never touches the network.
+
+    @JvmStatic
+    fun updateStatusJson(context: Context): String = try {
+        YtDlp.runner.updateStatusJson(context.applicationContext)
+    } catch (t: Throwable) {
+        JSONObject().put("available", false)
+            .put("lastError", t.message ?: t.javaClass.simpleName).toString()
+    }
+
+    @JvmStatic
+    fun updateNowJson(context: Context): String = try {
+        YtDlp.runner.updateNowJson(context.applicationContext, force = true)
+    } catch (t: Throwable) {
+        JSONObject().put("available", false)
+            .put("lastError", t.message ?: t.javaClass.simpleName).toString()
+    }
+
+    @JvmStatic
+    fun rollbackJson(context: Context): String = try {
+        YtDlp.runner.rollbackJson(context.applicationContext)
+    } catch (t: Throwable) {
+        JSONObject().put("available", false)
+            .put("lastError", t.message ?: t.javaClass.simpleName).toString()
+    }
+
+    /** arg: "1" enable auto-update, "0" disable (Full flavor only). */
+    @JvmStatic
+    fun setAutoUpdateJson(context: Context, enabled: String): String = try {
+        YtDlp.runner.setAutoUpdateJson(
+            context.applicationContext, enabled == "1",
+        )
+    } catch (t: Throwable) {
+        JSONObject().put("available", false)
+            .put("lastError", t.message ?: t.javaClass.simpleName).toString()
     }
 
     @JvmStatic

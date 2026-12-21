@@ -733,9 +733,9 @@ function DownloadsSection({ q }: { q: string }) {
         <span className="status-pill">127.0.0.1</span>
       </SetRow>
       <RemoteDashboardRow q={q} />
-      <SetRow label="Proxies" desc="Per-site proxy configuration is not available in this interface." q={q}>
-        <span className="status-pill">Unavailable</span>
-      </SetRow>
+      <BackendSettingsGate><SetRow label="Proxy" desc="Global proxy for direct downloads and media, applied right away; torrents use it after the torrent engine restarts and need socks5:// or socks5h:// (with an http proxy torrents are blocked, never direct). Empty = no proxy. Example: socks5://127.0.0.1:1080" q={q}>
+        <TextRow label="Proxy URL" width={340} value={settings?.proxy_url ?? ""} onCommit={(s) => void save({ proxy_url: s.trim() })} />
+      </SetRow></BackendSettingsGate>
       <VideoToolsSection q={q} />
     </>
   );

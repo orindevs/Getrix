@@ -1334,3 +1334,10 @@ button.preset-row { display: flex; align-items: baseline; gap: var(--space-md); 
 .ob-segment.is-current .ob-segment-label { color: var(--color-ink); font-weight: 500; }
 .ob-segment.is-done .ob-segment-label { color: var(--color-ink-2); }
 @media (max-width: 560px) { .ob-segment-label { font-size: 0.625rem; } }
+
+/* Torrent play-before-download player (TorrentDetail). */
+.torrent-player { margin-bottom: var(--space-md); }
+.torrent-player-head { display: flex; align-items: center; gap: var(--space-md); margin-bottom: var(--space-sm); }
+.torrent-player-head .media-row-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.torrent-player-video { width: 100%; max-height: 420px; background: var(--color-ink); display: block; }
+.torrent-file-actions { display: inline-flex; align-items: center; gap: var(--space-sm); flex-wrap: wrap; justify-content: flex-end; }
