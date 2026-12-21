@@ -1274,7 +1274,7 @@ dependencies = [
 
 [[package]]
 name = "dm-api"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "dm-core",
@@ -1296,7 +1296,7 @@ dependencies = [
 
 [[package]]
 name = "dm-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fs_at",
  "rustix",
@@ -1309,7 +1309,7 @@ dependencies = [
 
 [[package]]
 name = "dm-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dm-core",
  "libc",
@@ -1323,7 +1323,7 @@ dependencies = [
 
 [[package]]
 name = "dm-grabber"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dm-core",
  "reqwest 0.12.28",
@@ -1334,7 +1334,7 @@ dependencies = [
 
 [[package]]
 name = "dm-media"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dm-engine",
  "jni 0.21.1",
@@ -1350,7 +1350,7 @@ dependencies = [
 
 [[package]]
 name = "dm-nmhost"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dm-api",
  "serde",
@@ -1359,7 +1359,7 @@ dependencies = [
 
 [[package]]
 name = "dm-store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dm-core",
  "rusqlite",
@@ -1370,7 +1370,7 @@ dependencies = [
 
 [[package]]
 name = "dm-torrent"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "dm-core",
@@ -2016,7 +2016,7 @@ dependencies = [
 
 [[package]]
 name = "getrix"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arboard",
  "dm-api",

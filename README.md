@@ -21,7 +21,7 @@ No account. No ads. No tracking. Your downloads stay on your device.
 [Browser extensions](#browser-extensions) ·
 [FAQ](#faq)
 
-<img src="docs/assets/desktop-main.png" alt="Getrix desktop — downloads, queues and categories, dark theme with custom titlebar" width="880">
+<img src="docs/assets/desktop-hero-frameless.png" alt="Getrix desktop — downloads, queues and categories, dark theme with custom titlebar" width="880">
 
 </div>
 
