@@ -19,6 +19,8 @@ class MainActivity : TauriActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
     YtDlpBridge.init(this)
+    // Silent GitHub release check on every app open + periodic job.
+    AppUpdater.onAppOpen(this)
     StorageFolder.attachPicker(treePicker)
     super.onCreate(savedInstanceState)
     // Cold-start share/view intent; queued in GetrixBridge until the

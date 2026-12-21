@@ -104,17 +104,17 @@
   color: var(--m-amber-ink); font-weight: 650;
 }
 /* Category filtering: container carries m-settings-show-<cat>. */
-.m-settings-show-downloads .m-panel:not([data-category="downloads"]),
-.m-settings-show-network .m-panel:not([data-category="network"]),
-.m-settings-show-media .m-panel:not([data-category="media"]),
-.m-settings-show-appearance .m-panel:not([data-category="appearance"]),
-.m-settings-show-organize .m-panel:not([data-category="organize"]),
-.m-settings-show-about .m-panel:not([data-category="about"]) { display: none; }
+.m-settings-show-downloads > .m-panel:not([data-category="downloads"]),
+.m-settings-show-network > .m-panel:not([data-category="network"]),
+.m-settings-show-media > .m-panel:not([data-category="media"]),
+.m-settings-show-appearance > .m-panel:not([data-category="appearance"]),
+.m-settings-show-organize > .m-panel:not([data-category="organize"]),
+.m-settings-show-about > .m-panel:not([data-category="about"]) { display: none; }
 
 /* Bottom nav / FAB (footer shape kept, scaled) */
-.m-nav { border-radius: 22px; padding: 6px 8px; bottom: calc(8px + env(safe-area-inset-bottom)); }
-.m-nav-btn { min-height: 46px; font-size: 11.5px; padding: 5px 0 3px; gap: 2px; }
-.m-fab { width: 52px; height: 52px; border-radius: 17px; margin: 0 4px; }
+.m-nav { border-radius: 22px; padding: 6px 5px 5px; bottom: calc(8px + env(safe-area-inset-bottom)); }
+.m-nav-btn { min-height: 48px; font-size: 11px; padding: 1px 0; gap: 2px; }
+.m-fab { width: 48px; height: 48px; border-radius: 16px; margin-top: -22px; }
 
 /* Sheets */
 .m-sheet { padding: 6px max(16px, env(safe-area-inset-right)) calc(16px + env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left)); }
@@ -199,7 +199,8 @@
   .m-quality { padding: 10px; min-height: 62px; }
   .m-quality-label { font-size: 14.5px; }
   .m-nav-btn { font-size: 11px; }
-  .m-fab { width: 48px; height: 48px; }
+  .m-fab { width: 46px; height: 46px; margin-top: -20px; }
+  .m-nav-icon { width: 42px; }
   .m-onboard { padding-inline: max(16px, env(safe-area-inset-left)) max(16px, env(safe-area-inset-right)); }
   .m-onboard h2 { font-size: 22px; }
   .m-onboard-icon { width: 52px; height: 52px; border-radius: 16px; }

@@ -17,12 +17,12 @@ import { LogoMark } from "../Logo";
 import {
   AlertIcon, CalendarIcon, CheckIcon, CopyIcon, DownloadIcon,
   DotsIcon, FilmIcon, FolderIcon, LayersIcon, LinkIcon, ListIcon,
-  MagnetIcon, PauseIcon, PlayIcon, PlusIcon, SlidersIcon, TrashIcon, XIcon,
+  HistoryIcon, MagnetIcon, RetryIcon, PauseIcon, PlayIcon, PlusIcon, SlidersIcon, TrashIcon, XIcon,
 } from "../icons";
-import { OrganizeView, type OrganizeSection } from "./Organize";
+import { OrganizeView } from "./Organize";
 import { MediaToolsPanel } from "./MediaToolsPanel";
 
-type Tab = "downloads" | "organize" | "settings";
+type Tab = "downloads" | "history" | "updates" | "settings";
 
 const ACTIVE = new Set(["queued", "probing", "downloading", "merging", "verifying"]);
 const STATE_LABEL: Record<string, string> = {
@@ -515,7 +515,8 @@ function formatLabel(f: MediaFormat): string {
   const res = f.height ? `${f.height}p` : f.resolution ?? f.format_note ?? "Format";
   const ext = f.ext ? f.ext.toUpperCase() : "";
   const size = f.filesize ?? f.filesize_approx;
-  return [res, ext, size ? formatBytes(size) : null].filter(Boolean).join(" · ");
+  const sizeLabel = size ? `${f.filesize ? "" : "≈ "}${formatBytes(size)}` : "size unknown";
+  return [res, ext, sizeLabel].filter(Boolean).join(" · ");
 }
 
 /** Preset/format picker for the smart Add sheet (auto-probes on paste).
@@ -757,7 +758,7 @@ function MediaForm({ initialUrl, onDone, embedded = false }: { initialUrl: strin
           <button type="button" className="m-btn m-btn-block"
             disabled={busy !== null || selectedEntries.length === 0}
             onClick={() => void downloadSelected()}>
-            {busy === "playlist" ? "Adding…" : `Download selected (${selectedEntries.length})`}
+            {busy === "playlist" ? "Starting…" : `Start download (${selectedEntries.length} selected)`}
           </button>
           <p className="m-note">Selected items use the quality preset{` `}above{subsOn ? " and subtitle choices" : ""}, one download each.</p>
         </div>
@@ -765,7 +766,7 @@ function MediaForm({ initialUrl, onDone, embedded = false }: { initialUrl: strin
       {error && !blocked && <p className="m-error" role="alert">{error}</p>}
       <button type="button" className="m-btn m-btn-primary m-btn-block"
         disabled={!url.trim() || blocked || busy !== null} onClick={() => void download()}>
-        {busy === "download" ? "Adding…" : "Download media"}
+        {busy === "download" ? "Starting…" : "Start download"}
       </button>
     </div>
   );
@@ -881,6 +882,12 @@ function TorrentForm({ text, file, assignParams, onDone }: {
             {!preview.metadata_available ? " · file list not fetched yet" : ""}
           </p>
           {preview.files_truncated && <p className="m-note">Too many files to pick individually; all files will download.</p>}
+          {(preview.files ?? []).length > 0 && selected.length > 0 && (
+            <p className="m-note mono" role="status">
+              Selected: {selected.filter(Boolean).length} of {preview.files?.length} file(s) ·{" "}
+              {formatBytes((preview.files ?? []).reduce((n, f, i) => n + (selected[i] ? Number(f.length) : 0), 0))}
+            </p>
+          )}
           {(preview.files ?? []).map((f, i) => (
             <label key={f.index} className="m-file-row">
               <input type="checkbox" disabled={selected.length === 0}
@@ -907,8 +914,130 @@ function TorrentForm({ text, file, assignParams, onDone }: {
       {error && <p className="m-error" role="alert">{error}</p>}
       <button type="button" className="m-btn m-btn-primary m-btn-block"
         disabled={busy !== null} onClick={() => void add()}>
-        {busy === "add" ? "Adding…" : "Start torrent"}
+        {busy === "add" ? "Starting…" : "Start download"}
       </button>
+    </div>
+  );
+}
+
+
+type DirectProbe = {
+  final_url: string; total: number | null; accepts_ranges: boolean;
+  filename_hint: string | null; content_type: string | null;
+};
+
+/** Save-location row for the Add sheet: shows the real destination
+ *  (SAF picked folder or Downloads/Getrix) and opens the system folder
+ *  picker. This is the app-wide destination — completed files publish
+ *  there — so changing it here changes it everywhere, honestly. */
+function SaveLocationRow() {
+  const [storage, setStorage] = useState<AndroidStorageStatus | null>(null);
+  const [picking, setPicking] = useState(false);
+  const refresh = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    const st = await invoke<AndroidStorageStatus>("android_storage_status").catch(() => null);
+    if (st && typeof st === "object") setStorage(st);
+  }, []);
+  useEffect(() => { void refresh(); }, [refresh]);
+  const pick = async () => {
+    setPicking(true);
+    try {
+      const launched = await invoke<boolean>("android_pick_storage_folder");
+      if (!launched) { toast.error("Folder picker isn't available right now"); return; }
+      const before = storage?.uri ?? null;
+      for (let i = 0; i < 240; i += 1) {
+        await new Promise((r) => window.setTimeout(r, 500));
+        const st = await invoke<AndroidStorageStatus>("android_storage_status").catch(() => null);
+        if (st && typeof st === "object") {
+          setStorage(st);
+          if ((st.uri ?? null) !== before) {
+            toast.success(`Downloads will save to ${st.name ?? "the selected folder"}`);
+            break;
+          }
+          if (st.lastError) break;
+        }
+      }
+    } catch (e) { toast.error(errText(e)); } finally { setPicking(false); }
+  };
+  const label = !isTauriRuntime() ? "Downloads/Getrix"
+    : storage?.mode === "saf" ? (storage.name ?? "Selected folder")
+    : "Downloads/Getrix";
+  return (
+    <div className="m-save-row">
+      <FolderIcon width={18} height={18} />
+      <div className="m-save-main">
+        <span className="m-save-label">Save to</span>
+        <span className="m-save-value">{label}</span>
+      </div>
+      <button type="button" className="m-btn m-btn-small" disabled={picking || !isTauriRuntime()}
+        onClick={() => void pick()}>
+        {picking ? "Choosing…" : "Change"}
+      </button>
+    </div>
+  );
+}
+
+/** Direct https preview: probes the file (HEAD/range) and shows its
+ *  real name, size and type before anything downloads. Batch/pattern
+ *  links list each file name instead of probing every one. */
+function DirectPreview({ urls }: { urls: string[] }) {
+  const [probe, setProbe] = useState<DirectProbe | null>(null);
+  const [state, setState] = useState<"idle" | "loading" | "error">("idle");
+  const single = urls.length === 1 ? urls[0] : null;
+  useEffect(() => {
+    setProbe(null);
+    if (!single || !/^https?:\/\//i.test(single)) { setState("idle"); return; }
+    let live = true;
+    setState("loading");
+    const id = window.setTimeout(() => {
+      getTransport().command<DirectProbe>("probe_url", { url: single })
+        .then((r) => { if (live) { setProbe(r); setState("idle"); } })
+        .catch(() => { if (live) setState("error"); });
+    }, 350);
+    return () => { live = false; window.clearTimeout(id); };
+  }, [single]);
+  const nameOf = (u: string) => {
+    try {
+      const seg = new URL(u).pathname.split("/").filter(Boolean).pop();
+      return seg ? decodeURIComponent(seg) : hostOf(u) || u;
+    } catch { return u; }
+  };
+  if (urls.length === 0) return null;
+  if (urls.length > 1) {
+    return (
+      <div className="m-format-list" aria-label="Files to download">
+        <p className="m-label">{urls.length} files</p>
+        {urls.slice(0, 20).map((u) => (
+          <div key={u} className="m-file-row m-file-static">
+            <span className="m-file-name">{nameOf(u)}</span>
+            <span className="mono m-note">{hostOf(u)}</span>
+          </div>
+        ))}
+        {urls.length > 20 && <p className="m-note">…and {urls.length - 20} more. Sizes are fetched as each download starts.</p>}
+      </div>
+    );
+  }
+  const name = probe?.filename_hint || nameOf(single as string);
+  return (
+    <div className="m-format-list" aria-label="File to download">
+      <p className="m-label">File</p>
+      <div className="m-file-row m-file-static">
+        <span className="m-card-kind" aria-hidden="true"><DownloadIcon width={18} height={18} /></span>
+        <span className="m-file-name">{name}</span>
+        <span className="mono m-note">
+          {state === "loading" ? "Checking size…"
+            : probe?.total ? formatBytes(probe.total)
+            : state === "error" ? "Size unavailable"
+            : "Size unknown"}
+        </span>
+      </div>
+      {probe && (
+        <p className="m-note">
+          {[probe.content_type, probe.accepts_ranges ? "resumable · multi-connection" : "single connection",
+            hostOf(probe.final_url)].filter(Boolean).join(" · ")}
+        </p>
+      )}
+      {state === "error" && <p className="m-note">Couldn't check this file's size — you can still start the download.</p>}
     </div>
   );
 }
@@ -1055,19 +1184,21 @@ function AddSheet({ initialUrl, initialFile, onClose }: {
               Expands to {expanded.urls.length} downloads: {expanded.urls[0]} … {expanded.urls[expanded.urls.length - 1]}
             </p>
           )}
+          {!expanded.error && <DirectPreview urls={expanded.urls} />}
           <p className="m-note">Tip: file[01-20].zip adds a numbered series (up to {PATTERN_CAP} links).</p>
           {blocked && <p className="m-error" role="alert">{PLAY_YOUTUBE_MESSAGE}</p>}
           {error && !blocked && <p className="m-error" role="alert">{error}</p>}
           <button type="button" className="m-btn m-btn-primary m-btn-block"
             disabled={busy || blocked || Boolean(expanded.error)}
             onClick={() => void submitDirect()}>
-            {busy ? "Adding…"
-              : expanded.urls.length > 1 ? `Add ${expanded.urls.length} downloads`
-              : "Add download"}
+            {busy ? "Starting…"
+              : expanded.urls.length > 1 ? `Start ${expanded.urls.length} downloads`
+              : "Start download"}
           </button>
         </div>
       )}
 
+      {kind && <SaveLocationRow />}
       {(kind === "direct" || kind === "torrent") && (
         <div className="m-org-times">
           <label className="m-field">
@@ -1168,6 +1299,7 @@ function DownloadsTab({ onOpen, onAdd }: {
   const categories = useStore((s) => s.categories);
   const [queueFilter, setQueueFilter] = useState("__all__");
   const [categoryFilter, setCategoryFilter] = useState("__all__");
+  const [filterOpen, setFilterOpen] = useState(false);
 
   useEffect(() => {
     void refreshJobs();
@@ -1238,6 +1370,11 @@ function DownloadsTab({ onOpen, onAdd }: {
     ["direct", "Direct"], ["active", "Active"], ["done", "Done"],
   ];
   const empty = shownDownloads.length === 0 && shownJobs.length === 0;
+  const filtersActive = filter !== "all" || sort !== "newest" || orgFiltered;
+  const resetFilters = () => {
+    setFilter("all"); setSort("newest");
+    setQueueFilter("__all__"); setCategoryFilter("__all__");
+  };
   return (
     <>
       <div className="m-search-row">
@@ -1248,43 +1385,67 @@ function DownloadsTab({ onOpen, onAdd }: {
           <button type="button" className="m-icon-btn" aria-label="Clear search"
             onClick={() => setQuery("")}><XIcon width={16} height={16} /></button>
         )}
+        <button type="button" className="m-icon-btn m-filter-btn"
+          aria-label={filtersActive ? "Filter and sort (active)" : "Filter and sort"}
+          aria-haspopup="dialog" onClick={() => setFilterOpen(true)}>
+          <SlidersIcon width={19} height={19} />
+          {filtersActive && <span className="m-filter-dot" aria-hidden="true" />}
+        </button>
       </div>
-      <div className="m-chip-row m-chip-scroll" role="tablist" aria-label="Filter downloads">
-        {chips.map(([f, label]) => (
-          <button key={f} type="button" role="tab" aria-selected={filter === f}
-            className={filter === f ? "m-chip m-chip-on" : "m-chip"} onClick={() => setFilter(f)}>
-            {label} <span className="mono">{counts[f]}</span>
-          </button>
-        ))}
-      </div>
-      <div className="m-chip-row m-chip-scroll" role="radiogroup" aria-label="Sort downloads">
-        {([["newest", "Newest"], ["name", "Name"], ["size", "Size"], ["progress", "Progress"]] as const).map(([id, label]) => (
-          <button key={id} type="button" role="radio" aria-checked={sort === id}
-            className={sort === id ? "m-chip m-chip-on" : "m-chip"} onClick={() => setSort(id)}>
-            {label}
-          </button>
-        ))}
-      </div>
-      {(queues.length > 1 || categories.length > 0) && (
-        <div className="m-org-times">
-          <label className="m-field">
-            <span>Queue</span>
-            <select className="m-select" value={queueFilter} aria-label="Filter by queue"
-              onChange={(e) => setQueueFilter(e.target.value)}>
-              <option value="__all__">All queues</option>
-              {queues.map((qq) => <option key={qq.id} value={qq.id}>{qq.name}</option>)}
-            </select>
-          </label>
-          <label className="m-field">
-            <span>Category</span>
-            <select className="m-select" value={categoryFilter} aria-label="Filter by category"
-              onChange={(e) => setCategoryFilter(e.target.value)}>
-              <option value="__all__">All categories</option>
-              <option value="__none__">No category</option>
-              {categories.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
-            </select>
-          </label>
-        </div>
+      {filterOpen && (
+        <Sheet title="Filter & sort" onClose={() => setFilterOpen(false)}>
+          <div className="m-filter-group">
+            <p className="m-label">Show</p>
+            <div className="m-filter-opts" role="radiogroup" aria-label="Filter downloads">
+              {chips.map(([f, label]) => (
+                <button key={f} type="button" role="radio" aria-checked={filter === f}
+                  className={filter === f ? "m-chip m-chip-on" : "m-chip"} onClick={() => setFilter(f)}>
+                  {label} <span className="mono">{counts[f]}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="m-filter-group">
+            <p className="m-label">Sort by</p>
+            <div className="m-filter-opts" role="radiogroup" aria-label="Sort downloads">
+              {([["newest", "Newest"], ["name", "Name"], ["size", "Size"], ["progress", "Progress"]] as const).map(([id, label]) => (
+                <button key={id} type="button" role="radio" aria-checked={sort === id}
+                  className={sort === id ? "m-chip m-chip-on" : "m-chip"} onClick={() => setSort(id)}>
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+          {(queues.length > 1 || categories.length > 0) && (
+            <div className="m-org-times">
+              <label className="m-field">
+                <span>Queue</span>
+                <select className="m-select" value={queueFilter} aria-label="Filter by queue"
+                  onChange={(e) => setQueueFilter(e.target.value)}>
+                  <option value="__all__">All queues</option>
+                  {queues.map((qq) => <option key={qq.id} value={qq.id}>{qq.name}</option>)}
+                </select>
+              </label>
+              <label className="m-field">
+                <span>Category</span>
+                <select className="m-select" value={categoryFilter} aria-label="Filter by category"
+                  onChange={(e) => setCategoryFilter(e.target.value)}>
+                  <option value="__all__">All categories</option>
+                  <option value="__none__">No category</option>
+                  {categories.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                </select>
+              </label>
+            </div>
+          )}
+          <div className="m-btn-row">
+            <button type="button" className="m-btn" disabled={!filtersActive} onClick={resetFilters}>
+              Reset
+            </button>
+            <button type="button" className="m-btn m-btn-primary" onClick={() => setFilterOpen(false)}>
+              Done
+            </button>
+          </div>
+        </Sheet>
       )}
       {snapshotUnavailable && (
         <p className="m-banner" role="status">Download updates are unavailable right now; this list may be out of date.</p>
@@ -1308,6 +1469,162 @@ function DownloadsTab({ onOpen, onAdd }: {
           {shownJobs.map((job, i) => <MediaJobCard key={job.id} job={job} index={i} />)}
           {shownDownloads.map((d, i) => <DownloadCard key={d.id} d={d} index={i} onOpen={onOpen} />)}
           <p className="m-note m-gesture-hint">Swipe a card for quick actions · long-press for details</p>
+        </div>
+      )}
+    </>
+  );
+}
+
+
+type AppUpdateStatus = {
+  available?: boolean; currentVersion?: string; latestVersion?: string;
+  updateAvailable?: boolean; changelog?: string; htmlUrl?: string;
+  apkSize?: number; autoCheck?: boolean; playFlavor?: boolean;
+  lastCheckAt?: number; lastError?: string | null; installerOpened?: boolean;
+};
+
+/** GitHub release updates: auto-check on open + daily background job,
+ *  notification on new version, changelog, Full-flavor APK install.
+ *  Play flavor updates through Google Play. */
+function AppUpdatePanel() {
+  const [st, setSt] = useState<AppUpdateStatus | null>(null);
+  const [busy, setBusy] = useState<"check" | "download" | null>(null);
+  const refresh = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    const r = await invoke<AppUpdateStatus>("android_app_update_status").catch(() => null);
+    if (r && typeof r === "object") setSt(r);
+  }, []);
+  useEffect(() => { void refresh(); }, [refresh]);
+  const run = async (kind: "check" | "download") => {
+    setBusy(kind);
+    try {
+      const r = await invoke<AppUpdateStatus>(
+        kind === "check" ? "android_app_update_check" : "android_app_update_download");
+      setSt(r);
+      if (kind === "check") {
+        toast.success(r.updateAvailable
+          ? `Getrix ${r.latestVersion} is available` : "You're on the latest version");
+      } else if (r.installerOpened) toast.success("Installer opened");
+      else if (r.lastError) toast.error(r.lastError);
+    } catch (e) { toast.error(errText(e)); } finally { setBusy(null); }
+  };
+  const toggleAuto = async () => {
+    const next = !(st?.autoCheck ?? true);
+    const r = await invoke<AppUpdateStatus>("android_app_update_set_auto", { enabled: next })
+      .catch(() => null);
+    if (r) setSt(r);
+  };
+  return (
+    <div className="m-update-panel">
+      <p className="m-setting-label">App updates</p>
+      <p className="m-note">
+        {st?.currentVersion ? `Version ${st.currentVersion}` : "Version —"}
+        {st?.latestVersion ? ` · latest ${st.latestVersion}` : ""}
+        {st?.updateAvailable ? " · update available" : st?.latestVersion ? " · up to date" : ""}
+      </p>
+      {st?.updateAvailable && st.changelog && (
+        <div className="m-changelog" aria-label="Release notes">
+          {st.changelog.split("\n").slice(0, 14).map((line, i) => (
+            <p key={i} className="m-note">{line.replace(/^#+\s*/, "")}</p>
+          ))}
+        </div>
+      )}
+      {st?.lastError && <p className="m-note" role="status">Last check: {st.lastError}</p>}
+      <div className="m-setting-row">
+        <div>
+          <p>Check automatically</p>
+          <p className="m-note">On every app open and once a day in the background. You'll get a notification when a new version lands.</p>
+        </div>
+        <button type="button" className={(st?.autoCheck ?? true) ? "m-switch m-switch-on" : "m-switch"}
+          role="switch" aria-checked={st?.autoCheck ?? true} aria-label="Check for updates automatically"
+          disabled={!isTauriRuntime()} onClick={() => void toggleAuto()}><span /></button>
+      </div>
+      <div className="m-btn-row">
+        <button type="button" className="m-btn" disabled={busy !== null || !isTauriRuntime()}
+          onClick={() => void run("check")}>
+          {busy === "check" ? "Checking…" : "Check now"}
+        </button>
+        {st?.updateAvailable && !st.playFlavor && (
+          <button type="button" className="m-btn m-btn-primary" disabled={busy !== null}
+            onClick={() => void run("download")}>
+            {busy === "download" ? "Downloading…"
+              : `Download & install${st.apkSize ? ` · ${formatBytes(st.apkSize)}` : ""}`}
+          </button>
+        )}
+      </div>
+      {st?.playFlavor && st.updateAvailable && (
+        <p className="m-note">This Play version updates through Google Play.</p>
+      )}
+    </div>
+  );
+}
+
+function UpdatesTab() {
+  return (
+    <>
+      <section className="m-panel">
+        <h2 className="m-panel-title">Getrix app</h2>
+        <AppUpdatePanel />
+      </section>
+      <MediaToolsPanel />
+    </>
+  );
+}
+
+/** History & stats from the real store: finished direct/torrent/media
+ *  rows (completed, failed, cancelled) plus totals. No separate history
+ *  backend exists, so nothing here is invented — clearing a row still
+ *  happens from its card/detail actions. */
+function HistoryTab({ onOpen, onAdd }: { onOpen: (id: string) => void; onAdd: () => void }) {
+  const downloads = useStore((s) => s.downloads);
+  const jobs = useStore((s) => s.mediaJobs);
+  const refreshJobs = useStore((s) => s.refreshMediaJobs);
+  const [filter, setFilter] = useState<"all" | "completed" | "failed">("all");
+  useEffect(() => { void refreshJobs(); }, [refreshJobs]);
+  const finished = downloads.filter((d) => ["completed", "failed", "cancelled"].includes(d.state));
+  const finishedJobs = jobs.filter((j) => ["done", "failed", "cancelled"].includes(j.state));
+  const completed = finished.filter((d) => d.state === "completed").length
+    + finishedJobs.filter((j) => j.state === "done").length;
+  const failed = finished.length + finishedJobs.length - completed;
+  const totalBytes = finished.reduce((n, d) => n + (d.size ?? d.downloaded), 0)
+    + finishedJobs.reduce((n, j) => n + (j.progress.total_bytes ?? j.progress.downloaded_bytes ?? 0), 0);
+  const shown = [...finished]
+    .filter((d) => filter === "all" ? true : filter === "completed" ? d.state === "completed" : d.state !== "completed")
+    .sort((a, b) => b.updated_at - a.updated_at);
+  const shownJobs = finishedJobs.filter((j) =>
+    filter === "all" ? true : filter === "completed" ? j.state === "done" : j.state !== "done");
+  const stats: [string, string][] = [
+    ["Completed", String(completed)],
+    ["Downloaded", formatBytes(totalBytes)],
+    ["Failed / cancelled", String(failed)],
+    ["In library", String(downloads.length + jobs.length)],
+  ];
+  return (
+    <>
+      <div className="m-stats-grid" aria-label="Download statistics">
+        {stats.map(([label, value]) => (
+          <div key={label} className="m-stat"><strong>{value}</strong><span>{label}</span></div>
+        ))}
+      </div>
+      <div className="m-chip-row m-chip-scroll" role="tablist" aria-label="Filter history">
+        {([["all", "All"], ["completed", "Completed"], ["failed", "Failed"]] as const).map(([f, label]) => (
+          <button key={f} type="button" role="tab" aria-selected={filter === f}
+            className={filter === f ? "m-chip m-chip-on" : "m-chip"} onClick={() => setFilter(f)}>
+            {label}
+          </button>
+        ))}
+      </div>
+      {shown.length === 0 && shownJobs.length === 0 ? (
+        <div className="m-empty">
+          <HistoryIcon width={28} height={28} />
+          <p>No finished downloads yet.</p>
+          <p className="m-note">Completed, failed and cancelled downloads will appear here with your totals.</p>
+          <button type="button" className="m-btn m-btn-primary" onClick={onAdd}>Add download</button>
+        </div>
+      ) : (
+        <div className="m-card-list">
+          {shownJobs.map((job, i) => <MediaJobCard key={job.id} job={job} index={i} />)}
+          {shown.map((d, i) => <DownloadCard key={d.id} d={d} index={i} onOpen={onOpen} />)}
         </div>
       )}
     </>
@@ -1341,7 +1658,7 @@ const ACCENT_PRESETS = [
   { id: "teal", label: "Teal", swatch: "oklch(70% 0.12 190)", swatchLight: "oklch(48% 0.13 190)" },
 ] as const;
 
-function SettingsTab({ onOrganize }: { onOrganize: (section: OrganizeSection) => void }) {
+function SettingsTab() {
   const settings = useStore((s) => s.settings);
   const settingsStatus = useStore((s) => s.settingsStatus);
   const diskFree = useStore((s) => s.diskFreeBytes);
@@ -1765,23 +2082,8 @@ function SettingsTab({ onOrganize }: { onOrganize: (section: OrganizeSection) =>
 
       <section className="m-panel" data-category="organize">
         <h2 className="m-panel-title">Organize</h2>
-        <p className="m-note">Named queues with their own limits, weekly start times, category folders and routing rules.</p>
-        <div className="m-btn-row">
-          <button type="button" className="m-btn" onClick={() => onOrganize("queues")}>
-            <ListIcon width={16} height={16} /> Queues
-          </button>
-          <button type="button" className="m-btn" onClick={() => onOrganize("schedule")}>
-            <CalendarIcon width={16} height={16} /> Schedule
-          </button>
-        </div>
-        <div className="m-btn-row">
-          <button type="button" className="m-btn" onClick={() => onOrganize("categories")}>
-            <FolderIcon width={16} height={16} /> Categories
-          </button>
-          <button type="button" className="m-btn" onClick={() => onOrganize("rules")}>
-            <LayersIcon width={16} height={16} /> Rules
-          </button>
-        </div>
+        <p className="m-note">Queues, weekly schedule, categories and routing rules.</p>
+        <OrganizeView initialSection="queues" />
       </section>
 
       <section className="m-panel m-about" data-category="about">
@@ -1791,6 +2093,7 @@ function SettingsTab({ onOrganize }: { onOrganize: (section: OrganizeSection) =>
           {IS_PLAY_SAFE ? "Google Play version" : "Full version"} · flavor: {GETRIX_FLAVOR}
         </p>
         <p className="m-note">Copyright 2026 Developed and Designed by Orin Developers</p>
+        <AppUpdatePanel />
       </section>
     </div>
   );
@@ -1926,17 +2229,21 @@ function OnboardingSteps({ step, setStep, close, savePath }: {
   );
 }
 
-const NAV: { tab: Tab; label: string; Icon: typeof DownloadIcon }[] = [
+const NAV_LEFT: { tab: Tab; label: string; Icon: typeof DownloadIcon }[] = [
   { tab: "downloads", label: "Downloads", Icon: DownloadIcon },
-  { tab: "organize", label: "Organize", Icon: LayersIcon },
+  { tab: "history", label: "History", Icon: HistoryIcon },
+];
+const NAV_RIGHT: { tab: Tab; label: string; Icon: typeof DownloadIcon }[] = [
+  { tab: "updates", label: "Updates", Icon: RetryIcon },
   { tab: "settings", label: "Settings", Icon: SlidersIcon },
 ];
 const TITLES: Record<Tab, string> = {
-  downloads: "Downloads", organize: "Organize", settings: "Settings",
+  downloads: "Downloads", history: "History", updates: "Updates", settings: "Settings",
 };
 const SUBTITLES: Record<Tab, string> = {
   downloads: "Video, torrents and files — one list",
-  organize: "Queues, schedule, categories and rules",
+  history: "Finished downloads and your totals",
+  updates: "App and yt-dlp, kept current automatically",
   settings: "Make Getrix yours",
 };
 
@@ -1969,10 +2276,6 @@ export default function MobileApp() {
   const activeCount = useStore((s) => s.downloads.filter((d) => ACTIVE.has(d.state)).length);
 
   const [tab, setTab] = useState<Tab>("downloads");
-  const [organizeSection, setOrganizeSection] = useState<OrganizeSection>("queues");
-  const goOrganize = useCallback((section: OrganizeSection) => {
-    setOrganizeSection(section); setTab("organize");
-  }, []);
   const [addOpen, setAddOpen] = useState(false);
   const [addInitial, setAddInitial] = useState("");
   const [addFile, setAddFile] = useState<File | null>(null);
@@ -2153,32 +2456,29 @@ export default function MobileApp() {
         {tab === "downloads" && (
           <DownloadsTab onOpen={setDetailId} onAdd={() => openAdd()} />
         )}
-        {tab === "organize" && (
-          <OrganizeView key={organizeSection} initialSection={organizeSection} />
-        )}
-        {tab === "settings" && <SettingsTab onOrganize={goOrganize} />}
+        {tab === "updates" && <UpdatesTab />}
+        {tab === "history" && <HistoryTab onOpen={setDetailId} onAdd={() => openAdd()} />}
+        {tab === "settings" && <SettingsTab />}
       </main>
 
       <nav className="m-nav" aria-label="Main">
-        <div className="m-nav-side">
-          {NAV.slice(0, 2).map(({ tab: t, label, Icon }) => (
-            <button key={t} type="button" aria-current={tab === t ? "page" : undefined}
-              className={tab === t ? "m-nav-btn m-nav-on" : "m-nav-btn"} onClick={() => setTab(t)}>
-              <Icon width={20} height={20} /><span>{label}</span>
-            </button>
-          ))}
-        </div>
-        <button type="button" className="m-fab" aria-label="Add download — paste any link" onClick={() => openAdd()}>
-          <PlusIcon width={28} height={28} />
-        </button>
-        <div className="m-nav-side m-nav-side-right">
-          {NAV.slice(2).map(({ tab: t, label, Icon }) => (
-            <button key={t} type="button" aria-current={tab === t ? "page" : undefined}
-              className={tab === t ? "m-nav-btn m-nav-on" : "m-nav-btn"} onClick={() => setTab(t)}>
-              <Icon width={20} height={20} /><span>{label}</span>
-            </button>
-          ))}
-        </div>
+        {NAV_LEFT.map(({ tab: t, label, Icon }) => (
+          <button key={t} type="button" aria-current={tab === t ? "page" : undefined}
+            className={tab === t ? "m-nav-btn m-nav-on" : "m-nav-btn"} onClick={() => setTab(t)}>
+            <span className="m-nav-icon"><Icon width={20} height={20} /></span><span>{label}</span>
+          </button>
+        ))}
+        <span className="m-fab-slot">
+          <button type="button" className="m-fab" aria-label="Add download — paste any link" onClick={() => openAdd()}>
+            <PlusIcon width={24} height={24} />
+          </button>
+        </span>
+        {NAV_RIGHT.map(({ tab: t, label, Icon }) => (
+          <button key={t} type="button" aria-current={tab === t ? "page" : undefined}
+            className={tab === t ? "m-nav-btn m-nav-on" : "m-nav-btn"} onClick={() => setTab(t)}>
+            <span className="m-nav-icon"><Icon width={20} height={20} /></span><span>{label}</span>
+          </button>
+        ))}
       </nav>
 
       {addOpen && (

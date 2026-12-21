@@ -305,38 +305,58 @@
 .m-file-row input { width: 22px; height: 22px; accent-color: var(--m-amber); flex: none; }
 .m-file-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-/* Bottom nav — muted amber glass floating chrome */
+/* Bottom nav — symmetric 5-slot premium amber glass: two tabs, smaller
+   raised center +, two tabs. Every slot equal width; active state is a
+   consistent pill behind the icon only. */
 .m-nav {
   position: fixed; left: max(12px, env(safe-area-inset-left)); right: max(12px, env(safe-area-inset-right));
   bottom: calc(10px + env(safe-area-inset-bottom));
   max-width: 560px; margin-inline: auto;
   z-index: 40;
-  display: flex; align-items: center;
+  display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); align-items: end;
   background: var(--m-glass);
-  -webkit-backdrop-filter: blur(16px) saturate(1.2); backdrop-filter: blur(16px) saturate(1.2);
+  -webkit-backdrop-filter: blur(18px) saturate(1.25); backdrop-filter: blur(18px) saturate(1.25);
   border: 1px solid var(--m-glass-line);
-  border-radius: 26px; padding: 8px 10px; box-shadow: var(--m-shadow);
+  border-radius: 24px; padding: 7px 6px 6px;
+  box-shadow: var(--m-shadow), inset 0 1px 0 color-mix(in oklab, #fff 14%, transparent);
 }
 .m-nav-btn {
-  flex: 1; border: 0; background: transparent; cursor: pointer;
-  display: flex; flex-direction: column; align-items: center; gap: 3px;
-  color: var(--m-muted); font-size: 12px; font-weight: 500;
-  padding: 6px 0 4px; border-radius: var(--m-r-md); min-height: 50px;
+  min-width: 0; border: 0; background: transparent; cursor: pointer;
+  display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 2px;
+  color: var(--m-muted); font-size: 11px; font-weight: 500; letter-spacing: .01em;
+  padding: 2px 0 1px; border-radius: var(--m-r-md); min-height: 50px;
 }
-/* Selected: ink label (accent label was ~3.78:1 in light), accent icon. */
-.m-nav-on { color: var(--m-text); font-weight: 600; background: var(--m-nav-wash); }
+.m-nav-btn > span:last-child { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.m-nav-icon {
+  display: grid; place-items: center; width: 46px; height: 27px; border-radius: 999px;
+  transition: background var(--dur-micro) var(--ease-out), color var(--dur-micro) var(--ease-out);
+}
+/* Selected: ink label (accent label was ~3.78:1 in light), accent icon on pill. */
+.m-nav-on { color: var(--m-text); font-weight: 650; }
+.m-nav-on .m-nav-icon { background: var(--m-nav-wash); }
 .m-nav-on svg { color: var(--m-amber); animation: m-nav-pop 0.32s cubic-bezier(0.32, 1.5, 0.4, 1); }
 @keyframes m-nav-pop { 0% { transform: scale(0.8); } 60% { transform: scale(1.1); } 100% { transform: scale(1); } }
+.m-fab-slot { display: grid; place-items: center; min-height: 50px; }
 .m-fab {
-  flex: none; width: 58px; height: 58px; margin: 0 6px;
-  border: 1px solid var(--m-glass-line); border-radius: 20px;
+  width: 48px; height: 48px; margin-top: -24px;
+  border: 3px solid var(--m-bg); border-radius: 17px;
   /* Solid muted amber fill — the one loud fill per screen, no glow. */
   background: var(--m-amber); color: var(--m-amber-ink);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  box-shadow: 0 6px 16px color-mix(in oklab, var(--m-amber) 32%, transparent), inset 0 1px 0 rgba(255, 255, 255, 0.2);
   display: grid; place-items: center; cursor: pointer;
 }
 /* Scale only: rotating + into × while opening Add reads as cancel. */
 .m-fab:active:not(:disabled) { transform: scale(0.94); }
+/* History stats */
+.m-stats-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin: 4px 0 12px; }
+.m-stat {
+  display: flex; flex-direction: column; align-items: center; gap: 2px; text-align: center;
+  padding: 12px 4px 10px; border: 1px solid var(--m-line); border-radius: var(--m-r-lg);
+  background: var(--m-surface);
+}
+.m-stat strong { font-size: 16px; letter-spacing: -.01em; color: var(--m-text); }
+.m-stat span { font-size: 10.5px; line-height: 1.25; color: var(--m-muted); }
+@media (max-width: 380px) { .m-stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 
 /* Bottom sheets — thick muted amber glass over the theme scrim */
 .m-sheet-backdrop {
@@ -428,6 +448,7 @@
     background: Highlight; color: HighlightText; forced-color-adjust: none;
   }
   .m-nav-on svg, .m-format-on svg { color: HighlightText; }
+  .m-nav-on .m-nav-icon { background: Highlight; }
   .m-fab, .m-btn-primary { background: ButtonFace; color: ButtonText; border-color: ButtonText; }
   .m-progress-fill { background: Highlight; forced-color-adjust: none; }
   .m-switch::before { border-color: CanvasText; background: Canvas; }
@@ -529,9 +550,6 @@
 .m-org-shortcut .m-note{font-size:11px}
 @media (forced-colors: active){.m-select,.m-org-shortcut,.m-panel .m-input-row{border-color:CanvasText}}
 
-/* One Downloads screen: exact-center + between nav sides */
-.m-nav-side { flex: 1; display: flex; min-width: 0; }
-.m-nav-side-right .m-nav-btn { flex: 0 1 50%; margin-inline: auto; }
 .m-detected { display: flex; align-items: center; gap: 8px; margin: 2px 0 0;
   padding: 9px 12px; border-radius: 14px; font-size: 13.5px; font-weight: 600;
   color: var(--m-text); background: var(--m-nav-wash);
@@ -539,3 +557,19 @@
 .m-detected svg { color: var(--m-amber); flex: none; }
 .m-card-thumb { width: 52px; height: 40px; flex: none; object-fit: cover;
   border-radius: 10px; border: 1px solid var(--m-line); }
+
+/* Add-sheet save location + static file rows */
+.m-save-row{display:flex;align-items:center;gap:10px;padding:11px 12px;margin:10px 0 2px;border:1px solid var(--m-line);border-radius:var(--m-r-md);background:var(--m-surface)}
+.m-save-row>svg{color:var(--m-amber);flex:none}
+.m-save-main{flex:1;min-width:0;display:flex;flex-direction:column}
+.m-save-label{font-size:11px;color:var(--m-muted);text-transform:uppercase;letter-spacing:.06em;font-weight:650}
+.m-save-value{font-size:14px;font-weight:600;color:var(--m-text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.m-file-static{cursor:default}
+/* Downloads filter button + sheet options */
+.m-filter-btn{position:relative;flex:none}
+.m-filter-dot{position:absolute;top:7px;right:7px;width:8px;height:8px;border-radius:999px;background:var(--m-amber);border:2px solid var(--m-bg)}
+.m-filter-group{margin:6px 0 14px}
+.m-filter-opts{display:flex;flex-wrap:wrap;gap:7px;margin-top:7px}
+.m-changelog{max-height:180px;overflow-y:auto;border:1px solid var(--m-line);border-radius:var(--m-r-md);padding:10px 12px;margin:8px 0;background:var(--m-bg)}
+.m-changelog p{margin:2px 0;word-break:break-word}
+.m-update-panel{margin-top:10px}

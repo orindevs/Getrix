@@ -1563,6 +1563,7 @@ fn dispatch_inner(
                 "etag": probed.etag,
                 "last_modified": probed.last_modified,
                 "filename_hint": probed.filename_hint,
+                "content_type": probed.content_type,
             }))
         }
         "get_settings" => {

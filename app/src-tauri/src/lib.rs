@@ -2889,6 +2889,51 @@ fn android_ytdlp_set_auto_update(
     { let _ = enabled; Ok(json!({"available": false})) }
 }
 
+/// GitHub release update checker (mobile Settings/Updates).
+#[tauri::command]
+fn android_app_update_status(window: tauri::WebviewWindow) -> Result<Value, Value> {
+    require_main_window(&window)?;
+    #[cfg(target_os = "android")]
+    { Ok(dm_media::android::app_update_status()) }
+    #[cfg(not(target_os = "android"))]
+    { Ok(json!({"available": false})) }
+}
+#[tauri::command]
+async fn android_app_update_check(window: tauri::WebviewWindow) -> Result<Value, Value> {
+    require_main_window(&window)?;
+    #[cfg(target_os = "android")]
+    {
+        tauri::async_runtime::spawn_blocking(dm_media::android::app_update_check)
+            .await
+            .map_err(|e| json!({"available": false, "lastError": e.to_string()}))
+    }
+    #[cfg(not(target_os = "android"))]
+    { Ok(json!({"available": false})) }
+}
+#[tauri::command]
+async fn android_app_update_download(window: tauri::WebviewWindow) -> Result<Value, Value> {
+    require_main_window(&window)?;
+    #[cfg(target_os = "android")]
+    {
+        tauri::async_runtime::spawn_blocking(dm_media::android::app_update_download)
+            .await
+            .map_err(|e| json!({"available": false, "lastError": e.to_string()}))
+    }
+    #[cfg(not(target_os = "android"))]
+    { Ok(json!({"available": false})) }
+}
+#[tauri::command]
+fn android_app_update_set_auto(
+    window: tauri::WebviewWindow,
+    enabled: bool,
+) -> Result<Value, Value> {
+    require_main_window(&window)?;
+    #[cfg(target_os = "android")]
+    { Ok(dm_media::android::app_update_set_auto(enabled)) }
+    #[cfg(not(target_os = "android"))]
+    { let _ = enabled; Ok(json!({"available": false})) }
+}
+
 /// Copy a just-completed download to the user-visible destination
 /// (picked SAF folder, else MediaStore Download/Getrix — video/audio
 /// collections so gallery/music apps see them), then post the
@@ -3509,6 +3554,10 @@ pub fn run() {
             android_ytdlp_update,
             android_ytdlp_rollback,
             android_ytdlp_set_auto_update,
+            android_app_update_status,
+            android_app_update_check,
+            android_app_update_download,
+            android_app_update_set_auto,
             experimental_offline_export,
             experimental_site_capture,
             experimental_site_capture_cancel,

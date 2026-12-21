@@ -1,6 +1,6 @@
 // Settings > Media tools: yt-dlp version + self-update controls.
 //
-// Full flavor: yt-dlp auto-updates in the background (12 h throttle,
+// Full flavor: yt-dlp auto-updates in the background on app open (
 // SHA-256 verified against the publisher's sums before install, the
 // previous copy kept for rollback). This panel shows the honest
 // status, a manual check, the auto-update toggle and rollback.
@@ -135,7 +135,7 @@ export function MediaToolsPanel() {
             <div>
               <p>Auto-update yt-dlp</p>
               <p className="m-note">
-                Checks at most every 12 hours. Downloads are verified
+                Checks silently on every app open. Downloads are verified
                 against the publisher's SHA-256 checksum before
                 installing, and the previous version is kept so you
                 can roll back.

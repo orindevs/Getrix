@@ -48,8 +48,9 @@ object YtDlpUpdater {
     private const val PREFS = "ytdlp-updater"
     private const val PREF_AUTO = "auto_update"
 
-    /** Auto-check at most every 12 h (same cadence as desktop). */
-    private const val CHECK_INTERVAL_MS = 12L * 60 * 60 * 1000
+    /** Check on every app open; the per-process guard in
+     *  maybeAutoUpdate prevents repeat checks within one session. */
+    private const val CHECK_INTERVAL_MS = 0L
     private const val MAX_ZIPAPP_BYTES = 32L * 1024 * 1024
     private const val MAX_SUMS_BYTES = 64L * 1024
     private const val MAX_API_BYTES = 1024L * 1024
@@ -104,7 +105,7 @@ object YtDlpUpdater {
                 bundledVersion = o.optString("bundledVersion").ifEmpty { null },
                 bundledStamp = o.optString("bundledStamp").ifEmpty { null },
                 lastCheckAt = o.optLong("lastCheckAt", 0),
-                lastError = o.optString("lastError").ifEmpty { null },
+                lastError = if (o.isNull("lastError")) null else o.optString("lastError").ifEmpty { null },
             )
         } catch (_: Exception) {
             State()
@@ -504,7 +505,7 @@ object YtDlpUpdater {
 
     /**
      * Fire-and-forget background auto-update (Full flavor, user toggle
-     * on, 12 h throttle). [runExclusive] must run the commit under the
+     * on, every app open). [runExclusive] must run the commit under the
      * yt-dlp run lock; [smokeTest] as in [checkAndStage].
      */
     fun maybeAutoUpdate(

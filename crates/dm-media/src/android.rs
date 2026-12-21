@@ -484,6 +484,29 @@ pub fn ytdlp_set_auto_update(enabled: bool) -> serde_json::Value {
     serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({"available": false}))
 }
 
+/// GitHub release update status (AppUpdater.kt).
+pub fn app_update_status() -> serde_json::Value {
+    let text = call_string_method("com.getrix.app.AppUpdater", "statusJsonBridge", &[]);
+    serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({"available": false}))
+}
+/// Blocking GitHub release check; notifies once per new version.
+pub fn app_update_check() -> serde_json::Value {
+    let text = call_string_method("com.getrix.app.AppUpdater", "checkNowJson", &[]);
+    serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({"available": false}))
+}
+/// Full flavor: download latest APK asset + open system installer.
+pub fn app_update_download() -> serde_json::Value {
+    let text = call_string_method("com.getrix.app.AppUpdater", "downloadJson", &[]);
+    serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({"available": false}))
+}
+pub fn app_update_set_auto(enabled: bool) -> serde_json::Value {
+    let text = call_string_method(
+        "com.getrix.app.AppUpdater", "setAutoJson",
+        &[if enabled { "1" } else { "0" }],
+    );
+    serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({"available": false}))
+}
+
 /// Copy one finished file to the picked SAF folder or MediaStore
 /// Download/Getrix (video/audio collections, so gallery/music apps see
 /// them). Blocking copy — call off the snapshot/UI thread. Returns

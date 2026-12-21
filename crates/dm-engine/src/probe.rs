@@ -22,6 +22,8 @@ pub struct ProbeResult {
     pub last_modified: Option<String>,
     /// Filename hint from Content-Disposition.
     pub filename_hint: Option<String>,
+    /// Content-Type (parameters stripped), for add-sheet file preview.
+    pub content_type: Option<String>,
 }
 
 fn header_str(headers: &reqwest::header::HeaderMap, name: &str) -> Option<String> {
@@ -168,6 +170,9 @@ pub fn probe_with_headers(
                 accepts_ranges: accepts,
                 etag: header_str(&h, "etag"),
                 last_modified: header_str(&h, "last-modified"),
+                content_type: header_str(&h, "content-type")
+                    .map(|v| v.split(';').next().unwrap_or("").trim().to_owned())
+                    .filter(|v| !v.is_empty()),
                 filename_hint: h
                     .get("content-disposition")
                     .and_then(|v| v.to_str().ok())
@@ -210,6 +215,9 @@ pub fn probe_with_headers(
                 etag: header_str(&h, "etag"),
                 last_modified: header_str(&h, "last-modified"),
                 filename_hint: hint,
+                content_type: header_str(&h, "content-type")
+                    .map(|v| v.split(';').next().unwrap_or("").trim().to_owned())
+                    .filter(|v| !v.is_empty()),
             });
         }
         if status.is_success() {
@@ -223,6 +231,9 @@ pub fn probe_with_headers(
                 etag: header_str(&h, "etag"),
                 last_modified: header_str(&h, "last-modified"),
                 filename_hint: hint,
+                content_type: header_str(&h, "content-type")
+                    .map(|v| v.split(';').next().unwrap_or("").trim().to_owned())
+                    .filter(|v| !v.is_empty()),
             });
         }
         Err(EngineError::Probe(format!(
@@ -244,6 +255,7 @@ pub fn probe_with_headers(
             etag: get.etag.or(head.etag),
             last_modified: get.last_modified.or(head.last_modified),
             filename_hint: get.filename_hint.or(head.filename_hint),
+            content_type: get.content_type.or(head.content_type),
         }),
         // GET confirmation failed but HEAD succeeded: trust HEAD.
         (Some(head), Err(_)) => Ok(head),
