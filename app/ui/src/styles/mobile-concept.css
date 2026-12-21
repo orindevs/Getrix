@@ -266,3 +266,45 @@ html:not([data-theme="light"]):not([data-accent]) .m-app {
 }
 .m-bell{position:relative;display:grid;place-items:center;width:40px;height:40px;border-radius:13px;border:1px solid var(--m-border);background:var(--m-ember);color:var(--m-text)}.m-bell-dot{position:absolute;top:8px;right:9px;width:7px;height:7px;border-radius:50%;background:var(--color-accent,#f5a524)}
 .m-brand-row .spacer{flex:1}.m-bell{margin-left:auto}
+
+/* ── Android WebView compositor fix (2026-12-22) ──────────────────
+   Portrait Home showed duplicated/overlapping tiles on Revyl
+   Pixel 7 (landscape fine): backdrop-filter blur over a scrolling
+   layer corrupts tile rasterisation in Android WebView. Same
+   colours, no blur: glass becomes near-solid ember tint, entrance
+   transform animations removed. Desktop concept untouched. */
+.m-app, .m-app *, .m-app *::before, .m-app *::after {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+.m-nav, .m-sheet, .m-stats-strip, .m-header-logo, .m-splash-glass {
+  background: linear-gradient(180deg, color-mix(in oklab, #fff 5%, transparent), transparent 45%), var(--m-glass-strong);
+}
+html[data-theme="light"] .m-nav, html[data-theme="light"] .m-sheet {
+  background: linear-gradient(180deg, color-mix(in oklab, #fff 5%, transparent), transparent 45%), color-mix(in oklab, var(--color-accent) 6%, var(--color-paper-2));
+}
+.m-main > *, .m-card, .m-sheet, .m-nav-on svg { animation: none !important; }
+.m-app button:active:not(:disabled), .m-nav-btn:active, .m-fab:active:not(:disabled) { transform: none; }
+.m-main { isolation: isolate; }
+.m-bell { border-color: var(--m-line); background: var(--m-surface); }
+
+/* Tile-fix round 2: horizontal chip scroller + layered gradients/
+   shadows also trigger the repeat. Solid same-colour surfaces,
+   chips wrap instead of scrolling, no card shadows on Home. */
+.m-app { background: var(--m-bg); }
+.m-cat-chips { flex-wrap: wrap; overflow: visible; margin: 14px 0 2px; padding: 0; }
+.m-stat-card, .m-quick-add, .m-search-row, .m-filter-btn, .m-card, .m-panel {
+  background: var(--m-surface);
+  box-shadow: none;
+}
+.m-stat-icon, .m-quick-add-icon { background: var(--m-nav-wash); box-shadow: none; }
+.m-nav { box-shadow: 0 8px 24px rgba(0,0,0,0.22); }
+
+/* Tile-fix round 3: nested overflow scroller is the repeating
+   layer. Root document scrolls instead; main is plain flow. */
+.m-app { height: auto; min-height: 100dvh; }
+.m-main { flex: none; overflow: visible; min-height: 0; }
+.m-cat-chips { display: flex; flex-wrap: wrap; overflow: visible; }
+.m-empty { background: transparent; }
+.m-main { transform: translateZ(0); background: var(--m-bg); }
+.m-app { background: var(--m-bg); }
