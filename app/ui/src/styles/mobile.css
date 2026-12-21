@@ -499,3 +499,13 @@
 .m-panel{border-radius:22px}
 .m-empty{padding:52px 24px}
 .m-empty svg{width:44px;height:44px;padding:12px;border-radius:18px;background:var(--m-nav-wash);color:var(--m-amber);box-sizing:content-box}
+
+/* Search/sort, subtitles, playlist (mobile gaps) */
+.m-search-row{display:flex;align-items:center;gap:4px;background:var(--m-surface);border:1px solid var(--m-line-strong);border-radius:20px;padding:4px 6px 4px 16px;margin-top:8px;box-shadow:inset 0 1px 0 var(--m-glass-hi)}
+.m-search-row:focus-within{border-color:var(--m-amber)}
+.m-search-row input{flex:1;min-width:0;border:0;background:transparent;color:var(--m-text);font:inherit;font-size:15px;min-height:44px}
+.m-search-row input:focus{outline:none}
+.m-subs,.m-playlist{display:flex;flex-direction:column;gap:8px;border:1px solid var(--m-line);background:var(--m-surface);border-radius:18px;padding:14px}
+.m-playlist .m-btn-row{margin-top:0}
+.m-playlist .m-file-row{background:var(--m-bg)}
+@media (forced-colors: active){.m-search-row,.m-subs,.m-playlist{border-color:CanvasText}}

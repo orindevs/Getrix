@@ -50,6 +50,57 @@ async function fileToBase64(file: File): Promise<string> {
   return btoa(binary);
 }
 
+/** IDM-style numeric pattern expansion: file[01-20].zip / file[1-9].zip.
+ *  Zero-pads when the range start has a leading zero, supports several
+ *  patterns per link (cartesian), caps the whole batch at 100 links and
+ *  rejects malformed / reversed ranges instead of guessing. */
+const PATTERN_CAP = 100;
+function expandPatterns(text: string): { urls: string[]; error: string | null } {
+  const tokens = text.split(/\s+/).map((u) => u.trim()).filter(Boolean);
+  const urls: string[] = [];
+  for (const token of tokens) {
+    const matches = [...token.matchAll(/\[(\d+)-(\d+)\]/g)];
+    if (matches.length === 0) {
+      // Only near-patterns are errors; other brackets (IPv6 hosts,
+      // ?a[]=1) are legitimate URL characters and pass through.
+      if (/\[(\d+-|-\d+)\]/.test(token)) {
+        return { urls: [], error: `“${token}” has a malformed pattern — use [01-20] or [1-9].` };
+      }
+      urls.push(token);
+      continue;
+    }
+    let variants = [token];
+    // Expand right-to-left so earlier match offsets stay valid.
+    for (const m of [...matches].reverse()) {
+      const [whole, startStr, endStr] = m as unknown as [string, string, string];
+      const start = Number(startStr); const end = Number(endStr);
+      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end < start) {
+        return { urls: [], error: `Pattern ${whole} is invalid — the end must be at least the start.` };
+      }
+      if (end - start + 1 > PATTERN_CAP) {
+        return { urls: [], error: `Pattern ${whole} expands to ${end - start + 1} links; the limit is ${PATTERN_CAP}.` };
+      }
+      const width = startStr.length > 1 && startStr.startsWith("0") ? startStr.length : 0;
+      const at = m.index ?? 0;
+      const next: string[] = [];
+      for (const v of variants) {
+        for (let n = start; n <= end; n += 1) {
+          next.push(v.slice(0, at) + String(n).padStart(width, "0") + v.slice(at + whole.length));
+          if (next.length > PATTERN_CAP) {
+            return { urls: [], error: `That expands to more than ${PATTERN_CAP} links; narrow the range.` };
+          }
+        }
+      }
+      variants = next;
+    }
+    urls.push(...variants);
+    if (urls.length > PATTERN_CAP) {
+      return { urls: [], error: `That expands to ${urls.length} links; the limit is ${PATTERN_CAP}.` };
+    }
+  }
+  return { urls, error: null };
+}
+
 /** Stack of open modal layers (sheets + onboarding), topmost last.
  *  Only the topmost layer answers Escape / traps Tab, so a confirm sheet
  *  over a detail sheet never closes both at once. */
@@ -389,12 +440,17 @@ function DetailSheet({ id, onClose }: { id: string; onClose: () => void }) {
   );
 }
 
+// Honest Android limit: no ffmpeg, so separate video+audio streams can't
+// be merged — presets pick the best single combined file instead, which
+// can be below the named resolution on sites that split streams.
 const MEDIA_PRESETS = [
-  { id: "best", label: "Best", hint: "Highest quality with audio" },
-  { id: "1080p", label: "1080p", hint: "Up to 1080p, MP4" },
-  { id: "720p", label: "720p", hint: "Up to 720p, MP4" },
+  { id: "best", label: "Best", hint: "Best combined file with audio (Android can't merge separate streams)" },
+  { id: "1080p", label: "1080p", hint: "Up to 1080p combined file; may be lower where streams are split" },
+  { id: "720p", label: "720p", hint: "Up to 720p combined file; may be lower where streams are split" },
   { id: "audio", label: "Audio", hint: "Audio only" },
 ] as const;
+const SUB_LANG_CAP = 40;
+const PLAYLIST_SHOW_CAP = 100;
 
 function formatLabel(f: MediaFormat): string {
   const res = f.height ? `${f.height}p` : f.resolution ?? f.format_note ?? "Format";
@@ -423,10 +479,14 @@ function MediaForm({ initialUrl, onDone }: { initialUrl: string; onDone: () => v
   const [preset, setPreset] = useState<string>("best");
   const [probe, setProbe] = useState<MediaProbeInfo | null>(null);
   const [formatId, setFormatId] = useState<string | null>(null);
-  const [busy, setBusy] = useState<"probe" | "download" | null>(null);
+  const [busy, setBusy] = useState<"probe" | "download" | "playlist" | null>(null);
   const [error, setError] = useState("");
+  const [subsOn, setSubsOn] = useState(false);
+  const [subLangs, setSubLangs] = useState<string[]>([]);
+  const [entrySel, setEntrySel] = useState<boolean[]>([]);
 
   useEffect(() => { setUrl(initialUrl); setProbe(null); setFormatId(null); setError("");
+    setSubsOn(false); setSubLangs([]); setEntrySel([]);
     // Share-sheet quick download: probe immediately so formats/thumbnail
     // are ready without extra taps.
     if (initialUrl.trim() && !playBlocksUrl(initialUrl)) void fetchFormatsRef.current(initialUrl.trim());
@@ -440,6 +500,21 @@ function MediaForm({ initialUrl, onDone }: { initialUrl: string; onDone: () => v
       .reverse(),
     [probe],
   );
+
+  const subLangOptions = useMemo(() => {
+    if (!probe) return [] as { lang: string; auto: boolean }[];
+    const manual = Object.keys(probe.subtitles ?? {});
+    const auto = Object.keys(probe.automatic_captions ?? {}).filter((l) => !manual.includes(l));
+    return [...manual.map((lang) => ({ lang, auto: false })),
+            ...auto.map((lang) => ({ lang, auto: true }))];
+  }, [probe]);
+  const entries = probe?.entries ?? [];
+  const selectedEntries = entries.filter((e, i) => entrySel[i] && e.url);
+  const subtitlePayload = () => ({
+    write_subtitles: subsOn && subLangs.length > 0,
+    subtitle_langs: subsOn ? subLangs.slice(0, 32) : [],
+  });
+  const subsInvalid = subsOn && subLangs.length === 0;
 
   const fetchFormatsRef = useRef<(u: string) => Promise<void>>(async () => {});
   const fetchFormats = async (override?: string) => {
@@ -455,7 +530,8 @@ function MediaForm({ initialUrl, onDone }: { initialUrl: string; onDone: () => v
         throw new Error("The media probe returned no format information. Try again.");
       }
       setProbe(res.probe); saveThumb(target, res.probe.thumbnail);
-      setFormatId(null);
+      setFormatId(null); setSubsOn(false); setSubLangs([]);
+      setEntrySel((res.probe.entries ?? []).map((e) => Boolean(e.url)));
     } catch (e) {
       setError(errText(e));
     } finally { setBusy(null); }
@@ -466,6 +542,7 @@ function MediaForm({ initialUrl, onDone }: { initialUrl: string; onDone: () => v
     const target = url.trim();
     if (!target || busy) return;
     if (playBlocksUrl(target)) { setError(PLAY_YOUTUBE_MESSAGE); return; }
+    if (subsInvalid) { setError("Pick at least one subtitle language, or turn subtitles off."); return; }
     setBusy("download"); setError("");
     try {
       const payload: Record<string, unknown> = formatId
@@ -474,7 +551,9 @@ function MediaForm({ initialUrl, onDone }: { initialUrl: string; onDone: () => v
       await getTransport().command("media_download", {
         ...payload,
         embed_thumbnail: false, split_chapters: false,
-        write_subtitles: false, subtitle_langs: [], mode: "delegate",
+        // Sidecar subtitle files only — embedding needs ffmpeg, which
+        // Android doesn't have here.
+        ...subtitlePayload(), mode: "delegate",
       });
       toast.success("Media download added");
       void refreshMediaJobs();
@@ -485,6 +564,32 @@ function MediaForm({ initialUrl, onDone }: { initialUrl: string; onDone: () => v
     } finally { setBusy(null); }
   };
 
+  const downloadSelected = async () => {
+    if (busy || selectedEntries.length === 0) return;
+    if (subsInvalid) { setError("Pick at least one subtitle language, or turn subtitles off."); return; }
+    setBusy("playlist"); setError("");
+    let added = 0; const failures: string[] = [];
+    for (const entry of selectedEntries) {
+      const entryUrl = entry.url as string;
+      if (playBlocksUrl(entryUrl)) { failures.push(PLAY_YOUTUBE_MESSAGE); continue; }
+      try {
+        await getTransport().command("media_download", {
+          url: entryUrl, preset,
+          ...(preset === "1080p" || preset === "720p" ? { merge_output_format: "mp4" } : {}),
+          embed_thumbnail: false, split_chapters: false,
+          ...subtitlePayload(), mode: "delegate",
+        });
+        added += 1;
+      } catch (e) { failures.push(errText(e)); }
+    }
+    setBusy(null);
+    void refreshMediaJobs();
+    if (added > 0) toast.success(`${added} of ${selectedEntries.length} playlist items added`);
+    if (failures.length > 0) {
+      setError(`${failures.length} item(s) could not be added: ${failures[0]}`);
+    } else if (added > 0) onDone();
+  };
+
   return (
     <div className="m-form">
       <label className="m-field">
@@ -493,7 +598,7 @@ function MediaForm({ initialUrl, onDone }: { initialUrl: string; onDone: () => v
           <input
             value={url} inputMode="url" autoCapitalize="off" autoCorrect="off"
             placeholder="Paste a media page link"
-            onChange={(e) => { setUrl(e.target.value); setProbe(null); setFormatId(null); setError(""); }}
+            onChange={(e) => { setUrl(e.target.value); setProbe(null); setFormatId(null); setError(""); setSubsOn(false); setSubLangs([]); setEntrySel([]); }}
           />
           <button type="button" className="m-btn m-btn-small"
             onClick={() => void pasteFromClipboard().then((t) => { if (t) { setUrl(t); setProbe(null); } })}>
@@ -537,6 +642,66 @@ function MediaForm({ initialUrl, onDone }: { initialUrl: string; onDone: () => v
           ))}
         </div>
       )}
+      {probe && subLangOptions.length > 0 && (
+        <div className="m-subs">
+          <div className="m-setting-row">
+            <div>
+              <p>Subtitles</p>
+              <p className="m-note">Saved as separate subtitle files next to the video — embedding needs ffmpeg, which Android doesn't have here.</p>
+            </div>
+            <button type="button" className={subsOn ? "m-switch m-switch-on" : "m-switch"}
+              role="switch" aria-checked={subsOn} aria-label="Download subtitles"
+              onClick={() => setSubsOn((v) => !v)}><span /></button>
+          </div>
+          {subsOn && (
+            <>
+              <div className="m-chip-row" role="group" aria-label="Subtitle languages">
+                {subLangOptions.slice(0, SUB_LANG_CAP).map(({ lang, auto }) => (
+                  <button key={lang} type="button" aria-pressed={subLangs.includes(lang)}
+                    className={subLangs.includes(lang) ? "m-chip m-chip-on" : "m-chip"}
+                    onClick={() => setSubLangs((prev) => prev.includes(lang)
+                      ? prev.filter((l) => l !== lang) : [...prev, lang].slice(0, 32))}>
+                    {lang}{auto ? " (auto)" : ""}
+                  </button>
+                ))}
+              </div>
+              {subLangOptions.length > SUB_LANG_CAP && (
+                <p className="m-note">Showing {SUB_LANG_CAP} of {subLangOptions.length} languages (manual subtitles first).</p>
+              )}
+              {subsInvalid && <p className="m-note">Pick at least one language.</p>}
+            </>
+          )}
+        </div>
+      )}
+      {probe && entries.length > 0 && (
+        <div className="m-playlist">
+          <p className="m-label">Playlist · {selectedEntries.length} of {entries.length} selected</p>
+          <div className="m-btn-row">
+            <button type="button" className="m-btn m-btn-small"
+              onClick={() => setEntrySel(entries.map((e) => Boolean(e.url)))}>Select all</button>
+            <button type="button" className="m-btn m-btn-small"
+              onClick={() => setEntrySel(entries.map(() => false))}>Select none</button>
+          </div>
+          {entries.slice(0, PLAYLIST_SHOW_CAP).map((entry, i) => (
+            <label key={`${entry.id ?? entry.url ?? i}`} className="m-file-row">
+              <input type="checkbox" disabled={!entry.url || busy !== null}
+                checked={Boolean(entrySel[i] && entry.url)}
+                onChange={(e) => setEntrySel((sel) => sel.map((v, j) => (j === i ? e.target.checked : v)))} />
+              <span className="m-file-name">{entry.title ?? entry.url ?? `Item ${i + 1}`}</span>
+              {!entry.url && <span className="m-note">no link</span>}
+            </label>
+          ))}
+          {entries.length > PLAYLIST_SHOW_CAP && (
+            <p className="m-note">Showing the first {PLAYLIST_SHOW_CAP} of {entries.length} items; Select all/none still applies to every item.</p>
+          )}
+          <button type="button" className="m-btn m-btn-block"
+            disabled={busy !== null || selectedEntries.length === 0}
+            onClick={() => void downloadSelected()}>
+            {busy === "playlist" ? "Adding…" : `Download selected (${selectedEntries.length})`}
+          </button>
+          <p className="m-note">Selected items use the quality preset{` `}above{subsOn ? " and subtitle choices" : ""}, one download each.</p>
+        </div>
+      )}
       {error && !blocked && <p className="m-error" role="alert">{error}</p>}
       <button type="button" className="m-btn m-btn-primary m-btn-block"
         disabled={!url.trim() || blocked || busy !== null} onClick={() => void download()}>
@@ -566,6 +731,11 @@ function AddSheet({ initialUrl, onClose, goTab }: {
   const [file, setFile] = useState<File | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [sequential, setSequential] = useState(false);
+  const expanded = useMemo(
+    () => (kind === "link" ? expandPatterns(text) : { urls: [] as string[], error: null }),
+    [kind, text],
+  );
 
   const done = () => { closeAdd(); onClose(); };
   const blocked = kind !== "torrent" && playBlocksUrl(text);
@@ -578,18 +748,22 @@ function AddSheet({ initialUrl, onClose, goTab }: {
     setBusy(true);
     try {
       if (kind === "torrent") {
+        // Add-time only: the snapshot doesn't expose a torrent's current
+        // sequential state, so there is no honest detail toggle yet.
+        const seq = sequential ? { torrent_sequential: true } : {};
         if (file) {
           if (file.size > 512 * 1024) throw new Error("Torrent files are limited to 512 KiB.");
-          await getTransport().command("torrent_add_file", { metainfo_base64: await fileToBase64(file) });
+          await getTransport().command("torrent_add_file", { metainfo_base64: await fileToBase64(file), ...seq });
         } else if (text.trim().startsWith("magnet:")) {
-          await getTransport().command("torrent_add_magnet", { magnet: text.trim() });
+          await getTransport().command("torrent_add_magnet", { magnet: text.trim(), ...seq });
         } else {
           throw new Error("Paste a magnet link or choose a .torrent file.");
         }
         toast.success("Torrent added");
         goTab("torrents");
       } else {
-        const urls = text.split(/\s+/).map((u) => u.trim()).filter(Boolean);
+        if (expanded.error) throw new Error(expanded.error);
+        const urls = expanded.urls;
         if (urls.length === 0) throw new Error("Paste a download link first.");
         if (urls.some((u) => playBlocksUrl(u))) throw new Error(PLAY_YOUTUBE_MESSAGE);
         if (urls.some((u) => !/^https?:\/\//i.test(u))) {
@@ -646,6 +820,25 @@ function AddSheet({ initialUrl, onClose, goTab }: {
               </button>
             </span>
           </label>
+          {kind === "link" && expanded.error && text.trim() && (
+            <p className="m-error" role="alert">{expanded.error}</p>
+          )}
+          {kind === "link" && !expanded.error && expanded.urls.length > 1 && (
+            <p className="m-note" role="status">
+              Expands to {expanded.urls.length} downloads: {expanded.urls[0]} … {expanded.urls[expanded.urls.length - 1]}
+            </p>
+          )}
+          {kind === "link" && (
+            <p className="m-note">Tip: file[01-20].zip adds a numbered series (up to {PATTERN_CAP} links).</p>
+          )}
+          {kind === "torrent" && (
+            <label className="m-file-row">
+              <input type="checkbox" checked={sequential}
+                onChange={(e) => setSequential(e.target.checked)} />
+              <span className="m-file-name">Prefer sequential pieces</span>
+              <span className="m-note">start sooner, may be slower</span>
+            </label>
+          )}
           {kind === "torrent" && (
             <label className="m-field">
               <span>…or a .torrent file</span>
@@ -656,9 +849,13 @@ function AddSheet({ initialUrl, onClose, goTab }: {
           )}
           {blocked && <p className="m-error" role="alert">{PLAY_YOUTUBE_MESSAGE}</p>}
           {error && !blocked && <p className="m-error" role="alert">{error}</p>}
-          <button type="button" className="m-btn m-btn-primary m-btn-block" disabled={busy || blocked}
+          <button type="button" className="m-btn m-btn-primary m-btn-block"
+            disabled={busy || blocked || (kind === "link" && Boolean(expanded.error))}
             onClick={() => void submit()}>
-            {busy ? "Adding…" : kind === "torrent" ? "Add torrent" : "Add download"}
+            {busy ? "Adding…"
+              : kind === "torrent" ? "Add torrent"
+              : expanded.urls.length > 1 ? `Add ${expanded.urls.length} downloads`
+              : "Add download"}
           </button>
         </div>
       )}
@@ -671,6 +868,8 @@ function DownloadsTab({ onOpen, onAdd }: { onOpen: (id: string) => void; onAdd: 
   const ready = useStore((s) => s.ready);
   const snapshotUnavailable = useStore((s) => s.snapshotUnavailable || s.snapshotListenerFailed);
   const [filter, setFilter] = useState<Filter>("all");
+  const [query, setQuery] = useState("");
+  const [sort, setSort] = useState<"newest" | "name" | "size" | "progress">("newest");
   const counts = useMemo(() => ({
     all: downloads.length,
     active: downloads.filter((d) => ACTIVE.has(d.state)).length,
@@ -678,17 +877,46 @@ function DownloadsTab({ onOpen, onAdd }: { onOpen: (id: string) => void; onAdd: 
     done: downloads.filter((d) => d.state === "completed").length,
     failed: downloads.filter((d) => d.state === "failed").length,
   }), [downloads]);
-  const shown = downloads.filter((d) =>
-    filter === "all" ? true
-    : filter === "active" ? ACTIVE.has(d.state)
-    : filter === "paused" ? d.state === "paused"
-    : filter === "done" ? d.state === "completed"
-    : d.state === "failed");
+  const shown = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const rows = downloads.filter((d) =>
+      (filter === "all" ? true
+      : filter === "active" ? ACTIVE.has(d.state)
+      : filter === "paused" ? d.state === "paused"
+      : filter === "done" ? d.state === "completed"
+      : d.state === "failed")
+      && (!q || d.name.toLowerCase().includes(q) || d.url.toLowerCase().includes(q)
+          || (d.final_url ?? "").toLowerCase().includes(q)));
+    const by: Record<typeof sort, (a: ViewDownload, b: ViewDownload) => number> = {
+      newest: (a, b) => b.created_at - a.created_at,
+      name: (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }),
+      size: (a, b) => (b.size ?? b.downloaded) - (a.size ?? a.downloaded),
+      progress: (a, b) => (b.progress ?? -1) - (a.progress ?? -1),
+    };
+    return [...rows].sort(by[sort]);
+  }, [downloads, filter, query, sort]);
   const chips: [Filter, string][] = [
     ["all", "All"], ["active", "Active"], ["paused", "Paused"], ["done", "Done"], ["failed", "Failed"],
   ];
   return (
     <>
+      <div className="m-search-row">
+        <input type="search" value={query} placeholder="Search name or link"
+          aria-label="Search downloads by name or link" autoCapitalize="off" autoCorrect="off"
+          onChange={(e) => setQuery(e.target.value)} />
+        {query && (
+          <button type="button" className="m-icon-btn" aria-label="Clear search"
+            onClick={() => setQuery("")}><XIcon width={16} height={16} /></button>
+        )}
+      </div>
+      <div className="m-chip-row m-chip-scroll" role="radiogroup" aria-label="Sort downloads">
+        {([["newest", "Newest"], ["name", "Name"], ["size", "Size"], ["progress", "Progress"]] as const).map(([id, label]) => (
+          <button key={id} type="button" role="radio" aria-checked={sort === id}
+            className={sort === id ? "m-chip m-chip-on" : "m-chip"} onClick={() => setSort(id)}>
+            {label}
+          </button>
+        ))}
+      </div>
       <div className="m-chip-row m-chip-scroll" role="tablist" aria-label="Filter downloads">
         {chips.map(([f, label]) => (
           <button key={f} type="button" role="tab" aria-selected={filter === f}
@@ -705,7 +933,8 @@ function DownloadsTab({ onOpen, onAdd }: { onOpen: (id: string) => void; onAdd: 
       ) : shown.length === 0 ? (
         <div className="m-empty">
           <DownloadIcon width={28} height={28} />
-          <p>{filter === "all" ? "No downloads yet." : `No ${filter} downloads.`}</p>
+          <p>{query.trim() ? `No downloads match “${query.trim()}”.`
+            : filter === "all" ? "No downloads yet." : `No ${filter} downloads.`}</p>
           <p className="m-note">Tap + to add a link, media page or torrent — or share one to Getrix from another app.</p>
           <button type="button" className="m-btn m-btn-primary" onClick={onAdd}>Add download</button>
         </div>
@@ -802,6 +1031,7 @@ function TorrentsTab({ onOpen }: { onOpen: (id: string) => void }) {
   const [selected, setSelected] = useState<boolean[]>([]);
   const [busy, setBusy] = useState<"inspect" | "resolve" | "add" | null>(null);
   const [error, setError] = useState("");
+  const [sequential, setSequential] = useState(false);
   const torrents = downloads.filter((d) => d.source === "torrent");
 
   // Share-intent / deep-link intake arrives via the store (Kotlin layer
@@ -843,9 +1073,10 @@ function TorrentsTab({ onOpen }: { onOpen: (id: string) => void }) {
       if (selected.length > 0) {
         params["torrent_file_priorities"] = selected.map((s) => (s ? "normal" : "skip"));
       }
+      if (sequential) params["torrent_sequential"] = true;
       await getTransport().command(file ? "torrent_add_file" : "torrent_add_magnet", params);
       toast.success("Torrent added");
-      setMagnet(""); setFile(null); setPreview(null); setSelected([]);
+      setMagnet(""); setFile(null); setPreview(null); setSelected([]); setSequential(false);
     } catch (e) {
       setError(`${errText(e)} The outcome may be unknown; check the list below before retrying.`);
     } finally { setBusy(null); }
@@ -905,6 +1136,12 @@ function TorrentsTab({ onOpen }: { onOpen: (id: string) => void }) {
               ))}
             </div>
           )}
+          <label className="m-file-row">
+            <input type="checkbox" checked={sequential} disabled={busy !== null}
+              onChange={(e) => setSequential(e.target.checked)} />
+            <span className="m-file-name">Prefer sequential pieces</span>
+            <span className="m-note">start sooner, may be slower</span>
+          </label>
           {error && <p className="m-error" role="alert">{error}</p>}
           <button type="button" className="m-btn m-btn-primary m-btn-block"
             disabled={busy !== null || (!magnet.trim() && !file)} onClick={() => void add()}>
@@ -1280,6 +1517,11 @@ export default function MobileApp() {
   const setOnboardingOpen = useStore((s) => s.setOnboardingOpen);
   const clipboardUrl = useStore((s) => s.clipboardUrl);
   const dismissClipboard = useStore((s) => s.dismissClipboard);
+  const clipboardWatch = useStore((s) => s.clipboardWatch);
+  const [clipSuggestion, setClipSuggestion] = useState<string | null>(null);
+  const clipDismissedRef = useRef<string | null>(
+    (() => { try { return localStorage.getItem("getrix-clip-dismissed"); } catch { return null; } })(),
+  );
   const activeCount = useStore((s) => s.downloads.filter((d) => ACTIVE.has(d.state)).length);
 
   const [tab, setTab] = useState<Tab>("downloads");
@@ -1314,6 +1556,35 @@ export default function MobileApp() {
   }, [addDialog]);
 
   const openAdd = useCallback((initial = "") => { setAddInitial(initial); setAddOpen(true); }, []);
+
+  // Clipboard suggestion on returning to the app. Only when the user left
+  // clipboard watching on (null = unknown, so don't read), only a fresh
+  // http(s)/magnet link, never one already dismissed. Android WebView may
+  // refuse clipboard reads without focus/permission — that stays silent;
+  // the backend clipboard event above remains the other source.
+  useEffect(() => {
+    if (clipboardWatch !== true) { setClipSuggestion(null); return; }
+    const check = () => {
+      if (document.visibilityState !== "visible") return;
+      void navigator.clipboard?.readText().then((text) => {
+        const found = text?.match(/(magnet:\?[^\s]+|https?:\/\/[^\s]+)/)?.[1]
+          ?.replace(/[).,\]]+$/, "");
+        if (!found || found === clipDismissedRef.current) return;
+        setClipSuggestion((cur) => (cur === found ? cur : found));
+      }).catch(() => { /* clipboard unavailable: stay silent */ });
+    };
+    document.addEventListener("visibilitychange", check);
+    return () => document.removeEventListener("visibilitychange", check);
+  }, [clipboardWatch]);
+  const dismissClipSuggestion = useCallback(() => {
+    setClipSuggestion((cur) => {
+      if (cur) {
+        clipDismissedRef.current = cur;
+        try { localStorage.setItem("getrix-clip-dismissed", cur); } catch { /* ignore */ }
+      }
+      return null;
+    });
+  }, []);
 
   // Status-bar / browser-chrome colour follows the resolved theme via
   // meta theme-color. (No native status-bar command exists yet; the
@@ -1395,6 +1666,16 @@ export default function MobileApp() {
           </p>
         )}
         {startupError && <p className="m-banner m-banner-error" role="alert">{startupError}</p>}
+        {clipSuggestion && clipSuggestion !== clipboardUrl && !addOpen && (
+          <div className="m-banner m-clipboard" role="status">
+            <LinkIcon width={14} height={14} />
+            <span className="m-clipboard-url">{clipSuggestion}</span>
+            <button type="button" className="m-btn m-btn-small m-btn-primary"
+              onClick={() => { const u = clipSuggestion; dismissClipSuggestion(); openAdd(u); }}>Add</button>
+            <button type="button" className="m-icon-btn" aria-label="Dismiss link suggestion"
+              onClick={dismissClipSuggestion}><XIcon width={16} height={16} /></button>
+          </div>
+        )}
         {clipboardUrl && (
           <div className="m-banner m-clipboard" role="status">
             <LinkIcon width={14} height={14} />
