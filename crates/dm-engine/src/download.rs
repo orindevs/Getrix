@@ -1032,12 +1032,19 @@ fn lock_destination(dest: &Path) -> Result<DestinationLock, EngineError> {
     let path = PathBuf::from(name);
     let file = options.open(&path)?;
     ensure_unlinked_partial(&file)?;
-    file.try_lock().map_err(|_| {
-        EngineError::Invalid(
-            "destination is in use or could not be locked; retry after reviewing the destination"
-                .into(),
-        )
-    })?;
+    match file.try_lock() {
+        Ok(()) => {}
+        // Some Android filesystems/runtimes report locking as
+        // unsupported; the app is single-process there and the
+        // manager already serializes destinations in-process, so
+        // proceed rather than failing every download.
+        Err(std::fs::TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Unsupported => {}
+        Err(e) => {
+            return Err(EngineError::Invalid(format!(
+                "destination is in use or could not be locked ({e:?}); retry after reviewing the destination"
+            )));
+        }
+    }
     Ok(DestinationLock { _file: file, path })
 }
 
@@ -1123,6 +1130,14 @@ fn finalize(
 // This is not a durable ownership proof or a complete power-loss protocol.
 fn finalize_files(part: &Path, dest: &Path, overwrite: bool) -> Result<(), EngineError> {
     if overwrite {
+        std::fs::rename(part, dest)?;
+    } else if cfg!(target_os = "android") {
+        // SELinux denies hard links to untrusted_app; rename within
+        // the app-private dir is the publication primitive there.
+        // The destination lock + single process keep this exclusive.
+        if dest.exists() {
+            return Err(EngineError::FileExists(dest.display().to_string()));
+        }
         std::fs::rename(part, dest)?;
     } else {
         match std::fs::hard_link(part, dest) {

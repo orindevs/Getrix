@@ -51,6 +51,12 @@ pub fn status() -> Value {
 /// Enables or disables the LAN dashboard. Returns the shareable URL when
 /// enabled. Idempotent; persists `remote_enabled` next to the listener.
 pub fn set_enabled(store: &Arc<Mutex<Store>>, enable: bool) -> Result<Option<String>, String> {
+    // The phone dashboard is a desktop feature: on mobile the phone
+    // *is* the app, and a LAN listener is pure attack surface.
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    if enable {
+        return Err("the phone dashboard is only available on desktop".into());
+    }
     // A30: one enable/disable transition at a time.
     static SET_LOCK: Mutex<()> = Mutex::new(());
     let _guard = SET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -115,20 +121,27 @@ pub fn set_enabled(store: &Arc<Mutex<Store>>, enable: bool) -> Result<Option<Str
 /// Restarts the dashboard after an app restart when the setting is on.
 /// Best effort: a moved network or busy port only logs, never blocks boot.
 pub fn autostart(manager: &DownloadManager) {
-    let store = manager.store().clone();
-    let enabled = store
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_setting("remote_enabled")
-        .ok()
-        .flatten()
-        .as_deref()
-        == Some("1");
-    if !enabled {
-        return;
-    }
-    if let Err(e) = set_enabled(&store, true) {
-        eprintln!("Getrix: phone dashboard could not start: {e}");
+    // Desktop-only (see set_enabled): never auto-start on mobile,
+    // even if a synced/restored setting says it was on.
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let _ = manager;
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let store = manager.store().clone();
+        let enabled = store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_setting("remote_enabled")
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("1");
+        if !enabled {
+            return;
+        }
+        if let Err(e) = set_enabled(&store, true) {
+            eprintln!("Getrix: phone dashboard could not start: {e}");
+        }
     }
 }
 

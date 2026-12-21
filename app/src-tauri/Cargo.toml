@@ -4,34 +4,59 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.94"
 license = "MIT"
-description = "Getrix desktop app (Tauri 2 shell; UI in Phase 3)"
+description = "Getrix app (Tauri 2 shell; desktop + Android)"
+
+# Library crate for mobile: Tauri's Android/iOS glue links the
+# staticlib/cdylib and calls `run()` via `mobile_entry_point`.
+# `rlib` keeps the thin desktop `main.rs` (and tests) working.
+[lib]
+name = "getrix_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
 
 [workspace]
 
 [features]
-default = []
+# Flavor gates (Android Phase 1), forwarded through dm-api to
+# dm-media. `full` (default): desktop + GitHub APK — YouTube media
+# and yt-dlp self-update allowed. `play-safe`: Play AAB — YouTube
+# hosts hard-rejected at compile time, yt-dlp pinned (no self-update
+# path compiled in). Build Play with:
+#   --no-default-features --features play-safe
+# If both end up enabled, play-safe wins (fail closed, see dm-media).
+default = ["full"]
+full = ["dm-api/full"]
+play-safe = ["dm-api/play-safe"]
 signed-updater = ["dep:tauri-plugin-updater"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon", "protocol-asset"] }
+# Cross-platform core. `tray-icon` is desktop-only (target table below).
+tauri = { version = "2", features = ["protocol-asset"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tauri-plugin-single-instance = "2"
-tauri-plugin-autostart = "2"
 tauri-plugin-notification = "2"
 tauri-plugin-deep-link = "2"
-tauri-plugin-window-state = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
-arboard = "3"
 dm-core = { path = "../../crates/dm-core" }
 dm-store = { path = "../../crates/dm-store" }
-dm-api = { path = "../../crates/dm-api" }
+# Explicit feature set (instead of dm-api defaults) so the flavor
+# features above are the only thing deciding full vs play-safe.
+dm-api = { path = "../../crates/dm-api", default-features = false, features = ["media-ytdlp"] }
 dm-engine = { path = "../../crates/dm-engine" }
 dm-grabber = { path = "../../crates/dm-grabber" }
+
+# Desktop-only: tray, single-instance, autostart, window-state,
+# arboard clipboard watch, native-messaging host. None of these exist
+# (or may run) on Android/iOS; lib.rs gates their use with cfg(desktop).
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri = { version = "2", features = ["protocol-asset", "tray-icon"] }
+tauri-plugin-single-instance = "2"
+tauri-plugin-autostart = "2"
+tauri-plugin-window-state = "2"
+arboard = "3"
 dm-nmhost = { path = "../../crates/dm-nmhost" }
 
 [target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
@@ -44,3 +69,6 @@ tauri-plugin-updater = { version = "=2.14.1", optional = true }
 librqbit = { path = "../../vendor/librqbit" }
 librqbit-utp = { path = "../../vendor/librqbit-utp" }
 librqbit-tracker-comms = { path = "../../vendor/librqbit-tracker-comms" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+dm-media = { path = "../../crates/dm-media" }

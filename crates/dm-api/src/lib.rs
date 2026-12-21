@@ -31,10 +31,10 @@ pub mod server;
 /// Arbitration of stop requests for a single engine run.
 pub mod stop_intent;
 /// Non-integrated bridge to share a direct-download payload budget with torrents.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
 pub mod torrent_budget;
 /// Explicit, non-queue-integrated helpers for validated torrent restart records.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
 pub mod torrent_records;
 /// Queue-idle countdown and execution primitives.
 pub mod when_done;
@@ -94,6 +94,16 @@ pub use media::{
 /// `.`. Used wherever `default_save_path` is unset (or a stale `"."`
 /// from an older build) so downloads never land in the install dir.
 pub fn default_download_dir() -> String {
+    // Android has no HOME/Downloads; downloads land in the app-private
+    // data dir (published to MediaStore on completion). Returning "."
+    // here made every download fail "cannot write to destination".
+    #[cfg(target_os = "android")]
+    {
+        let dir = default_data_dir().join("downloads");
+        let _ = std::fs::create_dir_all(&dir);
+        return dir.to_string_lossy().into_owned();
+    }
+    #[allow(unreachable_code)]
     fn home_dir() -> Option<std::path::PathBuf> {
         std::env::var_os("HOME")
             .filter(|h| !h.is_empty())

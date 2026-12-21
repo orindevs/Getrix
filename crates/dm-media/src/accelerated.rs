@@ -171,6 +171,9 @@ impl AcceleratedJob {
             format_selector: g.spec.format_selector.clone(),
             cookies_mode: g.spec.cookies.describe(),
             output_dir: g.spec.output_dir.clone(),
+            detached_running: false,
+            can_resume: g.stage == crate::delegate::Stage::Paused,
+            warnings: g.spec.warnings(),
         }
     }
 }

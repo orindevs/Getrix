@@ -1,8 +1,11 @@
-//! Unix torrent filesystem primitive (Linux and unverified macOS). The owner accepts same-user rename and
-//! hard-link races; every lookup still rejects symlinks and multiple-link files.
-//! This is not yet wired to the application or a complete torrent backend.
+// Unix torrent filesystem primitive (Linux; macOS/Android via the
+// component walk below). The owner accepts same-user rename and
+// hard-link races; every lookup still rejects symlinks and multiple-link files.
+// This is not yet wired to the application or a complete torrent backend.
+// (Plain comments, not //! module docs: safe_storage_android.rs
+// include!s this file, and inner doc comments are illegal there.)
 use crate::{metainfo::Metainfo, security::validate_component, TorrentError};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "android"))]
 use rustix::fs::openat;
 use rustix::fs::{mkdirat, open, unlinkat, AtFlags, Mode, OFlags};
 #[cfg(target_os = "linux")]
@@ -16,6 +19,9 @@ use std::{
 
 fn fail(e: impl std::fmt::Display) -> TorrentError {
     TorrentError::Failed(e.to_string())
+}
+fn fail_at(step: &str, e: impl std::fmt::Display) -> TorrentError {
+    TorrentError::Failed(format!("{step}: {e}"))
 }
 fn reject(s: &str) -> TorrentError {
     TorrentError::Rejected(s.to_owned())
@@ -34,7 +40,7 @@ fn open_beneath<P: AsRef<Path>>(
 ) -> rustix::io::Result<std::os::fd::OwnedFd> {
     openat2(root, path.as_ref(), flags, mode, RESOLVE)
 }
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "android"))]
 fn open_beneath<P: AsRef<Path>>(
     root: &File,
     path: P,
@@ -43,9 +49,10 @@ fn open_beneath<P: AsRef<Path>>(
 ) -> rustix::io::Result<std::os::fd::OwnedFd> {
     open_beneath_walk(root, path.as_ref(), flags, mode)
 }
-// macOS has no openat2. Open each component relative to a directory handle,
-// rejecting links at each step.
-#[cfg(target_os = "macos")]
+// macOS has no openat2, and Android's openat2 RESOLVE_BENEATH support
+// varies by kernel/API level, so neither relies on it. Open each
+// component relative to a directory handle, rejecting links at each step.
+#[cfg(any(target_os = "macos", target_os = "android"))]
 fn open_beneath_walk(
     root: &File,
     path: &Path,
@@ -53,12 +60,14 @@ fn open_beneath_walk(
     mode: Mode,
 ) -> rustix::io::Result<std::os::fd::OwnedFd> {
     let mut parts = path.components().peekable();
-    let mut parent = openat(
-        root,
-        ".",
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
+    // Android: the walk may start at "/" (the torrent anchor), which
+    // SELinux denies apps read access to; O_PATH reopens it as a
+    // pure dirfd. Beneath an app-owned root this is equally fine.
+    #[cfg(target_os = "android")]
+    let root_flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    #[cfg(not(target_os = "android"))]
+    let root_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut parent = openat(root, ".", root_flags, Mode::empty())?;
     while let Some(part) = parts.next() {
         let Component::Normal(name) = part else {
             return Err(rustix::io::Errno::INVAL);
@@ -66,12 +75,14 @@ fn open_beneath_walk(
         if parts.peek().is_none() {
             return openat(&parent, name, flags | OFlags::NOFOLLOW, mode);
         }
-        parent = openat(
-            &parent,
-            name,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?;
+        // Android ancestors (/data, /data/data) are traverse-only
+        // (no read permission): O_PATH dirfds still work for *at
+        // lookups beneath them, RDONLY would fail EACCES.
+        #[cfg(target_os = "android")]
+        let dir_flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        #[cfg(not(target_os = "android"))]
+        let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        parent = openat(&parent, name, dir_flags, Mode::empty())?;
     }
     Err(rustix::io::Errno::INVAL)
 }
@@ -182,15 +193,34 @@ impl SafeFiles {
         let name = components
             .pop()
             .ok_or_else(|| reject("missing destination folder"))?;
+        // Android: SELinux denies apps read access to "/" itself;
+        // an O_PATH anchor still serves as the dirfd for the walk.
+        #[cfg(target_os = "android")]
+        let anchor_flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        #[cfg(not(target_os = "android"))]
+        let anchor_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let anchor = File::from(
             open(
                 if absolute { "/" } else { "." },
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                anchor_flags,
                 Mode::empty(),
             )
-            .map_err(fail)?,
+            .map_err(|e| fail_at("open torrent anchor", e))?,
         );
         let parent_path = components.iter().collect::<std::path::PathBuf>();
+        // Android: /data/user/0 is a symlink to /data/data, so a
+        // NOFOLLOW walk from "/" dies with EACCES before reaching
+        // app-private storage. Canonicalise the (trusted, system)
+        // ancestors first; the final root is still created/opened
+        // NOFOLLOW relative to its parent.
+        #[cfg(target_os = "android")]
+        let parent_path = if absolute {
+            std::fs::canonicalize(std::path::Path::new("/").join(&parent_path))
+                .map(|p| p.strip_prefix("/").map(|s| s.to_path_buf()).unwrap_or(p))
+                .unwrap_or(parent_path)
+        } else {
+            parent_path
+        };
         let parent = if parent_path.as_os_str().is_empty() {
             anchor
         } else {
@@ -201,11 +231,12 @@ impl SafeFiles {
                     OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                     Mode::empty(),
                 )
-                .map_err(fail)?,
+                .map_err(|e| fail_at("open torrent parent folder", e))?,
             )
         };
         if !resume {
-            mkdirat(&parent, name, Mode::RUSR | Mode::WUSR | Mode::XUSR).map_err(fail)?;
+            mkdirat(&parent, name, Mode::RUSR | Mode::WUSR | Mode::XUSR)
+                .map_err(|e| fail_at("create torrent folder", e))?;
         }
         let root = File::from(
             open_beneath(
@@ -214,7 +245,7 @@ impl SafeFiles {
                 OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                 Mode::empty(),
             )
-            .map_err(fail)?,
+            .map_err(|e| fail_at("open torrent folder", e))?,
         );
         check_root(&root)?;
         let this = Self {
@@ -258,7 +289,7 @@ impl SafeFiles {
                     match mkdirat(&parent, name.as_str(), Mode::RUSR | Mode::WUSR | Mode::XUSR) {
                         Ok(()) => (),
                         Err(e) if resume && e == rustix::io::Errno::EXIST => (),
-                        Err(e) => return Err(fail(e)),
+                        Err(e) => return Err(fail_at("create torrent subfolder", e)),
                     }
                 }
                 // Reopen from the root to keep every lookup beneath the root.
@@ -275,7 +306,7 @@ impl SafeFiles {
             }
             let file = File::from(
                 open_beneath(&self.root, path.as_str(), flags, Mode::RUSR | Mode::WUSR)
-                    .map_err(fail)?,
+                    .map_err(|e| fail_at("create torrent file", e))?,
             );
             check_file(&file)?;
             prepare_length(&file, info.length, resume)?;
@@ -550,7 +581,8 @@ fn prepare_length(file: &File, length: u64, resume: bool) -> Result<(), TorrentE
         ));
     }
     if current != length {
-        file.set_len(length).map_err(fail)?;
+        file.set_len(length)
+            .map_err(|e| fail_at("size torrent file", e))?;
     }
     Ok(())
 }

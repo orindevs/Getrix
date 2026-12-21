@@ -7,10 +7,16 @@ rust-version.workspace = true
 description = "Getrix internal API: envelope protocol, hardened loopback server, queue manager (docs/02 §7–8)"
 
 [features]
-default = ["media-ytdlp"]
+default = ["media-ytdlp", "full"]
 # docs/06 section 11: build flag that removes media support entirely
 # (e.g. for store channels that forbid it).
 media-ytdlp = ["dep:dm-media"]
+# Android flavor gates, forwarded to dm-media (see its Cargo.toml).
+# `full` is the default (GitHub APK / desktop); `play-safe` hard-blocks
+# YouTube hosts and compiles out yt-dlp self-update. If both are ever
+# enabled by feature unification, play-safe wins (fail closed).
+full = ["dm-media?/full"]
+play-safe = ["dm-media?/play-safe"]
 # Test-only integration: does not enable automatic proof-based recovery.
 experimental-publication-proof = ["dm-engine/experimental-publication-proof"]
 

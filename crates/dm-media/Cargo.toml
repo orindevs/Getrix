@@ -6,6 +6,21 @@ version.workspace = true
 rust-version.workspace = true
 description = "Getrix yt-dlp media engine: probe parsing and progress streaming (Phase 0 spike; full engine in Phase 5)"
 
+[features]
+# Flavor gates (Android Phase 1). `full` (default): every extractor
+# site incl. YouTube, yt-dlp component self-update allowed — desktop
+# and the GitHub APK. `play-safe`: YouTube hosts are hard-rejected at
+# the probe/download entry (`validate_media_url`), removed from the
+# supported-site answer, and the component network install/update
+# path is compiled out (yt-dlp is pinned in the AAB). Compile-time
+# only; there is no runtime toggle. If both features are enabled by
+# unification, play-safe wins everywhere (fail closed), so a Play
+# build must use --no-default-features --features play-safe for a
+# clean feature set but is safe even if it forgets.
+default = ["full"]
+full = []
+play-safe = []
+
 [dependencies]
 dm-engine = { path = "../dm-engine" }
 serde.workspace = true
@@ -21,3 +36,7 @@ libc = "0.2"
 [dev-dependencies]
 serde_json.workspace = true
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+ndk-context = "0.1"

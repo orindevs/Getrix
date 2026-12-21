@@ -19,6 +19,13 @@
 //!
 //! Update checks run at most every 12 h (persisted `last_check_at`)
 //! unless forced. Stable and Nightly channels for yt-dlp.
+//!
+//! Flavor gate: in `play-safe` builds the network install/update
+//! path (`check_updates`, `auto_update_all`, `install`,
+//! `install_if_missing`, `latest_release` and the HTTP fetchers) is
+//! compiled out and replaced with pinned-component stubs — yt-dlp
+//! ships inside the AAB and only updates with the app. Seeding a
+//! bundled copy via `install_bytes` stays available in both flavors.
 
 use crate::error::MediaError;
 use serde::{Deserialize, Serialize};
@@ -267,6 +274,7 @@ struct InstallState {
 // Serializes network installs process-wide: the background bootstrap,
 // the auto-update pass and a manual Settings install must not download
 // the same ~120 MB archive twice or race the registry publish.
+#[cfg(not(feature = "play-safe"))]
 static COMPONENT_INSTALLS: Mutex<()> = Mutex::new(());
 
 /// Result of an update check for one component.
@@ -301,6 +309,7 @@ impl ComponentManager {
         }
     }
 
+    #[cfg(any(not(feature = "play-safe"), test))]
     fn mark_install_started(&self, kind: ComponentKind) {
         if let Ok(mut state) = self.install_state.lock() {
             let entry = state.entry(kind.name().into()).or_default();
@@ -309,6 +318,7 @@ impl ComponentManager {
         }
     }
 
+    #[cfg(any(not(feature = "play-safe"), test))]
     fn mark_install_finished(&self, kind: ComponentKind, error: Option<String>) {
         if let Ok(mut state) = self.install_state.lock() {
             let entry = state.entry(kind.name().into()).or_default();
@@ -732,6 +742,7 @@ impl ComponentManager {
 
     /// Check for a newer version. Unless `force`, at most one network
     /// check per 12 h per component (persisted `last_check_at`).
+    #[cfg(not(feature = "play-safe"))]
     pub fn check_updates(
         &self,
         kind: ComponentKind,
@@ -787,6 +798,7 @@ impl ComponentManager {
     ///
     /// Only managed installs are touched — system copies on PATH stay
     /// the user's responsibility (same rule as `components_check`).
+    #[cfg(not(feature = "play-safe"))]
     pub fn auto_update_all(&self) -> Vec<String> {
         let items = match self.list_all_checked() {
             Ok(items) => items,
@@ -842,6 +854,7 @@ impl ComponentManager {
     /// channel (`stable` | `nightly`; nightly is yt-dlp-only).
     /// Verifies the published checksum before touching the registry;
     /// on any failure the previously active version stays active.
+    #[cfg(not(feature = "play-safe"))]
     pub fn install(
         &self,
         kind: ComponentKind,
@@ -854,6 +867,7 @@ impl ComponentManager {
     /// already present by the time the install slot is acquired. The
     /// background bootstrap uses this so the startup thread and the
     /// retry thread cannot both download the same component.
+    #[cfg(not(feature = "play-safe"))]
     pub fn install_if_missing(
         &self,
         kind: ComponentKind,
@@ -862,6 +876,7 @@ impl ComponentManager {
         self.install_inner(kind, channel, true)
     }
 
+    #[cfg(not(feature = "play-safe"))]
     fn install_inner(
         &self,
         kind: ComponentKind,
@@ -893,6 +908,74 @@ impl ComponentManager {
         })();
         self.mark_install_finished(kind, result.as_ref().err().map(|e| e.to_string()));
         result
+    }
+
+    /// Play-safe stub: components are pinned in the app bundle; there
+    /// is no update check to run. Reports the installed version with
+    /// `checked: false` so callers show "up to date" honestly.
+    #[cfg(feature = "play-safe")]
+    pub fn check_updates(
+        &self,
+        kind: ComponentKind,
+        _channel: &str,
+        _force: bool,
+    ) -> Result<UpdateStatus, MediaError> {
+        Ok(UpdateStatus {
+            name: kind.name().into(),
+            update_available: false,
+            current: self.installed(kind).and_then(|info| info.version),
+            latest: None,
+            checked: false,
+        })
+    }
+
+    /// Play-safe stub: no self-update path exists in this flavor.
+    #[cfg(feature = "play-safe")]
+    pub fn auto_update_all(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Play-safe stub: network installs are compiled out; the pinned
+    /// bundled copy (seeded via `install_bytes`) is the only source.
+    #[cfg(feature = "play-safe")]
+    pub fn install(
+        &self,
+        kind: ComponentKind,
+        _channel: &str,
+    ) -> Result<InstalledComponent, MediaError> {
+        Err(MediaError::InvalidSpec(format!(
+            "{} is bundled with this build and cannot be downloaded or updated in-app",
+            kind.name()
+        )))
+    }
+
+    /// Play-safe: a bundled/seeded copy satisfies this; a missing one
+    /// is an honest error, never a network fetch.
+    #[cfg(feature = "play-safe")]
+    pub fn install_if_missing(
+        &self,
+        kind: ComponentKind,
+        channel: &str,
+    ) -> Result<InstalledComponent, MediaError> {
+        if let Some(info) = self.installed(kind) {
+            if info.binary_path.is_some() {
+                return Ok(info);
+            }
+        }
+        self.install(kind, channel)
+    }
+
+    /// Play-safe stub: no release coordinates are ever resolved.
+    #[cfg(feature = "play-safe")]
+    pub fn latest_release(
+        &self,
+        kind: ComponentKind,
+        _channel: &str,
+    ) -> Result<(String, String, String, String), MediaError> {
+        Err(MediaError::InvalidSpec(format!(
+            "{} is bundled with this build and cannot be downloaded or updated in-app",
+            kind.name()
+        )))
     }
 
     /// Verify the checksum and stage the selected executable, then reserve a
@@ -1127,6 +1210,7 @@ impl ComponentManager {
 
     /// Latest release coordinates: (version, asset name, download URL,
     /// checksum URL). Network-only; pure parsers are unit-tested.
+    #[cfg(not(feature = "play-safe"))]
     pub fn latest_release(
         &self,
         kind: ComponentKind,
@@ -1334,6 +1418,7 @@ pub fn parse_ffmpeg_version(url: &str) -> Option<String> {
 }
 
 /// yt-dlp standalone asset name for this platform.
+#[cfg(not(feature = "play-safe"))]
 fn ytdlp_asset_name() -> &'static str {
     if cfg!(windows) {
         "yt-dlp.exe"
@@ -1345,6 +1430,7 @@ fn ytdlp_asset_name() -> &'static str {
 }
 
 /// Deno release target triple for this platform.
+#[cfg(not(feature = "play-safe"))]
 fn deno_target() -> Result<&'static str, MediaError> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => Ok("x86_64-unknown-linux-gnu"),
@@ -1430,6 +1516,7 @@ fn read_component_bounded(reader: impl Read, limit: u64) -> Result<Vec<u8>, Medi
 }
 
 /// Publisher hosts component downloads may redirect between (C10).
+#[cfg(not(feature = "play-safe"))]
 const COMPONENT_HOSTS: &[&str] = &[
     "github.com",
     "api.github.com",
@@ -1440,6 +1527,7 @@ const COMPONENT_HOSTS: &[&str] = &[
     "gyan.dev",
 ];
 
+#[cfg(not(feature = "play-safe"))]
 fn component_redirect_policy() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
         let url = attempt.url();
@@ -1457,10 +1545,12 @@ fn component_redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
+#[cfg(not(feature = "play-safe"))]
 fn http_client() -> Result<reqwest::blocking::Client, MediaError> {
     http_client_with_timeout(std::time::Duration::from_secs(300))
 }
 
+#[cfg(not(feature = "play-safe"))]
 fn http_client_with_timeout(
     total: std::time::Duration,
 ) -> Result<reqwest::blocking::Client, MediaError> {
@@ -1474,6 +1564,7 @@ fn http_client_with_timeout(
 
 /// reqwest error text including the full source chain — the top-level
 /// Display alone hides the real cause (DNS, TLS, redirect limits).
+#[cfg(not(feature = "play-safe"))]
 fn http_err_text(e: reqwest::Error) -> String {
     // without_url: a redirect target can be a signed CDN URL; its
     // query must not reach error messages or logs.
@@ -1488,6 +1579,7 @@ fn http_err_text(e: reqwest::Error) -> String {
     text
 }
 
+#[cfg(not(feature = "play-safe"))]
 fn http_get_bytes(url: &str) -> Result<Vec<u8>, MediaError> {
     let response = http_client()?
         .get(url)
@@ -1515,6 +1607,7 @@ fn http_get_bytes(url: &str) -> Result<Vec<u8>, MediaError> {
     Ok(bytes)
 }
 
+#[cfg(not(feature = "play-safe"))]
 fn http_get_text(url: &str) -> Result<String, MediaError> {
     let resp = http_client_with_timeout(std::time::Duration::from_secs(60))?
         .get(url)
@@ -1538,6 +1631,7 @@ fn http_get_text(url: &str) -> Result<String, MediaError> {
 /// GET `url` following at most one redirect and return the URL the
 /// response was served from — for GitHub `releases/latest/download`
 /// probes this is the first hop, which still carries the release tag.
+#[cfg(not(feature = "play-safe"))]
 fn http_get_redirect_hop(url: &str) -> Result<String, MediaError> {
     // Do not follow: the first `Location` carries the release tag, and
     // GitHub now chains through a signed CDN hop that a redirect limit
@@ -1568,6 +1662,7 @@ fn http_get_redirect_hop(url: &str) -> Result<String, MediaError> {
 
 /// GitHub REST fallback for the latest release tag of `repo`
 /// (`owner/name`). GitHub requires a User-Agent header.
+#[cfg(not(feature = "play-safe"))]
 fn github_latest_tag(repo: &str) -> Result<String, MediaError> {
     let client = http_client_with_timeout(std::time::Duration::from_secs(60))?;
     let resp = client
@@ -1605,6 +1700,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[cfg(feature = "play-safe")]
+    #[test]
+    fn play_safe_has_no_self_update_path() {
+        let root = temp_root("play-safe");
+        let mgr = ComponentManager::new(root.clone());
+        let status = mgr
+            .check_updates(ComponentKind::YtDlp, "stable", true)
+            .unwrap();
+        assert!(!status.update_available && !status.checked);
+        assert!(mgr.auto_update_all().is_empty());
+        assert!(mgr.install(ComponentKind::YtDlp, "stable").is_err());
+        assert!(mgr.install_if_missing(ComponentKind::YtDlp, "stable").is_err());
+        assert!(mgr.latest_release(ComponentKind::YtDlp, "stable").is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

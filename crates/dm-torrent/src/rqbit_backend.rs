@@ -5,6 +5,8 @@
 use crate::safe_storage_linux::{SafeFactory, SafeFiles};
 #[cfg(target_os = "macos")]
 use crate::safe_storage_macos::{SafeFactory, SafeFiles};
+#[cfg(target_os = "android")]
+use crate::safe_storage_android::{SafeFactory, SafeFiles};
 #[cfg(windows)]
 use crate::safe_storage_windows::{SafeFactory, SafeFiles};
 use crate::{
@@ -31,6 +33,24 @@ use std::{
 };
 fn fail(e: impl std::fmt::Display) -> TorrentError {
     TorrentError::Failed(e.to_string())
+}
+/// librqbit's session working directory. Desktop keeps the historic
+/// "." (persistence is disabled; storage is factory-owned). Android's
+/// process cwd is "/" and unwritable, so the session must live under
+/// the app-private data dir the shell exports as GETRIX_DATA_DIR.
+fn session_dir() -> PathBuf {
+    #[cfg(target_os = "android")]
+    {
+        let base = std::env::var_os("GETRIX_DATA_DIR")
+            .filter(|d| !d.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = base.join("torrent-session");
+        let _ = std::fs::create_dir_all(&dir);
+        return dir;
+    }
+    #[allow(unreachable_code)]
+    PathBuf::from(".")
 }
 struct Runtime {
     handle: tokio::runtime::Handle,
@@ -80,7 +100,7 @@ impl Runtime {
                         ..Default::default()
                     };
                     let session = rt
-                        .block_on(Session::new_with_opts(PathBuf::from("."), options))
+                        .block_on(Session::new_with_opts(session_dir(), options))
                         .map_err(fail)?;
                     tx.send(Ok((rt.handle().clone(), session.clone())))
                         .map_err(fail)?;

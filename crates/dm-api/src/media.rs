@@ -22,8 +22,10 @@ mod inner {
     use super::*;
     use dm_media::components::ComponentKind;
     use dm_media::error::ErrorKind;
-    use dm_media::probe::{CookiesMode, ProbeOptions};
-    use dm_media::{preset_audio_format, preset_selector, JobSpec, MediaError, MediaManager};
+    use dm_media::probe::{CookiesMode, JsRuntime, ProbeOptions};
+    use dm_media::{
+        preset_audio_format, preset_labels, preset_selector, JobSpec, MediaError, MediaManager,
+    };
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
@@ -185,6 +187,7 @@ mod inner {
     /// True when every component the background bootstrap can install
     /// has a usable managed binary (ffmpeg is Windows-only remotely).
     pub fn media_components_ready() -> bool {
+        if cfg!(target_os = "android") { return true; } // bundled Chaquopy yt-dlp
         let mgr = media_manager();
         ComponentKind::all().into_iter().all(|kind| {
             (kind == ComponentKind::Ffmpeg && !cfg!(windows))
@@ -200,10 +203,33 @@ mod inner {
     /// taxonomy kind becomes the code (e.g. `no_js_runtime`, which the
     /// extension pill special-cases per docs/05 §11.3).
     fn map_err(e: MediaError) -> DmError {
+        if matches!(e, MediaError::WriterStillRunning) {
+            return DmError {
+                code: "busy".into(),
+                message: e.to_string(),
+                retryable: true,
+                hint: Some("Wait for the previous download to stop, then resume".into()),
+            };
+        }
+        // Surface the last (already redacted) yt-dlp ERROR line so
+        // generic failures are diagnosable instead of a dead end.
+        let detail = match &e {
+            MediaError::Exit { stderr, .. } => stderr
+                .lines()
+                .rev()
+                .find(|l| l.contains("ERROR"))
+                .map(|l| l.trim().chars().take(300).collect::<String>()),
+            _ => None,
+        };
         match e.kind() {
             Some(kind) => DmError {
                 code: kind.code().to_string(),
-                message: kind.message().to_string(),
+                message: match &detail {
+                    Some(d) if kind == ErrorKind::Generic => {
+                        format!("{} ({d})", kind.message())
+                    }
+                    _ => kind.message().to_string(),
+                },
                 retryable: kind.retryable(),
                 hint: Some(kind.action().to_string()),
             },
@@ -253,6 +279,10 @@ mod inner {
     }
 
     fn resolve_ytdlp() -> Result<PathBuf, DmError> {
+        if cfg!(target_os = "android") {
+            // Sentinel: execution goes through the Chaquopy JNI bridge.
+            return Ok(PathBuf::from("chaquopy-yt-dlp"));
+        }
         media_manager()
             .components
             .resolve_binary(ComponentKind::YtDlp)
@@ -265,6 +295,23 @@ mod inner {
                         .into(),
                 ),
             })
+    }
+
+    /// JS runtime for YouTube challenges: bundled QuickJS
+    /// (`libqjs.so`, full flavor only) on Android, managed Deno on
+    /// desktop. Play flavor resolves to None (no qjs shipped).
+    fn resolve_js_runtime() -> Option<JsRuntime> {
+        #[cfg(target_os = "android")]
+        {
+            dm_media::android::quickjs_runtime()
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            media_manager()
+                .components
+                .resolve_binary(ComponentKind::Deno)
+                .map(JsRuntime::Deno)
+        }
     }
 
     fn build_spec(p: &Value, url: &str, selector: &str) -> JobSpec {
@@ -280,7 +327,7 @@ mod inner {
             }
         }
         spec.proxy = opt_str(p, "proxy");
-        spec.js_runtime = mgr.components.resolve_binary(ComponentKind::Deno);
+        spec.js_runtime = resolve_js_runtime();
         spec.ffmpeg_location = mgr.components.resolve_binary(ComponentKind::Ffmpeg);
         if let Some(preset) = opt_str(p, "preset") {
             spec.audio_format = preset_audio_format(&preset).map(str::to_owned);
@@ -294,6 +341,15 @@ mod inner {
             .get("split_chapters")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        spec.embed_subtitles = p
+            .get("embed_subtitles")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        spec.subtitle_format = opt_str(p, "subtitle_format");
+        // Probe-winning YouTube client: explicit payload wins, else
+        // the client remembered from the last probe of this URL.
+        spec.player_client = opt_str(p, "player_client")
+            .or_else(|| mgr.remembered_player_client(url));
         spec.write_subtitles = p
             .get("write_subtitles")
             .and_then(Value::as_bool)
@@ -383,7 +439,7 @@ mod inner {
             cookies: cookies_from(p),
             fallback_browser: opt_str(p, "browser_cookies"),
             proxy: opt_str(p, "proxy"),
-            js_runtime: mgr.components.resolve_binary(ComponentKind::Deno),
+            js_runtime: resolve_js_runtime(),
             flat_playlist: false,
             ..ProbeOptions::default()
         };
@@ -547,7 +603,7 @@ mod inner {
                         let opts = ProbeOptions {
                             timeout: Duration::from_secs(10),
                             flat_playlist: true,
-                            js_runtime: mgr.components.resolve_binary(ComponentKind::Deno),
+                            js_runtime: resolve_js_runtime(),
                             ..ProbeOptions::default()
                         };
                         match mgr.probe(&binary, &url, &opts) {
@@ -582,7 +638,7 @@ mod inner {
                     cookies: cookies_from(p),
                     fallback_browser: opt_str(p, "browser_cookies"),
                     proxy: opt_str(p, "proxy"),
-                    js_runtime: mgr.components.resolve_binary(ComponentKind::Deno),
+                    js_runtime: resolve_js_runtime(),
                     flat_playlist: p
                         .get("flat_playlist")
                         .and_then(Value::as_bool)
@@ -596,10 +652,23 @@ mod inner {
                 let mut probe_value =
                     serde_json::to_value(&info).map_err(|e| err("media_error", e.to_string()))?;
                 scrub_signed_urls(&mut probe_value);
+                // Honest capability data for the UI (audit §1C):
+                // without ffmpeg, presets are combined/as-is and
+                // labels must say so; the probe carries
+                // best_combined_height + per-format video_only
+                // warnings for the exact-format picker.
+                let ffmpeg_available = !cfg!(target_os = "android")
+                    || mgr
+                        .components
+                        .resolve_binary(ComponentKind::Ffmpeg)
+                        .is_some();
                 let mut resp = json!({
                     "probe": probe_value,
                     "preset": preset,
                     "open_picker": open_picker || preset.as_deref() == Some("more") || preset.is_none(),
+                    "ffmpeg_available": ffmpeg_available,
+                    "preset_labels": preset_labels(ffmpeg_available),
+                    "player_client": info.probe_player_client,
                 });
                 // A concrete pill preset is a download choice: probe for
                 // metadata, then start the job immediately (Delegate

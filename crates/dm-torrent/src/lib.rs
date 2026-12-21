@@ -24,7 +24,7 @@ pub mod metainfo;
 pub mod private_failover;
 #[cfg(all(
     feature = "rqbit",
-    any(target_os = "linux", target_os = "macos", windows)
+    any(target_os = "linux", target_os = "macos", target_os = "android", windows)
 ))]
 pub mod rqbit_backend;
 #[cfg(all(feature = "rqbit", target_os = "linux"))]
@@ -32,6 +32,8 @@ pub mod safe_storage_linux;
 #[cfg(all(feature = "rqbit", target_os = "macos"))]
 #[path = "safe_storage_linux.rs"]
 pub mod safe_storage_macos;
+#[cfg(all(feature = "rqbit", target_os = "android"))]
+pub mod safe_storage_android;
 #[cfg(all(feature = "rqbit", windows))]
 pub mod safe_storage_windows;
 pub mod security;

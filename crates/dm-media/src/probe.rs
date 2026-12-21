@@ -343,13 +343,53 @@ pub fn validate_proxy(proxy: &str) -> Result<(), MediaError> {
     Ok(())
 }
 
+/// JavaScript runtime yt-dlp uses for YouTube's JS challenges
+/// (`--js-runtimes <name>:<path>`). Desktop ships managed Deno;
+/// Android (full flavor) ships QuickJS as `libqjs.so` in
+/// nativeLibraryDir — Deno has no Android build. Play flavor has
+/// neither (YouTube is hard-rejected there).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JsRuntime {
+    /// Managed Deno binary (desktop).
+    Deno(PathBuf),
+    /// Bundled QuickJS binary (Android full flavor, `libqjs.so`).
+    QuickJs(PathBuf),
+}
+
+impl JsRuntime {
+    /// Path to the runtime binary.
+    pub fn path(&self) -> &Path {
+        match self {
+            JsRuntime::Deno(path) | JsRuntime::QuickJs(path) => path,
+        }
+    }
+
+    /// `--js-runtimes` value, e.g. `quickjs:/data/.../libqjs.so`.
+    pub fn arg(&self) -> String {
+        match self {
+            JsRuntime::Deno(path) => format!("deno:{}", path.display()),
+            JsRuntime::QuickJs(path) => format!("quickjs:{}", path.display()),
+        }
+    }
+
+    /// Whether yt-dlp still needs `--remote-components ejs:github`
+    /// for the EJS challenge scripts. The Android zipapp bundles
+    /// `yt_dlp_ejs` (verified in the shipped asset), so QuickJS
+    /// needs no runtime download — important for Play policy and
+    /// offline use. The desktop Deno path keeps the remote
+    /// component, as before.
+    pub fn needs_remote_ejs(&self) -> bool {
+        matches!(self, JsRuntime::Deno(_))
+    }
+}
+
 /// Options for one probe run.
 #[derive(Debug, Clone)]
 pub struct ProbeOptions {
     /// Hard deadline (docs/06: 30 s). The process tree is killed after.
     pub timeout: Duration,
-    /// Managed JS runtime (Deno) passed as `--js-runtimes deno:<path>`.
-    pub js_runtime: Option<PathBuf>,
+    /// JS runtime for YouTube challenges (Deno desktop / QuickJS Android).
+    pub js_runtime: Option<JsRuntime>,
     /// Authentication mode.
     pub cookies: CookiesMode,
     /// Proxy URL (`http://…` / `socks5://…`), when configured.
@@ -431,12 +471,13 @@ pub fn build_probe_args(url: &str, opts: &ProbeOptions) -> Vec<String> {
     }
     if let Some(runtime) = &opts.js_runtime {
         args.push("--js-runtimes".into());
-        args.push(format!("deno:{}", runtime.display()));
-        // YouTube's JS challenge solver (EJS) ships as a remote
-        // component in current yt-dlp; without it Deno alone cannot
-        // solve n/sig challenges and formats go missing / bot-checks
-        // trigger. YouTube-only so other extractors never fetch it.
-        if url_host(url).is_some_and(|h| is_youtube_host(&h)) {
+        args.push(runtime.arg());
+        // EJS challenge scripts: remote component on the desktop
+        // Deno path; bundled in the Android zipapp for QuickJS, so
+        // no download there. YouTube-only either way.
+        if runtime.needs_remote_ejs()
+            && url_host(url).is_some_and(|h| is_youtube_host(&h))
+        {
             args.push("--remote-components".into());
             args.push("ejs:github".into());
         }
@@ -457,6 +498,7 @@ pub fn parse_probe(json: &str) -> Result<MediaInfo, MediaError> {
     match serde_json::from_str::<MediaInfo>(trimmed) {
         Ok(mut info) => {
             info.format_count = info.formats.len();
+            info.annotate_formats();
             Ok(info)
         }
         Err(first) => {
@@ -465,6 +507,7 @@ pub fn parse_probe(json: &str) -> Result<MediaInfo, MediaError> {
                 if end > start {
                     if let Ok(mut info) = serde_json::from_str::<MediaInfo>(&trimmed[start..=end]) {
                         info.format_count = info.formats.len();
+                        info.annotate_formats();
                         return Ok(info);
                     }
                 }
@@ -512,7 +555,19 @@ pub fn run_probe(ytdlp: &Path, url: &str, opts: &ProbeOptions) -> Result<MediaIn
         return first;
     }
     let mut last_err = match first {
-        Ok(info) => return Ok(info),
+        Ok(mut info) => {
+            // Remember the winning client so the download does not
+            // re-extract on a client that bot-walls (audit §2). A
+            // caller-pinned extractor_args client wins as-is.
+            info.probe_player_client = Some(
+                opts.extractor_args
+                    .as_deref()
+                    .and_then(|a| a.strip_prefix("youtube:player_client="))
+                    .map(|c| c.split(',').next().unwrap_or("default").to_owned())
+                    .unwrap_or_else(|| "default".into()),
+            );
+            return Ok(info);
+        }
         Err(e) if is_bot_wall(&e) => e,
         Err(e) => return Err(e),
     };
@@ -524,7 +579,10 @@ pub fn run_probe(ytdlp: &Path, url: &str, opts: &ProbeOptions) -> Result<MediaIn
         attempt.timeout = attempt_timeout;
         attempt.extractor_args = Some(format!("youtube:player_client={client}"));
         match run_probe_once(ytdlp, url, &attempt) {
-            Ok(info) => return Ok(info),
+            Ok(mut info) => {
+                info.probe_player_client = Some((*client).to_owned());
+                return Ok(info);
+            }
             Err(e) if is_bot_wall(&e) => last_err = e,
             Err(e) => return Err(e),
         }
@@ -532,7 +590,7 @@ pub fn run_probe(ytdlp: &Path, url: &str, opts: &ProbeOptions) -> Result<MediaIn
     // Last resort: the user's own signed-in browser session. Only
     // when consent was given (fallback_browser set) and no explicit
     // cookie mode already ran.
-    if opts.cookies == CookiesMode::None {
+    if opts.cookies == CookiesMode::None && !cfg!(target_os = "android") {
         if let Some(browser) = &opts.fallback_browser {
             if SUPPORTED_BROWSERS.contains(&browser.to_ascii_lowercase().as_str()) {
                 let mut attempt = opts.clone();
@@ -552,6 +610,20 @@ pub fn run_probe(ytdlp: &Path, url: &str, opts: &ProbeOptions) -> Result<MediaIn
 /// Runs one probe attempt with a fixed argument array, scrubbed
 /// environment and a hard timeout. On timeout the whole process
 /// tree is killed. No shell is involved.
+#[cfg(target_os = "android")]
+fn run_probe_once(_ytdlp: &Path, url: &str, opts: &ProbeOptions) -> Result<MediaInfo, MediaError> {
+    validate_media_url(url)?;
+    validate_cookies(&opts.cookies)?;
+    if let Some(proxy) = &opts.proxy { validate_proxy(proxy)?; }
+    let args = build_probe_args(url, opts);
+    let (code, output) = crate::android::run_ytdlp(&args, "", Some(opts.timeout))?;
+    if code != 0 {
+        return Err(MediaError::from_exit(format!("exit status: {code}"), output.trim().to_owned()));
+    }
+    parse_probe(&output)
+}
+
+#[cfg(not(target_os = "android"))]
 fn run_probe_once(ytdlp: &Path, url: &str, opts: &ProbeOptions) -> Result<MediaInfo, MediaError> {
     validate_media_url(url)?;
     validate_cookies(&opts.cookies)?;
@@ -953,7 +1025,7 @@ mod tests {
     #[test]
     fn youtube_args_include_ejs_and_client_fallback() {
         let opts = ProbeOptions {
-            js_runtime: Some(PathBuf::from("/opt/deno")),
+            js_runtime: Some(JsRuntime::Deno(PathBuf::from("/opt/deno"))),
             extractor_args: Some("youtube:player_client=tv".into()),
             ..ProbeOptions::default()
         };
@@ -965,6 +1037,25 @@ mod tests {
         // Non-YouTube never fetches the remote component.
         let args = build_probe_args("https://www.dailymotion.com/video/x", &opts);
         assert!(!args.iter().any(|a| a == "--remote-components"));
+    }
+
+    #[test]
+    fn quickjs_args_use_quickjs_prefix_and_no_remote_ejs() {
+        // Android full flavor: libqjs.so in nativeLibraryDir. The
+        // zipapp bundles yt_dlp_ejs, so no --remote-components
+        // download (Play policy / offline), unlike desktop Deno.
+        let opts = ProbeOptions {
+            js_runtime: Some(JsRuntime::QuickJs(PathBuf::from(
+                "/data/app/com.getrix.app/lib/arm64/libqjs.so",
+            ))),
+            ..ProbeOptions::default()
+        };
+        let args = build_probe_args("https://www.youtube.com/watch?v=x", &opts);
+        assert!(args.windows(2).any(|w| w
+            == ["--js-runtimes", "quickjs:/data/app/com.getrix.app/lib/arm64/libqjs.so"]));
+        assert!(!args.iter().any(|a| a == "--remote-components"));
+        assert!(!JsRuntime::QuickJs(PathBuf::from("/x")).needs_remote_ejs());
+        assert!(JsRuntime::Deno(PathBuf::from("/x")).needs_remote_ejs());
     }
 
     #[cfg(unix)]
@@ -989,6 +1080,28 @@ mod tests {
         let opts = ProbeOptions { timeout: Duration::from_secs(10), ..ProbeOptions::default() };
         let err = run_probe(&script, "https://www.youtube.com/watch?v=x", &opts).unwrap_err();
         assert_eq!(err.kind(), Some(ErrorKind::LoginRequired));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The client that wins the fallback chain is remembered on the
+    /// probe result so the download reuses it (audit §2).
+    #[cfg(unix)]
+    #[test]
+    fn probe_remembers_winning_player_client() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("getrix-yt-client-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-yt-dlp");
+        // Bot-wall unless the tv client is requested.
+        std::fs::write(&script, "#!/bin/sh\ncase \"$*\" in *player_client=tv*) echo '{\"id\":\"ok\",\"formats\":[]}';; *) echo 'ERROR: Sign in to confirm you are not a bot' >&2; exit 1;; esac\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let opts = ProbeOptions {
+            timeout: Duration::from_secs(10),
+            ..ProbeOptions::default()
+        };
+        let info = run_probe(&script, "https://www.youtube.com/watch?v=x", &opts)
+            .expect("tv fallback succeeds");
+        assert_eq!(info.probe_player_client.as_deref(), Some("tv"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

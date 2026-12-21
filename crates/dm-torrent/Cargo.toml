@@ -19,7 +19,7 @@ experimental-rqbit-memory = ["rqbit", "dep:tempfile"]
 [dependencies.librqbit]
 version = "=9.1.0"
 default-features = false
-features = ["default-tls"]
+features = ["rust-tls"]
 optional = true
 
 [dependencies.tokio]
@@ -43,7 +43,7 @@ optional = true
 version = "2"
 optional = true
 
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies.rustix]
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))'.dependencies.rustix]
 version = "1.1"
 features = ["fs", "process"]
 optional = true

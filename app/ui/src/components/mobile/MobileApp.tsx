@@ -1,0 +1,1371 @@
+// Mobile layout: bottom nav + center FAB, bottom sheets, download cards.
+// Reuses the desktop store/transport — every action below calls the same
+// backend commands as the desktop UI (Wi-Fi-only via the ui_wifi_only UI
+// setting, battery/system status via the android_* Tauri commands). Where
+// a capability does not exist yet (MediaStore publish), the UI says so
+// instead of faking it (TODO markers).
+import "../../styles/mobile.css";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { Toaster, toast } from "sonner";
+import { formatBytes, formatEta, formatSpeed, hostOf } from "../../lib/format";
+import { GETRIX_FLAVOR, IS_PLAY_SAFE, PLAY_YOUTUBE_MESSAGE, playBlocksUrl } from "../../lib/platform";
+import { resolveThemePref, useStore } from "../../lib/store";
+import { errText, getTransport, isTauriRuntime } from "../../lib/transport";
+import type { MediaFormat, MediaProbeInfo, ThemePref, ViewDownload } from "../../lib/types";
+import { LogoMark } from "../Logo";
+import {
+  AlertIcon, CheckIcon, CopyIcon, DownloadIcon, DotsIcon, FilmIcon, LinkIcon,
+  MagnetIcon, PauseIcon, PlayIcon, PlusIcon, SlidersIcon, TrashIcon, XIcon,
+} from "../icons";
+
+type Tab = "downloads" | "media" | "torrents" | "settings";
+type Filter = "all" | "active" | "paused" | "done" | "failed";
+
+const ACTIVE = new Set(["queued", "probing", "downloading", "merging", "verifying"]);
+const STATE_LABEL: Record<string, string> = {
+  queued: "Queued", probing: "Checking link", downloading: "Downloading",
+  paused: "Paused", merging: "Merging", verifying: "Verifying",
+  completed: "Completed", failed: "Failed", cancelled: "Cancelled",
+};
+
+async function pasteFromClipboard(): Promise<string | null> {
+  try {
+    const text = await navigator.clipboard.readText();
+    return text.trim() ? text.trim() : null;
+  } catch {
+    toast.info("Clipboard paste isn't available here", {
+      description: "Long-press the field and choose Paste instead.",
+    });
+    return null;
+  }
+}
+
+async function fileToBase64(file: File): Promise<string> {
+  const data = new Uint8Array(await file.arrayBuffer());
+  let binary = "";
+  for (let i = 0; i < data.length; i += 16_384) {
+    binary += String.fromCharCode(...data.subarray(i, i + 16_384));
+  }
+  return btoa(binary);
+}
+
+/** Stack of open modal layers (sheets + onboarding), topmost last.
+ *  Only the topmost layer answers Escape / traps Tab, so a confirm sheet
+ *  over a detail sheet never closes both at once. */
+const modalStack: symbol[] = [];
+
+function focusables(root: HTMLElement): HTMLElement[] {
+  return Array.from(root.querySelectorAll<HTMLElement>(
+    'button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])',
+  )).filter((el) => el.offsetParent !== null || el === document.activeElement);
+}
+
+/** Modal behaviour for sheets/onboarding: move focus in on open (heading,
+ *  so no keyboard pops up), trap Tab inside, restore focus to the opener
+ *  on close, Escape closes only when this layer is topmost. */
+function useModalLayer<T extends HTMLElement>(onClose: () => void) {
+  const ref = useRef<T | null>(null);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  useEffect(() => {
+    const id = Symbol("modal");
+    modalStack.push(id);
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const root = ref.current;
+    root?.querySelector<HTMLElement>("[data-modal-heading]")?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (modalStack[modalStack.length - 1] !== id || !root) return;
+      if (e.key === "Escape") { e.preventDefault(); closeRef.current(); return; }
+      if (e.key !== "Tab") return;
+      const items = focusables(root);
+      if (items.length === 0) { e.preventDefault(); return; }
+      const first = items[0] as HTMLElement;
+      const last = items[items.length - 1] as HTMLElement;
+      const active = document.activeElement;
+      if (e.shiftKey && (active === first || !root.contains(active))) {
+        e.preventDefault(); last.focus();
+      } else if (!e.shiftKey && active === last) {
+        e.preventDefault(); first.focus();
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      const i = modalStack.indexOf(id);
+      if (i >= 0) modalStack.splice(i, 1);
+      if (opener && document.contains(opener)) opener.focus();
+    };
+  }, []);
+  return ref;
+}
+
+function Sheet({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
+  const ref = useModalLayer<HTMLElement>(onClose);
+  const titleId = useId();
+  return (
+    <div className="m-sheet-backdrop" onClick={onClose}>
+      <section
+        ref={ref}
+        className="m-sheet" role="dialog" aria-modal="true" aria-labelledby={titleId}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="m-sheet-grab" aria-hidden="true" />
+        <header className="m-sheet-head">
+          <h2 id={titleId} tabIndex={-1} data-modal-heading>{title}</h2>
+          <button type="button" className="m-icon-btn" aria-label="Close" onClick={onClose}>
+            <XIcon width={18} height={18} />
+          </button>
+        </header>
+        <div className="m-sheet-body">{children}</div>
+      </section>
+    </div>
+  );
+}
+
+function ProgressBar({ value, label }: { value: number | null; label: string }) {
+  return (
+    <div className="m-progress" role="progressbar" aria-label={label}
+      aria-valuemin={0} aria-valuemax={100}
+      aria-valuenow={value === null ? undefined : Math.round(value * 100)}>
+      <div
+        className={value === null ? "m-progress-fill m-progress-unknown" : "m-progress-fill"}
+        style={value === null ? undefined : { transform: `scaleX(${Math.min(1, Math.max(0, value))})` }}
+      />
+    </div>
+  );
+}
+
+/** Card with swipe-to-reveal actions (left: remove, right: pause/resume)
+ *  and long-press / tap for the detail sheet. Buttons stay reachable
+ *  without gestures for accessibility. */
+function DownloadCard({ d, index = 0, onOpen }: { d: ViewDownload; index?: number; onOpen: (id: string) => void }) {
+  const pause = useStore((s) => s.pause);
+  const resume = useStore((s) => s.resume);
+  const remove = useStore((s) => s.remove);
+  const askConfirm = useStore((s) => s.askConfirm);
+  const [dx, setDx] = useState(0);
+  const gesture = useRef<{ x: number; y: number; moved: boolean; long: boolean } | null>(null);
+  const longTimer = useRef<number | undefined>(undefined);
+
+  const isActive = ACTIVE.has(d.state);
+  const canResume = d.state === "paused" || d.state === "failed" || d.state === "cancelled";
+  const toggle = () => {
+    const run = isActive ? pause(d.id) : canResume ? resume(d.id) : null;
+    if (run) void run.catch((e: unknown) => toast.error(errText(e)));
+    setDx(0);
+  };
+  const confirmRemove = () => {
+    setDx(0);
+    askConfirm({
+      title: "Remove from list?",
+      body: "The entry is removed; the downloaded file stays on this device.",
+      confirmLabel: "Remove",
+      onConfirm: () => { void remove([d.id], false).catch((e: unknown) => toast.error(errText(e))); },
+    });
+  };
+
+  const clearLong = () => { if (longTimer.current) window.clearTimeout(longTimer.current); };
+  return (
+    <div className="m-card-wrap" style={{ "--m-delay": `${Math.min(index, 5) * 0.04}s` } as CSSProperties}>
+      <div className="m-card-actions m-card-actions-left" aria-hidden={dx <= 8} inert={dx <= 8}>
+        <button type="button" tabIndex={dx > 8 ? 0 : -1} onClick={toggle} disabled={!isActive && !canResume}>
+          {isActive ? <PauseIcon width={18} height={18} /> : <PlayIcon width={18} height={18} />}
+          {isActive ? "Pause" : "Resume"}
+        </button>
+      </div>
+      <div className="m-card-actions m-card-actions-right" aria-hidden={dx >= -8} inert={dx >= -8}>
+        <button type="button" tabIndex={dx < -8 ? 0 : -1} onClick={confirmRemove}>
+          <TrashIcon width={18} height={18} /> Remove
+        </button>
+      </div>
+      <article
+        className="m-card"
+        style={{ transform: `translateX(${dx}px)` }}
+        onPointerDown={(e) => {
+          gesture.current = { x: e.clientX, y: e.clientY, moved: false, long: false };
+          clearLong();
+          longTimer.current = window.setTimeout(() => {
+            if (gesture.current && !gesture.current.moved) {
+              gesture.current.long = true;
+              onOpen(d.id);
+            }
+          }, 550);
+        }}
+        onPointerMove={(e) => {
+          const g = gesture.current;
+          if (!g) return;
+          const mx = e.clientX - g.x;
+          const my = e.clientY - g.y;
+          if (Math.abs(mx) > 10 && Math.abs(mx) > Math.abs(my)) {
+            g.moved = true;
+            clearLong();
+            setDx(Math.max(-96, Math.min(96, mx)));
+          }
+        }}
+        onPointerUp={() => {
+          clearLong();
+          const g = gesture.current;
+          gesture.current = null;
+          setDx((cur) => (Math.abs(cur) > 56 ? Math.sign(cur) * 88 : 0));
+          if (g && !g.moved && !g.long) onOpen(d.id);
+        }}
+        onPointerCancel={() => { clearLong(); gesture.current = null; setDx(0); }}
+        onContextMenu={(e) => { e.preventDefault(); onOpen(d.id); }}
+      >
+        <div className="m-card-top">
+          <span className="m-card-kind" aria-hidden="true">
+            {d.source === "torrent" ? <MagnetIcon width={18} height={18} /> : <DownloadIcon width={18} height={18} />}
+          </span>
+          <div className="m-card-main">
+            <p className="m-card-name">{d.name}</p>
+            <p className="m-card-sub">
+              {STATE_LABEL[d.state] ?? d.state}
+              {d.torrent ? ` · ${d.torrent.peers} peers` : hostOf(d.final_url ?? d.url) ? ` · ${hostOf(d.final_url ?? d.url)}` : ""}
+            </p>
+          </div>
+          {(isActive || canResume) && (
+            <button type="button" className="m-icon-btn m-card-toggle"
+              aria-label={isActive ? `Pause ${d.name}` : `Resume ${d.name}`}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => { e.stopPropagation(); toggle(); }}>
+              {isActive ? <PauseIcon width={16} height={16} /> : <PlayIcon width={16} height={16} />}
+            </button>
+          )}
+          <button type="button" className="m-icon-btn" aria-label={`Details for ${d.name}`}
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => { e.stopPropagation(); onOpen(d.id); }}>
+            <DotsIcon width={18} height={18} />
+          </button>
+        </div>
+        {d.state !== "completed" && <ProgressBar value={d.progress} label={`Progress: ${d.name}`} />}
+        <p className="m-card-meta mono">
+          <span>{formatBytes(d.downloaded)}{d.size !== null ? ` / ${formatBytes(d.size)}` : ""}</span>
+          {d.progress !== null && d.state !== "completed" && <span>{Math.round(d.progress * 100)}%</span>}
+          {isActive && <span>{formatSpeed(d.torrent?.down_speed ?? d.speedBps)}</span>}
+          {isActive && d.etaSeconds !== null && <span>ETA {formatEta(d.etaSeconds)}</span>}
+          {d.torrent && <span>↑ {formatSpeed(d.torrent.up_speed)}</span>}
+        </p>
+        {d.state === "failed" && d.error && <p className="m-card-error">{d.error.message}</p>}
+      </article>
+    </div>
+  );
+}
+
+function DetailSheet({ id, onClose }: { id: string; onClose: () => void }) {
+  const d = useStore((s) => s.downloads.find((x) => x.id === id));
+  const pause = useStore((s) => s.pause);
+  const resume = useStore((s) => s.resume);
+  const cancel = useStore((s) => s.cancel);
+  const remove = useStore((s) => s.remove);
+  const askConfirm = useStore((s) => s.askConfirm);
+  const [seeds, setSeeds] = useState<number | null>(null);
+
+  // Seeds are only reported per-tracker by the backend; show the highest
+  // tracker-reported count, labelled as such. No tracker data → "—".
+  useEffect(() => {
+    if (!d?.torrent || !isTauriRuntime()) return;
+    let live = true;
+    getTransport()
+      .command<{ seeders: number | null }[]>("torrent_trackers", { id })
+      .then((rows) => {
+        if (!live || !Array.isArray(rows)) return;
+        const counts = rows.map((r) => r.seeders).filter((n): n is number => n !== null);
+        setSeeds(counts.length ? Math.max(...counts) : null);
+      })
+      .catch(() => { if (live) setSeeds(null); });
+    return () => { live = false; };
+  }, [id, d?.torrent]);
+
+  if (!d) {
+    return (
+      <Sheet title="Download" onClose={onClose}>
+        <p className="m-note">This download is no longer in the list.</p>
+      </Sheet>
+    );
+  }
+  const isActive = ACTIVE.has(d.state);
+  const canResume = d.state === "paused" || d.state === "failed" || d.state === "cancelled";
+  const act = (p: Promise<void>) => void p.catch((e: unknown) => toast.error(errText(e)));
+  const rows: [string, string][] = [
+    ["Status", STATE_LABEL[d.state] ?? d.state],
+    ["Downloaded", `${formatBytes(d.downloaded)}${d.size !== null ? ` of ${formatBytes(d.size)}` : ""}`],
+    ["Speed", isActive ? formatSpeed(d.torrent?.down_speed ?? d.speedBps) : "—"],
+    ["ETA", d.etaSeconds !== null && isActive ? formatEta(d.etaSeconds) : "—"],
+    ["Source", hostOf(d.final_url ?? d.url) || d.source],
+    ["Saved to", d.save_path || "—"],
+  ];
+  if (d.torrent) {
+    rows.push(
+      ["Peers", String(d.torrent.peers)],
+      ["Seeds (trackers)", seeds === null ? "—" : String(seeds)],
+      ["Uploaded", formatBytes(d.torrent.uploaded)],
+      ["Upload speed", formatSpeed(d.torrent.up_speed)],
+    );
+  }
+  return (
+    <Sheet title="Details" onClose={onClose}>
+      <p className="m-detail-name">{d.name}</p>
+      {d.state !== "completed" && <ProgressBar value={d.progress} label={`Progress: ${d.name}`} />}
+      <dl className="m-detail-rows">
+        {rows.map(([k, v]) => (
+          <div key={k}><dt>{k}</dt><dd className="mono">{v}</dd></div>
+        ))}
+      </dl>
+      {d.error && <p className="m-error" role="alert">{d.error.message}</p>}
+      <div className="m-btn-row">
+        {isActive && <button type="button" className="m-btn m-btn-primary" onClick={() => act(pause(d.id))}>Pause</button>}
+        {canResume && <button type="button" className="m-btn m-btn-primary" onClick={() => act(resume(d.id))}>Resume</button>}
+        {d.state === "completed" && (
+          <button type="button" className="m-btn m-btn-primary"
+            onClick={() => act(getTransport().openFile(d.id))}>Open file</button>
+        )}
+        <button type="button" className="m-btn"
+          onClick={() => void navigator.clipboard.writeText(d.url)
+            .then(() => toast.success("Link copied"))
+            .catch(() => toast.error("Could not copy the link"))}>
+          <CopyIcon width={14} height={14} /> Copy link
+        </button>
+      </div>
+      <div className="m-btn-row">
+        {isActive && <button type="button" className="m-btn" onClick={() => act(cancel(d.id))}>Cancel download</button>}
+        <button type="button" className="m-btn" onClick={() => askConfirm({
+          title: "Remove from list?",
+          body: "The entry is removed; the downloaded file stays on this device.",
+          confirmLabel: "Remove",
+          onConfirm: () => { onClose(); act(remove([d.id], false)); },
+        })}>Remove from list</button>
+        <button type="button" className="m-btn m-btn-danger" onClick={() => askConfirm({
+          title: "Delete file too?",
+          body: "The entry and its downloaded file are deleted. This cannot be undone.",
+          confirmLabel: "Delete",
+          danger: true,
+          onConfirm: () => { onClose(); act(remove([d.id], true)); },
+        })}>Delete file</button>
+      </div>
+    </Sheet>
+  );
+}
+
+const MEDIA_PRESETS = [
+  { id: "best", label: "Best", hint: "Highest quality with audio" },
+  { id: "1080p", label: "1080p", hint: "Up to 1080p, MP4" },
+  { id: "720p", label: "720p", hint: "Up to 720p, MP4" },
+  { id: "audio", label: "Audio", hint: "Audio only" },
+] as const;
+
+function formatLabel(f: MediaFormat): string {
+  const res = f.height ? `${f.height}p` : f.resolution ?? f.format_note ?? "Format";
+  const ext = f.ext ? f.ext.toUpperCase() : "";
+  const size = f.filesize ?? f.filesize_approx;
+  return [res, ext, size ? formatBytes(size) : null].filter(Boolean).join(" · ");
+}
+
+/** Paste-URL + preset/format picker, shared by the Media tab and the Add
+ *  sheet. Probe and download go through the real media_probe /
+ *  media_download commands; on Android those need the embedded yt-dlp
+ *  runtime (Workstream A/C) — until it lands the backend error is shown
+ *  honestly rather than simulated. */
+function MediaForm({ initialUrl, onDone }: { initialUrl: string; onDone: () => void }) {
+  const refreshMediaJobs = useStore((s) => s.refreshMediaJobs);
+  const [url, setUrl] = useState(initialUrl);
+  const [preset, setPreset] = useState<string>("best");
+  const [probe, setProbe] = useState<MediaProbeInfo | null>(null);
+  const [formatId, setFormatId] = useState<string | null>(null);
+  const [busy, setBusy] = useState<"probe" | "download" | null>(null);
+  const [error, setError] = useState("");
+
+  useEffect(() => { setUrl(initialUrl); setProbe(null); setFormatId(null); setError(""); }, [initialUrl]);
+
+  const blocked = playBlocksUrl(url);
+  const formats = useMemo(
+    () => (probe?.formats ?? [])
+      .filter((f) => f.format_id && f.format_note !== "storyboard")
+      .slice(-30)
+      .reverse(),
+    [probe],
+  );
+
+  const fetchFormats = async () => {
+    const target = url.trim();
+    if (!target || busy) return;
+    if (playBlocksUrl(target)) { setError(PLAY_YOUTUBE_MESSAGE); return; }
+    setBusy("probe"); setError("");
+    try {
+      const res = await getTransport().command<{ probe: MediaProbeInfo }>("media_probe", {
+        url: target, open_picker: true,
+      });
+      if (!res?.probe || !Array.isArray(res.probe.formats)) {
+        throw new Error("The media probe returned no format information. Try again.");
+      }
+      setProbe(res.probe);
+      setFormatId(null);
+    } catch (e) {
+      setError(errText(e));
+    } finally { setBusy(null); }
+  };
+
+  const download = async () => {
+    const target = url.trim();
+    if (!target || busy) return;
+    if (playBlocksUrl(target)) { setError(PLAY_YOUTUBE_MESSAGE); return; }
+    setBusy("download"); setError("");
+    try {
+      const payload: Record<string, unknown> = formatId
+        ? { url: target, format_selector: formatId, format_ids: [formatId] }
+        : { url: target, preset, ...(preset === "1080p" || preset === "720p" ? { merge_output_format: "mp4" } : {}) };
+      await getTransport().command("media_download", {
+        ...payload,
+        embed_thumbnail: false, split_chapters: false,
+        write_subtitles: false, subtitle_langs: [], mode: "delegate",
+      });
+      toast.success("Media download added");
+      void refreshMediaJobs();
+      onDone();
+    } catch (e) {
+      setError(`${errText(e)} The request outcome may be unknown; check the Media list before retrying.`);
+      void refreshMediaJobs();
+    } finally { setBusy(null); }
+  };
+
+  return (
+    <div className="m-form">
+      <label className="m-field">
+        <span>Video or audio page link</span>
+        <span className="m-input-row">
+          <input
+            value={url} inputMode="url" autoCapitalize="off" autoCorrect="off"
+            placeholder="Paste a media page link"
+            onChange={(e) => { setUrl(e.target.value); setProbe(null); setFormatId(null); setError(""); }}
+          />
+          <button type="button" className="m-btn m-btn-small"
+            onClick={() => void pasteFromClipboard().then((t) => { if (t) { setUrl(t); setProbe(null); } })}>
+            Paste
+          </button>
+        </span>
+      </label>
+      {blocked && <p className="m-error" role="alert">{PLAY_YOUTUBE_MESSAGE}</p>}
+      <div className="m-chip-row" role="radiogroup" aria-label="Quality preset">
+        {MEDIA_PRESETS.map((p) => (
+          <button key={p.id} type="button" role="radio" aria-checked={preset === p.id && !formatId}
+            className={preset === p.id && !formatId ? "m-chip m-chip-on" : "m-chip"}
+            onClick={() => { setPreset(p.id); setFormatId(null); }}>
+            {p.label}
+          </button>
+        ))}
+      </div>
+      <p className="m-note">{MEDIA_PRESETS.find((p) => p.id === preset)?.hint}. Or fetch the exact formats this page offers:</p>
+      <button type="button" className="m-btn" disabled={!url.trim() || blocked || busy !== null}
+        onClick={() => void fetchFormats()}>
+        {busy === "probe" ? "Fetching formats…" : "Fetch formats"}
+      </button>
+      {probe && (
+        <div className="m-format-list" role="radiogroup" aria-label="Available formats">
+          <p className="m-format-title">{probe.title ?? "Choose a format"}</p>
+          {formats.length === 0 && <p className="m-note">No downloadable formats were reported for this page.</p>}
+          {formats.map((f) => (
+            <button key={f.format_id} type="button" role="radio" aria-checked={formatId === f.format_id}
+              className={formatId === f.format_id ? "m-format-row m-format-on" : "m-format-row"}
+              onClick={() => setFormatId(f.format_id)}>
+              <span>{formatLabel(f)}</span>
+              {formatId === f.format_id && <CheckIcon width={16} height={16} />}
+            </button>
+          ))}
+        </div>
+      )}
+      {error && !blocked && <p className="m-error" role="alert">{error}</p>}
+      <button type="button" className="m-btn m-btn-primary m-btn-block"
+        disabled={!url.trim() || blocked || busy !== null} onClick={() => void download()}>
+        {busy === "download" ? "Adding…" : "Download"}
+      </button>
+    </div>
+  );
+}
+
+type AddKind = "link" | "media" | "torrent";
+
+function guessKind(text: string): AddKind {
+  const t = text.trim().toLowerCase();
+  if (t.startsWith("magnet:")) return "torrent";
+  if (/youtube\.com|youtu\.be|vimeo\.com|twitch\.tv|soundcloud\.com|dailymotion\.com/.test(t)) return "media";
+  return "link";
+}
+
+function AddSheet({ initialUrl, onClose, goTab }: {
+  initialUrl: string; onClose: () => void; goTab: (t: Tab) => void;
+}) {
+  const addDownload = useStore((s) => s.addDownload);
+  const addBatch = useStore((s) => s.addBatch);
+  const closeAdd = useStore((s) => s.closeAdd);
+  const [kind, setKind] = useState<AddKind>(() => guessKind(initialUrl));
+  const [text, setText] = useState(initialUrl);
+  const [file, setFile] = useState<File | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  const done = () => { closeAdd(); onClose(); };
+  const blocked = kind !== "torrent" && playBlocksUrl(text);
+
+  const submit = async () => {
+    if (busy) return;
+    setError("");
+    if (kind === "media") return; // MediaForm owns its submit button.
+    if (blocked) { setError(PLAY_YOUTUBE_MESSAGE); return; }
+    setBusy(true);
+    try {
+      if (kind === "torrent") {
+        if (file) {
+          if (file.size > 512 * 1024) throw new Error("Torrent files are limited to 512 KiB.");
+          await getTransport().command("torrent_add_file", { metainfo_base64: await fileToBase64(file) });
+        } else if (text.trim().startsWith("magnet:")) {
+          await getTransport().command("torrent_add_magnet", { magnet: text.trim() });
+        } else {
+          throw new Error("Paste a magnet link or choose a .torrent file.");
+        }
+        toast.success("Torrent added");
+        goTab("torrents");
+      } else {
+        const urls = text.split(/\s+/).map((u) => u.trim()).filter(Boolean);
+        if (urls.length === 0) throw new Error("Paste a download link first.");
+        if (urls.some((u) => playBlocksUrl(u))) throw new Error(PLAY_YOUTUBE_MESSAGE);
+        if (urls.some((u) => !/^https?:\/\//i.test(u))) {
+          throw new Error("Links must start with http:// or https://. Magnet links belong under Torrent.");
+        }
+        if (urls.length === 1) {
+          await addDownload({ url: urls[0] });
+          toast.success("Download added");
+        } else {
+          const result = await addBatch(urls, {});
+          toast.success(`${result.added.length} of ${urls.length} downloads added`);
+          if (result.failed.length > 0) {
+            setError(`${result.failed.length} link(s) could not be added: ${result.failed[0]?.message ?? "unknown error"}`);
+            setBusy(false);
+            return;
+          }
+        }
+        goTab("downloads");
+      }
+      done();
+    } catch (e) {
+      setError(errText(e));
+    } finally { setBusy(false); }
+  };
+
+  return (
+    <Sheet title="Add download" onClose={done}>
+      <div className="m-segmented" role="tablist" aria-label="What are you adding?">
+        {([["link", "Link"], ["media", "Media"], ["torrent", "Torrent"]] as [AddKind, string][]).map(([k, label]) => (
+          <button key={k} type="button" role="tab" aria-selected={kind === k}
+            className={kind === k ? "m-seg m-seg-on" : "m-seg"}
+            onClick={() => { setKind(k); setError(""); }}>
+            {label}
+          </button>
+        ))}
+      </div>
+      {kind === "media" ? (
+        <MediaForm initialUrl={text} onDone={() => { goTab("media"); done(); }} />
+      ) : (
+        <div className="m-form">
+          <label className="m-field">
+            <span>{kind === "torrent" ? "Magnet link" : "Download link(s)"}</span>
+            <span className="m-input-row">
+              <textarea
+                value={text} rows={3} autoCapitalize="off" autoCorrect="off"
+                placeholder={kind === "torrent" ? "magnet:?xt=urn:btih:…" : "https://example.com/file.zip"}
+                onChange={(e) => { setText(e.target.value); setError(""); }}
+              />
+              <button type="button" className="m-btn m-btn-small"
+                onClick={() => void pasteFromClipboard().then((t) => {
+                  if (t) { setText(t); setKind(guessKind(t)); }
+                })}>
+                Paste
+              </button>
+            </span>
+          </label>
+          {kind === "torrent" && (
+            <label className="m-field">
+              <span>…or a .torrent file</span>
+              <input type="file" accept=".torrent,application/x-bittorrent"
+                onChange={(e) => setFile(e.target.files?.[0] ?? null)} />
+              {file && <span className="m-note">{file.name} · {formatBytes(file.size)}</span>}
+            </label>
+          )}
+          {blocked && <p className="m-error" role="alert">{PLAY_YOUTUBE_MESSAGE}</p>}
+          {error && !blocked && <p className="m-error" role="alert">{error}</p>}
+          <button type="button" className="m-btn m-btn-primary m-btn-block" disabled={busy || blocked}
+            onClick={() => void submit()}>
+            {busy ? "Adding…" : kind === "torrent" ? "Add torrent" : "Add download"}
+          </button>
+        </div>
+      )}
+    </Sheet>
+  );
+}
+
+function DownloadsTab({ onOpen, onAdd }: { onOpen: (id: string) => void; onAdd: () => void }) {
+  const downloads = useStore((s) => s.downloads);
+  const ready = useStore((s) => s.ready);
+  const snapshotUnavailable = useStore((s) => s.snapshotUnavailable || s.snapshotListenerFailed);
+  const [filter, setFilter] = useState<Filter>("all");
+  const counts = useMemo(() => ({
+    all: downloads.length,
+    active: downloads.filter((d) => ACTIVE.has(d.state)).length,
+    paused: downloads.filter((d) => d.state === "paused").length,
+    done: downloads.filter((d) => d.state === "completed").length,
+    failed: downloads.filter((d) => d.state === "failed").length,
+  }), [downloads]);
+  const shown = downloads.filter((d) =>
+    filter === "all" ? true
+    : filter === "active" ? ACTIVE.has(d.state)
+    : filter === "paused" ? d.state === "paused"
+    : filter === "done" ? d.state === "completed"
+    : d.state === "failed");
+  const chips: [Filter, string][] = [
+    ["all", "All"], ["active", "Active"], ["paused", "Paused"], ["done", "Done"], ["failed", "Failed"],
+  ];
+  return (
+    <>
+      <div className="m-chip-row m-chip-scroll" role="tablist" aria-label="Filter downloads">
+        {chips.map(([f, label]) => (
+          <button key={f} type="button" role="tab" aria-selected={filter === f}
+            className={filter === f ? "m-chip m-chip-on" : "m-chip"} onClick={() => setFilter(f)}>
+            {label} <span className="mono">{counts[f]}</span>
+          </button>
+        ))}
+      </div>
+      {snapshotUnavailable && (
+        <p className="m-banner" role="status">Download updates are unavailable right now; this list may be out of date.</p>
+      )}
+      {!ready && isTauriRuntime() && downloads.length === 0 ? (
+        <p className="m-empty" role="status">Opening your downloads…</p>
+      ) : shown.length === 0 ? (
+        <div className="m-empty">
+          <DownloadIcon width={28} height={28} />
+          <p>{filter === "all" ? "No downloads yet." : `No ${filter} downloads.`}</p>
+          <p className="m-note">Tap + to add a link, media page or torrent — or share one to Getrix from another app.</p>
+          <button type="button" className="m-btn m-btn-primary" onClick={onAdd}>Add download</button>
+        </div>
+      ) : (
+        <div className="m-card-list">
+          {shown.map((d, i) => <DownloadCard key={d.id} d={d} index={i} onOpen={onOpen} />)}
+          <p className="m-note m-gesture-hint">Swipe a card for quick actions · long-press for details</p>
+        </div>
+      )}
+    </>
+  );
+}
+
+const MEDIA_STAGE: Record<string, string> = {
+  queued: "Queued", extracting: "Extracting info", downloading_video: "Downloading video",
+  downloading_audio: "Downloading audio", merging: "Merging", post_processing: "Finishing",
+  paused: "Paused", done: "Done", failed: "Failed", cancelled: "Cancelled",
+};
+
+function MediaTab() {
+  const jobs = useStore((s) => s.mediaJobs);
+  const status = useStore((s) => s.mediaJobsStatus);
+  const refresh = useStore((s) => s.refreshMediaJobs);
+  const draft = useStore((s) => s.mediaUrlDraft);
+  const setDraft = useStore((s) => s.setMediaUrlDraft);
+  const [initial, setInitial] = useState("");
+  useEffect(() => { if (draft) { setInitial(draft); setDraft(null); } }, [draft, setDraft]);
+  useEffect(() => {
+    void refresh();
+    const t = window.setInterval(() => void refresh(), 2000);
+    return () => window.clearInterval(t);
+  }, [refresh]);
+
+  const jobAction = (cmd: string, id: string) =>
+    void getTransport().command(cmd, { id })
+      .catch((e: unknown) => toast.error(errText(e)))
+      .finally(() => void refresh());
+
+  return (
+    <>
+      <section className="m-panel">
+        <h2 className="m-panel-title">Save media</h2>
+        <p className="m-note">
+          {IS_PLAY_SAFE
+            ? "Paste a media page link you have rights to. YouTube isn't available in the Play version."
+            : "Paste a video or audio page link, pick a preset or exact format."}
+        </p>
+        <MediaForm initialUrl={initial} onDone={() => setInitial("")} />
+      </section>
+      <h2 className="m-section-title">Media downloads</h2>
+      {status === "unavailable" ? (
+        <p className="m-empty" role="status">Media status is unavailable right now.</p>
+      ) : jobs.length === 0 ? (
+        <p className="m-empty">No media downloads yet.</p>
+      ) : (
+        <div className="m-card-list">
+          {jobs.map((job, i) => {
+            const p = job.progress;
+            const pct = p.downloaded_bytes !== null && p.total_bytes
+              ? p.downloaded_bytes / p.total_bytes : null;
+            const title = job.final_path?.split(/[\\/]/).pop() || hostOf(job.url) || "Media";
+            const active = ["queued", "extracting", "downloading_video", "downloading_audio", "merging", "post_processing"].includes(job.state);
+            return (
+              <article key={job.id} className="m-card m-card-static" style={{ "--m-delay": `${Math.min(i, 5) * 0.04}s` } as CSSProperties}>
+                <p className="m-card-name">{title}</p>
+                <p className="m-card-sub">{MEDIA_STAGE[job.state] ?? job.state}
+                  {p.speed ? ` · ${formatSpeed(p.speed)}` : ""}
+                  {p.eta_seconds ? ` · ETA ${formatEta(p.eta_seconds)}` : ""}</p>
+                {active && <ProgressBar value={pct} label={`Progress: ${title}`} />}
+                {job.state === "failed" && job.error_message && <p className="m-card-error">{job.error_message}</p>}
+                <div className="m-btn-row">
+                  {active && <button type="button" className="m-btn m-btn-small" onClick={() => jobAction("media_pause", job.id)}>Pause</button>}
+                  {job.state === "paused" && <button type="button" className="m-btn m-btn-small" onClick={() => jobAction("media_resume", job.id)}>Resume</button>}
+                  {(active || job.state === "paused") && <button type="button" className="m-btn m-btn-small" onClick={() => jobAction("media_cancel", job.id)}>Cancel</button>}
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      )}
+    </>
+  );
+}
+
+type TorrentPreview = {
+  name?: string; total_size?: string; file_count?: number;
+  metadata_available: boolean; files_truncated?: boolean;
+  files?: { index: number; path: string[]; length: string }[];
+};
+
+function TorrentsTab({ onOpen }: { onOpen: (id: string) => void }) {
+  const downloads = useStore((s) => s.downloads);
+  const external = useStore((s) => s.externalTorrent);
+  const clearExternal = useStore((s) => s.clearExternalTorrent);
+  const [magnet, setMagnet] = useState("");
+  const [file, setFile] = useState<File | null>(null);
+  const [preview, setPreview] = useState<TorrentPreview | null>(null);
+  const [selected, setSelected] = useState<boolean[]>([]);
+  const [busy, setBusy] = useState<"inspect" | "resolve" | "add" | null>(null);
+  const [error, setError] = useState("");
+  const torrents = downloads.filter((d) => d.source === "torrent");
+
+  // Share-intent / deep-link intake arrives via the store (Kotlin layer
+  // forwards ACTION_SEND / magnet VIEW into take_external_torrents).
+  useEffect(() => {
+    if (!external) return;
+    if (external.kind === "magnet") { setMagnet(external.url); setFile(null); }
+    else setFile(new File([new Uint8Array(external.bytes)], external.name, { type: "application/x-bittorrent" }));
+    setPreview(null); setError("");
+    clearExternal();
+  }, [external, clearExternal]);
+
+  const showPreview = (p: TorrentPreview) => {
+    setPreview(p);
+    setSelected(p.files && !p.files_truncated ? p.files.map(() => true) : []);
+  };
+  const inspect = async (resolve: boolean) => {
+    if (busy) return;
+    setError(""); setBusy(resolve ? "resolve" : "inspect");
+    try {
+      if (file) {
+        if (file.size > 512 * 1024) throw new Error("Torrent files are limited to 512 KiB.");
+        showPreview(await getTransport().command<TorrentPreview>("torrent_inspect",
+          { metainfo_base64: await fileToBase64(file) }));
+      } else if (magnet.trim()) {
+        showPreview(await getTransport().command<TorrentPreview>(
+          resolve ? "torrent_resolve_magnet" : "torrent_inspect", { magnet: magnet.trim() }));
+      } else throw new Error("Paste a magnet link or choose a .torrent file.");
+    } catch (e) { setError(errText(e)); } finally { setBusy(null); }
+  };
+  const add = async () => {
+    if (busy) return;
+    if (selected.length > 0 && selected.every((s) => !s)) { setError("Select at least one file."); return; }
+    setError(""); setBusy("add");
+    try {
+      const params: Record<string, unknown> = file
+        ? { metainfo_base64: await fileToBase64(file) }
+        : { magnet: magnet.trim() };
+      if (selected.length > 0) {
+        params["torrent_file_priorities"] = selected.map((s) => (s ? "normal" : "skip"));
+      }
+      await getTransport().command(file ? "torrent_add_file" : "torrent_add_magnet", params);
+      toast.success("Torrent added");
+      setMagnet(""); setFile(null); setPreview(null); setSelected([]);
+    } catch (e) {
+      setError(`${errText(e)} The outcome may be unknown; check the list below before retrying.`);
+    } finally { setBusy(null); }
+  };
+
+  return (
+    <>
+      <section className="m-panel">
+        <h2 className="m-panel-title">Add torrent</h2>
+        <div className="m-form">
+          <label className="m-field">
+            <span>Magnet link</span>
+            <span className="m-input-row">
+              <textarea value={magnet} rows={2} autoCapitalize="off" autoCorrect="off"
+                placeholder="magnet:?xt=urn:btih:…"
+                onChange={(e) => { setMagnet(e.target.value); setPreview(null); setError(""); }} />
+              <button type="button" className="m-btn m-btn-small"
+                onClick={() => void pasteFromClipboard().then((t) => { if (t) setMagnet(t); })}>
+                Paste
+              </button>
+            </span>
+          </label>
+          <label className="m-field">
+            <span>…or a .torrent file</span>
+            <input type="file" accept=".torrent,application/x-bittorrent"
+              onChange={(e) => { setFile(e.target.files?.[0] ?? null); setPreview(null); }} />
+            {file && <span className="m-note">{file.name} · {formatBytes(file.size)}</span>}
+          </label>
+          <p className="m-note">Peers and trackers can see your IP address. Inspecting a magnet doesn't connect; fetching its file list or starting it does.</p>
+          <div className="m-btn-row">
+            <button type="button" className="m-btn" disabled={busy !== null} onClick={() => void inspect(false)}>
+              {busy === "inspect" ? "Inspecting…" : "Inspect"}
+            </button>
+            {!file && magnet.trim() && (
+              <button type="button" className="m-btn" disabled={busy !== null} onClick={() => void inspect(true)}>
+                {busy === "resolve" ? "Fetching…" : "Fetch file list"}
+              </button>
+            )}
+          </div>
+          {preview && (
+            <div className="m-format-list">
+              <p className="m-format-title">{preview.name ?? "Torrent"}</p>
+              <p className="m-note mono">
+                {preview.total_size ? formatBytes(Number(preview.total_size)) : "Size unknown"}
+                {preview.file_count !== undefined ? ` · ${preview.file_count} file(s)` : ""}
+                {!preview.metadata_available ? " · file list not fetched yet" : ""}
+              </p>
+              {preview.files_truncated && <p className="m-note">Too many files to pick individually; all files will download.</p>}
+              {(preview.files ?? []).map((f, i) => (
+                <label key={f.index} className="m-file-row">
+                  <input type="checkbox" disabled={selected.length === 0}
+                    checked={selected[i] ?? true}
+                    onChange={(e) => setSelected((s) => s.map((v, j) => (j === i ? e.target.checked : v)))} />
+                  <span className="m-file-name">{f.path.join(" / ")}</span>
+                  <span className="mono m-note">{formatBytes(Number(f.length))}</span>
+                </label>
+              ))}
+            </div>
+          )}
+          {error && <p className="m-error" role="alert">{error}</p>}
+          <button type="button" className="m-btn m-btn-primary m-btn-block"
+            disabled={busy !== null || (!magnet.trim() && !file)} onClick={() => void add()}>
+            {busy === "add" ? "Adding…" : "Start torrent"}
+          </button>
+        </div>
+      </section>
+      <h2 className="m-section-title">Your torrents</h2>
+      {torrents.length === 0 ? (
+        <p className="m-empty">No torrents yet. Add a magnet link above, or share one to Getrix.</p>
+      ) : (
+        <div className="m-card-list">
+          {torrents.map((d, i) => <DownloadCard key={d.id} d={d} index={i} onOpen={onOpen} />)}
+        </div>
+      )}
+    </>
+  );
+}
+
+type AndroidSystemStatus = {
+  connected?: boolean; wifi?: boolean; metered?: boolean;
+  batteryOptimized?: boolean; notifications?: boolean;
+};
+
+/** Same ids/labels/swatches as desktop SettingsView ACCENT_PRESETS
+ *  (tokens.css); light variants keep swatch contrast on paper. */
+const ACCENT_PRESETS = [
+  { id: "default", label: "Amber", swatch: "oklch(72% 0.17 45)", swatchLight: "oklch(52% 0.17 45)" },
+  { id: "blue", label: "Blue", swatch: "oklch(68% 0.14 255)", swatchLight: "oklch(50% 0.17 255)" },
+  { id: "green", label: "Green", swatch: "oklch(70% 0.15 150)", swatchLight: "oklch(48% 0.15 150)" },
+  { id: "purple", label: "Purple", swatch: "oklch(70% 0.14 300)", swatchLight: "oklch(51% 0.16 300)" },
+  { id: "rose", label: "Rose", swatch: "oklch(70% 0.15 15)", swatchLight: "oklch(51% 0.18 15)" },
+  { id: "teal", label: "Teal", swatch: "oklch(70% 0.12 190)", swatchLight: "oklch(48% 0.13 190)" },
+] as const;
+
+function SettingsTab() {
+  const settings = useStore((s) => s.settings);
+  const settingsStatus = useStore((s) => s.settingsStatus);
+  const diskFree = useStore((s) => s.diskFreeBytes);
+  const updateSettings = useStore((s) => s.updateSettings);
+  const notifications = useStore((s) => s.notifications);
+  const setNotifications = useStore((s) => s.setNotifications);
+  const theme = useStore((s) => s.theme);
+  const setTheme = useStore((s) => s.setTheme);
+  const accent = useStore((s) => s.accent);
+  const setAccent = useStore((s) => s.setAccent);
+  const setOnboardingOpen = useStore((s) => s.setOnboardingOpen);
+  const [savePath, setSavePath] = useState<string | null>(null);
+  // Wi-Fi-only lives in the ui_wifi_only UI setting (backend gate reads it
+  // before starting downloads); null = not loaded / unavailable.
+  const [wifiOnly, setWifiOnly] = useState<boolean | null>(null);
+  const [sysStatus, setSysStatus] = useState<AndroidSystemStatus | null>(null);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let live = true;
+    getTransport().getUiSettings()
+      .then((ui) => { if (live) setWifiOnly(ui["ui_wifi_only"] === "1"); })
+      .catch(() => { if (live) setWifiOnly(null); });
+    invoke<AndroidSystemStatus>("android_system_status")
+      .then((st) => { if (live && st && typeof st === "object") setSysStatus(st); })
+      .catch(() => { if (live) setSysStatus(null); });
+    return () => { live = false; };
+  }, []);
+
+  const toggleWifiOnly = () => {
+    if (wifiOnly === null) return;
+    const next = !wifiOnly;
+    setWifiOnly(next);
+    void getTransport().setUiSetting("ui_wifi_only", next ? "1" : "0")
+      .catch((e: unknown) => { setWifiOnly(!next); toast.error(errText(e)); });
+  };
+
+  const save = (values: Record<string, unknown>) =>
+    void updateSettings(values).catch((e: unknown) => toast.error(errText(e)));
+  const speedPresets: [string, number][] = [
+    ["Unlimited", 0], ["1 MB/s", 1024 * 1024], ["5 MB/s", 5 * 1024 * 1024], ["10 MB/s", 10 * 1024 * 1024],
+  ];
+  const chipGroup = <T extends number>(
+    label: string, value: T | undefined, options: [string, T][], onPick: (v: T) => void,
+  ) => (
+    <div className="m-chip-row" role="radiogroup" aria-label={label}>
+      {options.map(([text, v]) => (
+        <button key={text} type="button" role="radio" aria-checked={value === v}
+          className={value === v ? "m-chip m-chip-on" : "m-chip"}
+          disabled={!settings}
+          onClick={() => onPick(v)}>
+          {text}
+        </button>
+      ))}
+    </div>
+  );
+  const switchRow = (
+    label: string, note: string, checked: boolean | null, onToggle: () => void,
+  ) => (
+    <div className="m-setting-row">
+      <div>
+        <p>{label}</p>
+        <p className="m-note">{note}</p>
+      </div>
+      <button type="button" className={checked ? "m-switch m-switch-on" : "m-switch"}
+        role="switch" aria-checked={Boolean(checked)} aria-label={label}
+        disabled={checked === null}
+        onClick={onToggle}>
+        <span />
+      </button>
+    </div>
+  );
+  const resolvedLight = resolveThemePref(theme) === "light";
+  const netNote = sysStatus
+    ? sysStatus.connected === false
+      ? "Currently offline."
+      : `Currently on ${sysStatus.wifi ? "Wi-Fi" : "mobile data"}${sysStatus.metered ? " (metered)" : ""}.`
+    : "";
+
+  return (
+    <>
+      <section className="m-panel">
+        <h2 className="m-panel-title">Storage</h2>
+        {settingsStatus === "unavailable" ? (
+          <p className="m-note" role="status">Settings are unavailable right now.</p>
+        ) : (
+          <>
+            <label className="m-field">
+              <span>Download folder</span>
+              <span className="m-input-row">
+                <input value={savePath ?? settings?.default_save_path ?? ""} autoCapitalize="off" autoCorrect="off"
+                  placeholder={settingsStatus === "loading" ? "Loading…" : "Download folder"}
+                  onChange={(e) => setSavePath(e.target.value)} />
+                <button type="button" className="m-btn m-btn-small"
+                  disabled={savePath === null || !savePath.trim() || savePath === settings?.default_save_path}
+                  onClick={() => {
+                    if (savePath !== null && savePath.trim()) {
+                      save({ default_save_path: savePath.trim() });
+                      setSavePath(null);
+                      toast.success("Download folder saved");
+                    }
+                  }}>
+                  Save
+                </button>
+              </span>
+            </label>
+            <p className="m-note">
+              {diskFree !== null ? `${formatBytes(diskFree)} free on this storage. ` : ""}
+              {/* TODO(android): SAF folder picker + MediaStore.Downloads publish
+                  live in the Kotlin layer; until then this is the raw path. */}
+              A system folder picker arrives with the Android storage layer.
+            </p>
+          </>
+        )}
+      </section>
+
+      <section className="m-panel">
+        <h2 className="m-panel-title">Network</h2>
+        {switchRow(
+          "Wi-Fi only",
+          wifiOnly === null
+            ? "Unavailable right now — the setting could not be loaded."
+            : `Pause new downloads while you're on mobile data. ${netNote}`,
+          wifiOnly, toggleWifiOnly,
+        )}
+        <p className="m-setting-label">Speed limit</p>
+        <p className="m-note">Shared limit for direct and torrent downloads; media downloads aren't covered.</p>
+        {chipGroup("Global speed limit", settings?.global_speed_limit_bps, speedPresets,
+          (bps) => save({ global_speed_limit_bps: bps }))}
+        <p className="m-setting-label">Max parallel downloads</p>
+        {chipGroup("Max parallel downloads", settings?.max_parallel,
+          [["1", 1], ["2", 2], ["3", 3], ["4", 4], ["6", 6], ["8", 8], ["Unlimited", 0]],
+          (n) => save({ max_parallel: n }))}
+        <p className="m-setting-label">Connections per download</p>
+        <p className="m-note">More connections help when the server allows ranges.</p>
+        {chipGroup("Default connections", settings?.default_connections,
+          [["1", 1], ["2", 2], ["4", 4], ["8", 8], ["16", 16], ["32", 32]],
+          (n) => save({ default_connections: n }))}
+        {switchRow(
+          "Auto-resume after restart",
+          "Pick unfinished downloads back up when Getrix reopens.",
+          settings ? settings.auto_resume : null,
+          () => save({ auto_resume: !settings?.auto_resume }),
+        )}
+      </section>
+
+      <section className="m-panel">
+        <h2 className="m-panel-title">Torrents</h2>
+        {switchRow(
+          "DHT peer discovery",
+          "Find peers without a tracker. Peers and trackers can see your IP address either way. Takes effect when the torrent engine restarts.",
+          settings ? settings.torrent_dht_enabled : null,
+          () => save({ torrent_dht_enabled: !settings?.torrent_dht_enabled }),
+        )}
+      </section>
+
+      <section className="m-panel">
+        <h2 className="m-panel-title">Background downloads</h2>
+        <p className="m-note">
+          {sysStatus?.batteryOptimized
+            ? "Android battery optimisation is on for Getrix, so long downloads may be paused when the screen is off. Allow unrestricted battery use to keep them running."
+            : sysStatus
+              ? "Battery optimisation is off for Getrix — downloads can keep running with the screen off."
+              : "If downloads stall with the screen off, Android battery optimisation is the usual cause. Allow unrestricted battery use for Getrix to keep them running."}
+        </p>
+        <button type="button" className="m-btn" disabled={!isTauriRuntime()}
+          onClick={() => void invoke("android_open_battery_settings")
+            .catch((e: unknown) => toast.error(errText(e)))}>
+          Open battery settings
+        </button>
+        {sysStatus?.notifications === false && (
+          <p className="m-note" role="status">
+            Notifications are turned off for Getrix in Android settings, so
+            progress and finish alerts won't show. Downloads still run.
+          </p>
+        )}
+      </section>
+
+      <section className="m-panel">
+        <h2 className="m-panel-title">App</h2>
+        {switchRow(
+          "Notifications",
+          "Tell me when downloads finish or fail.",
+          notifications,
+          () => void setNotifications(!notifications)
+            .catch((e: unknown) => toast.error(errText(e))),
+        )}
+        <p className="m-setting-label">Theme</p>
+        <div className="m-chip-row" role="radiogroup" aria-label="Theme">
+          {(["system", "dark", "light"] as ThemePref[]).map((t) => (
+            <button key={t} type="button" role="radio" aria-checked={theme === t}
+              className={theme === t ? "m-chip m-chip-on" : "m-chip"}
+              onClick={() => void setTheme(t).catch((e: unknown) => toast.error(errText(e)))}>
+              {t[0]?.toUpperCase()}{t.slice(1)}
+            </button>
+          ))}
+        </div>
+        <p className="m-setting-label">Accent color</p>
+        <div className="m-accent-row" role="radiogroup" aria-label="Accent color">
+          {ACCENT_PRESETS.map((preset) => (
+            <button key={preset.id} type="button" role="radio" aria-checked={accent === preset.id}
+              aria-label={`${preset.label} accent`}
+              className={accent === preset.id ? "m-accent-swatch m-accent-on" : "m-accent-swatch"}
+              onClick={() => void setAccent(preset.id).catch((e: unknown) => toast.error(errText(e)))}>
+              <span className="m-accent-dot" aria-hidden="true"
+                style={{ background: resolvedLight ? preset.swatchLight : preset.swatch }} />
+              {preset.label}
+            </button>
+          ))}
+        </div>
+        <button type="button" className="m-btn" onClick={() => setOnboardingOpen(true)}>
+          Replay welcome tour
+        </button>
+      </section>
+
+      <section className="m-panel m-about">
+        <LogoMark size={34} />
+        <p className="m-about-name">Getrix</p>
+        <p className="m-note">
+          {IS_PLAY_SAFE ? "Google Play version" : "Full version"} · flavor: {GETRIX_FLAVOR}
+        </p>
+        <p className="m-note">Copyright 2026 Developed and Designed by Orin Developers</p>
+      </section>
+    </>
+  );
+}
+
+function Onboarding() {
+  const open = useStore((s) => s.onboardingOpen);
+  const finish = useStore((s) => s.finishOnboarding);
+  const setOpen = useStore((s) => s.setOnboardingOpen);
+  const savePath = useStore((s) => s.settings?.default_save_path);
+  const [step, setStep] = useState(0);
+  const close = useCallback(() => {
+    if (isTauriRuntime()) finish(); else setOpen(false);
+    setStep(0);
+  }, [finish, setOpen]);
+  // Hooks must run before the early return; the layer is only modal
+  // while open, so gate registration on `open` via a wrapper below.
+  if (!open) return null;
+  return <OnboardingSteps step={step} setStep={setStep} close={close} savePath={savePath} />;
+}
+
+function OnboardingSteps({ step, setStep, close, savePath }: {
+  step: number; setStep: (n: number) => void; close: () => void;
+  savePath: string | undefined;
+}) {
+  const ref = useModalLayer<HTMLDivElement>(close);
+  const titleId = useId();
+  // Announce each step to assistive tech by moving focus to its heading.
+  useEffect(() => {
+    ref.current?.querySelector<HTMLElement>("[data-modal-heading]")?.focus();
+  }, [step, ref]);
+  const steps = [
+    {
+      title: "Welcome to Getrix",
+      body: "Fast, resumable downloads for direct links, media pages and torrents — all on this device, no account.",
+    },
+    {
+      title: "Share to Getrix",
+      body: "In your browser or video app, tap Share and choose Getrix. The link lands here ready to download — pick a format and go.",
+    },
+    {
+      title: "Where files land",
+      body: savePath
+        ? `Downloads are saved to ${savePath}. You can change the folder any time in Settings → Storage.`
+        : "Downloads are saved to the folder shown in Settings → Storage, where you can also see how much space is free.",
+    },
+    {
+      title: "Torrents and your IP",
+      body: "Torrents connect directly to other people: peers and trackers can see your IP address while a torrent runs. Direct and media downloads only talk to the site you're downloading from.",
+    },
+    {
+      title: "Downloads keep going",
+      body: "Active downloads show in a notification with pause and resume, so you can leave the app while files finish. Android may ask permission to show notifications when your first download starts — if you decline, downloads still run and progress stays in the app.",
+    },
+  ];
+  const last = step === steps.length - 1;
+  return (
+    <div ref={ref} className="m-onboard" role="dialog" aria-modal="true" aria-labelledby={titleId}>
+      <LogoMark size={56} />
+      <h2 id={titleId} tabIndex={-1} data-modal-heading>{steps[step]?.title}</h2>
+      <p>{steps[step]?.body}</p>
+      {IS_PLAY_SAFE && step === 1 && (
+        <p className="m-note">Note: YouTube links can't be downloaded in the Google Play version.</p>
+      )}
+      <p className="m-note" aria-live="polite">Step {step + 1} of {steps.length}</p>
+      <div className="m-onboard-dots" aria-hidden="true">
+        {steps.map((_, i) => <span key={i} className={i === step ? "m-dot m-dot-on" : "m-dot"} />)}
+      </div>
+      <button type="button" className="m-btn m-btn-primary m-btn-block"
+        onClick={() => (last ? close() : setStep(step + 1))}>
+        {last ? "Start downloading" : "Next"}
+      </button>
+      {step > 0 && (
+        <button type="button" className="m-btn m-btn-ghost" onClick={() => setStep(step - 1)}>Back</button>
+      )}
+      {!last && (
+        <button type="button" className="m-btn m-btn-ghost" onClick={close}>Skip</button>
+      )}
+    </div>
+  );
+}
+
+const NAV: { tab: Tab; label: string; Icon: typeof DownloadIcon }[] = [
+  { tab: "downloads", label: "Downloads", Icon: DownloadIcon },
+  { tab: "media", label: "Media", Icon: FilmIcon },
+  { tab: "torrents", label: "Torrents", Icon: MagnetIcon },
+  { tab: "settings", label: "Settings", Icon: SlidersIcon },
+];
+const TITLES: Record<Tab, string> = {
+  downloads: "Downloads", media: "Media", torrents: "Torrents", settings: "Settings",
+};
+
+export default function MobileApp() {
+  const init = useStore((s) => s.init);
+  const theme = useStore((s) => s.theme);
+  const startupError = useStore((s) => s.startupError);
+  const confirm = useStore((s) => s.confirm);
+  const askConfirm = useStore((s) => s.askConfirm);
+  const addDialog = useStore((s) => s.addDialog);
+  const closeAdd = useStore((s) => s.closeAdd);
+  const externalTorrent = useStore((s) => s.externalTorrent);
+  const pendingExternal = useStore((s) => s.pendingExternalTorrents.length);
+  const reviewExternal = useStore((s) => s.reviewPendingExternalTorrent);
+  const pendingLinks = useStore((s) => s.pendingDeepLinks.length);
+  const reviewLink = useStore((s) => s.reviewPendingDeepLink);
+  const mediaDraft = useStore((s) => s.mediaUrlDraft);
+  const onboardingOpen = useStore((s) => s.onboardingOpen);
+  const finishOnboarding = useStore((s) => s.finishOnboarding);
+  const setOnboardingOpen = useStore((s) => s.setOnboardingOpen);
+  const clipboardUrl = useStore((s) => s.clipboardUrl);
+  const dismissClipboard = useStore((s) => s.dismissClipboard);
+  const activeCount = useStore((s) => s.downloads.filter((d) => ACTIVE.has(d.state)).length);
+
+  const [tab, setTab] = useState<Tab>("downloads");
+  const [addOpen, setAddOpen] = useState(false);
+  const [addInitial, setAddInitial] = useState("");
+  const [detailId, setDetailId] = useState<string | null>(null);
+
+  useEffect(() => {
+    // Browser preview (no Tauri): render the shell with honest empty /
+    // unavailable states; never simulate backend data.
+    if (isTauriRuntime()) void init();
+  }, [init]);
+
+  // Deep-link / share intake routed through the store lands on the right tab.
+  useEffect(() => { if (externalTorrent) setTab("torrents"); }, [externalTorrent]);
+  // Mobile has no review banner: promote queued share/deep-link
+  // inputs straight into their flow.
+  useEffect(() => { if (pendingExternal > 0) reviewExternal(); }, [pendingExternal, reviewExternal]);
+  useEffect(() => { if (pendingLinks > 0) reviewLink(); }, [pendingLinks, reviewLink]);
+  useEffect(() => { if (mediaDraft) setTab("media"); }, [mediaDraft]);
+  useEffect(() => {
+    if (addDialog?.initialUrl) { setAddInitial(addDialog.initialUrl); setAddOpen(true); }
+  }, [addDialog]);
+
+  const openAdd = useCallback((initial = "") => { setAddInitial(initial); setAddOpen(true); }, []);
+
+  // Status-bar / browser-chrome colour follows the resolved theme via
+  // meta theme-color. (No native status-bar command exists yet; the
+  // Kotlin layer still owns light-status-bar icon flags on Android.)
+  useEffect(() => {
+    const color = resolveThemePref(theme) === "light" ? "#f7f4ee" : "#171410";
+    let meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]:not([media])');
+    if (!meta) {
+      meta = document.createElement("meta");
+      meta.name = "theme-color";
+      document.head.appendChild(meta);
+    }
+    meta.content = color;
+  }, [theme]);
+
+  // Android Back closes the topmost layer instead of exiting: one history
+  // entry per open layer (onboarding > confirm > add/detail). Closing via
+  // UI consumes its entry silently; Back (popstate) closes topmost-first.
+  const layerDepth = (onboardingOpen ? 1 : 0) + (confirm ? 1 : 0)
+    + (addOpen ? 1 : 0) + (detailId ? 1 : 0);
+  const depthRef = useRef(0);
+  const suppressPopRef = useRef(0);
+  const closeTopRef = useRef<() => void>(() => undefined);
+  closeTopRef.current = () => {
+    if (onboardingOpen) { if (isTauriRuntime()) finishOnboarding(); else setOnboardingOpen(false); }
+    else if (confirm) askConfirm(null);
+    else if (addOpen) { setAddOpen(false); closeAdd(); }
+    else if (detailId) setDetailId(null);
+  };
+  useEffect(() => {
+    const prev = depthRef.current;
+    if (layerDepth > prev) {
+      for (let i = prev; i < layerDepth; i += 1) {
+        window.history.pushState({ getrixLayer: i + 1 }, "");
+      }
+    } else if (layerDepth < prev) {
+      suppressPopRef.current += 1;
+      window.history.go(-(prev - layerDepth));
+    }
+    depthRef.current = layerDepth;
+  }, [layerDepth]);
+  useEffect(() => {
+    const onPop = () => {
+      if (suppressPopRef.current > 0) { suppressPopRef.current -= 1; return; }
+      if (depthRef.current === 0) return;
+      // The entry is already gone; pre-decrement so the depth effect
+      // doesn't consume another one when the layer closes.
+      depthRef.current -= 1;
+      closeTopRef.current();
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+
+  return (
+    <div className="m-app">
+      <header className="m-header">
+        <LogoMark size={28} />
+        <div className="m-header-text">
+          <h1>{TITLES[tab]}</h1>
+          {activeCount > 0 && <p className="m-note">{activeCount} active</p>}
+        </div>
+        {IS_PLAY_SAFE && <span className="m-flavor-badge">Play</span>}
+      </header>
+
+      <main className="m-main">
+        {!isTauriRuntime() && (
+          <p className="m-banner" role="status">
+            <AlertIcon width={14} height={14} /> Browser preview — the Getrix backend isn't
+            connected, so lists are empty and actions will report unavailable.
+          </p>
+        )}
+        {startupError && <p className="m-banner m-banner-error" role="alert">{startupError}</p>}
+        {clipboardUrl && (
+          <div className="m-banner m-clipboard" role="status">
+            <LinkIcon width={14} height={14} />
+            <span className="m-clipboard-url">{clipboardUrl}</span>
+            <button type="button" className="m-btn m-btn-small m-btn-primary"
+              onClick={() => { dismissClipboard(); openAdd(clipboardUrl); }}>Add</button>
+            <button type="button" className="m-icon-btn" aria-label="Dismiss link suggestion"
+              onClick={dismissClipboard}><XIcon width={16} height={16} /></button>
+          </div>
+        )}
+        {tab === "downloads" && <DownloadsTab onOpen={setDetailId} onAdd={() => openAdd()} />}
+        {tab === "media" && <MediaTab />}
+        {tab === "torrents" && <TorrentsTab onOpen={setDetailId} />}
+        {tab === "settings" && <SettingsTab />}
+      </main>
+
+      <nav className="m-nav" aria-label="Main">
+        {NAV.slice(0, 2).map(({ tab: t, label, Icon }) => (
+          <button key={t} type="button" aria-current={tab === t ? "page" : undefined}
+            className={tab === t ? "m-nav-btn m-nav-on" : "m-nav-btn"} onClick={() => setTab(t)}>
+            <Icon width={20} height={20} /><span>{label}</span>
+          </button>
+        ))}
+        <button type="button" className="m-fab" aria-label="Add download" onClick={() => openAdd()}>
+          <PlusIcon width={28} height={28} />
+        </button>
+        {NAV.slice(2).map(({ tab: t, label, Icon }) => (
+          <button key={t} type="button" aria-current={tab === t ? "page" : undefined}
+            className={tab === t ? "m-nav-btn m-nav-on" : "m-nav-btn"} onClick={() => setTab(t)}>
+            <Icon width={20} height={20} /><span>{label}</span>
+          </button>
+        ))}
+      </nav>
+
+      {addOpen && (
+        <AddSheet initialUrl={addInitial} goTab={setTab}
+          onClose={() => { setAddOpen(false); closeAdd(); }} />
+      )}
+      {detailId && <DetailSheet id={detailId} onClose={() => setDetailId(null)} />}
+      {confirm && (
+        <Sheet title={confirm.title} onClose={() => askConfirm(null)}>
+          <p className="m-note">{confirm.body}</p>
+          <div className="m-btn-row">
+            <button type="button" className="m-btn" onClick={() => askConfirm(null)}>Cancel</button>
+            <button type="button"
+              className={confirm.danger ? "m-btn m-btn-danger" : "m-btn m-btn-primary"}
+              onClick={() => { const fn = confirm.onConfirm; askConfirm(null); fn(); }}>
+              {confirm.confirmLabel}
+            </button>
+          </div>
+        </Sheet>
+      )}
+      <Onboarding />
+      <Toaster position="top-center" theme={resolveThemePref(theme)} />
+    </div>
+  );
+}

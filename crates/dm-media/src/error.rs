@@ -172,6 +172,11 @@ pub enum MediaError {
     /// Max simultaneous media jobs (2) already running.
     #[error("too many simultaneous media jobs")]
     Busy,
+    /// Android pause/cancel detached the in-process Python writer and
+    /// it is still writing the partial file; resuming now would put
+    /// two writers on one file (audit §6.2). Retry once it exits.
+    #[error("the previous download is still finishing in the background; wait for it to stop before resuming")]
+    WriterStillRunning,
     /// Required binary (yt-dlp/deno/ffmpeg) not found anywhere.
     #[error("component binary not found: {0}")]
     NoBinary(String),
@@ -228,7 +233,7 @@ impl MediaError {
         match self {
             MediaError::Exit { kind, .. } => Some(*kind),
             MediaError::Timeout { .. } => Some(ErrorKind::Timeout),
-            MediaError::Busy => Some(ErrorKind::Busy),
+            MediaError::Busy | MediaError::WriterStillRunning => Some(ErrorKind::Busy),
             MediaError::NoBinary(_) => Some(ErrorKind::NoBinary),
             MediaError::ChecksumMismatch { .. } => Some(ErrorKind::ChecksumMismatch),
             MediaError::Corrupt(_) => Some(ErrorKind::Corrupt),

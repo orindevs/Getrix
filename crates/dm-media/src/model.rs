@@ -60,6 +60,21 @@ pub struct Format {
     /// serialized out (signed URLs must not leak into logs/UI JSON).
     #[serde(default, skip_serializing)]
     pub url: Option<String>,
+    /// Computed by [`MediaInfo::annotate_formats`]: video, no audio.
+    /// Picking this format alone downloads a silent video.
+    #[serde(default)]
+    pub video_only: bool,
+    /// Computed: audio, no video.
+    #[serde(default)]
+    pub audio_only: bool,
+    /// Computed: single file carrying both video and audio (the only
+    /// kind downloadable without ffmpeg merging).
+    #[serde(default)]
+    pub combined: bool,
+    /// Computed UI warning for this format, when picking it alone
+    /// would surprise the user (e.g. silent video).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_warning: Option<String>,
     /// Everything else the extractor reported.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, Value>,
@@ -195,6 +210,20 @@ pub struct MediaInfo {
     /// Number of formats (filled by `parse_probe`; kept for API compat).
     #[serde(default, deserialize_with = "null_as_default")]
     pub format_count: usize,
+    /// YouTube player client that won the probe (`default`, `tv`, …),
+    /// remembered so the download re-extraction starts from a client
+    /// known to work instead of re-hitting the bot wall. `None` for
+    /// non-YouTube probes and cookie-fallback wins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_player_client: Option<String>,
+    /// Height of the best combined (video+audio single-file) format,
+    /// computed by [`MediaInfo::annotate_formats`]. This is the real
+    /// quality ceiling on Android without ffmpeg merging.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_combined_height: Option<u64>,
+    /// Format id of that best combined format, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_combined_format_id: Option<String>,
     /// Everything else the extractor reported.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, Value>,
@@ -204,6 +233,38 @@ impl MediaInfo {
     /// True for playlist-shaped probes.
     pub fn is_playlist(&self) -> bool {
         self.result_type.as_deref() == Some("playlist") || !self.entries.is_empty()
+    }
+
+    /// Fill the computed per-format flags/warnings and the
+    /// best-combined summary. Idempotent; called by `parse_probe`
+    /// and safe to call again before serializing to the UI.
+    pub fn annotate_formats(&mut self) {
+        let mut best: Option<(u64, Option<String>)> = None;
+        for format in &mut self.formats {
+            let (video, audio) = (format.has_video(), format.has_audio());
+            format.video_only = video && !audio;
+            format.audio_only = audio && !video;
+            format.combined = video && audio;
+            format.format_warning = if format.video_only {
+                Some(
+                    "Video only — no audio track. Downloading this format alone \
+                     produces a silent video."
+                        .into(),
+                )
+            } else if format.audio_only {
+                Some("Audio only — no video track.".into())
+            } else {
+                None
+            };
+            if format.combined {
+                let height = format.height.unwrap_or(0);
+                if best.as_ref().is_none_or(|(h, _)| height >= *h) {
+                    best = Some((height, format.format_id.clone()));
+                }
+            }
+        }
+        self.best_combined_height = best.as_ref().map(|(h, _)| *h).filter(|h| *h > 0);
+        self.best_combined_format_id = best.and_then(|(_, id)| id);
     }
 }
 
@@ -283,6 +344,59 @@ pub fn preset_audio_format(preset: &str) -> Option<&'static str> {
         "opus" => "opus",
         _ => return None,
     })
+}
+
+/// One preset as the UI should label it, given whether ffmpeg
+/// merging/conversion is actually available on this platform.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct PresetLabel {
+    /// Preset id sent back to `media_download` (`best`, `720p`, …).
+    pub id: &'static str,
+    /// Honest short label.
+    pub label: &'static str,
+    /// One-line explanation of what will really be downloaded.
+    pub hint: &'static str,
+    /// Caveat the UI should surface, when the preset cannot deliver
+    /// what its name suggests on this platform.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<&'static str>,
+}
+
+/// Honest preset labels (audit §1 route C). Without ffmpeg there is
+/// no merging or audio conversion, so video presets are *combined
+/// single-file* downloads — typically ≤360p muxed on YouTube,
+/// whatever the height cap says — and audio presets keep the site's
+/// original container. Labels must say so instead of promising
+/// "1080p MP4" / "MP3".
+pub fn preset_labels(ffmpeg_available: bool) -> Vec<PresetLabel> {
+    if ffmpeg_available {
+        return vec![
+            PresetLabel { id: "best", label: "Best", hint: "Highest quality video with audio, merged", warning: None },
+            PresetLabel { id: "1080p", label: "1080p", hint: "Up to 1080p video with audio, merged", warning: None },
+            PresetLabel { id: "720p", label: "720p", hint: "Up to 720p video with audio, merged", warning: None },
+            PresetLabel { id: "audio", label: "Audio", hint: "Best audio track, original container", warning: None },
+            PresetLabel { id: "mp3", label: "MP3", hint: "Audio converted to MP3", warning: None },
+            PresetLabel { id: "m4a", label: "M4A", hint: "Audio converted to M4A", warning: None },
+            PresetLabel { id: "opus", label: "Opus", hint: "Audio converted to Opus", warning: None },
+        ];
+    }
+    const COMBINED_WARNING: Option<&str> = Some(
+        "No merging on this device: this downloads the best single file that \
+         already contains audio, which can be well below the cap (often 360p on YouTube).",
+    );
+    const AS_IS_WARNING: Option<&str> = Some(
+        "No audio conversion on this device: the file keeps the site's original \
+         audio format, whatever the preset name says.",
+    );
+    vec![
+        PresetLabel { id: "best", label: "Best combined", hint: "Best single file with video and audio together", warning: COMBINED_WARNING },
+        PresetLabel { id: "1080p", label: "Up to 1080p combined", hint: "Best single file with audio, at most 1080p", warning: COMBINED_WARNING },
+        PresetLabel { id: "720p", label: "Up to 720p combined", hint: "Best single file with audio, at most 720p", warning: COMBINED_WARNING },
+        PresetLabel { id: "audio", label: "Audio (as-is)", hint: "Best audio track, original container", warning: None },
+        PresetLabel { id: "mp3", label: "MP3 (as-is audio)", hint: "Best audio track, original container — not converted to MP3", warning: AS_IS_WARNING },
+        PresetLabel { id: "m4a", label: "M4A (as-is audio)", hint: "Best audio track, original container — not converted to M4A", warning: AS_IS_WARNING },
+        PresetLabel { id: "opus", label: "Opus (as-is audio)", hint: "Best audio track, original container — not converted to Opus", warning: AS_IS_WARNING },
+    ]
 }
 
 /// Parses one `--progress-template` JSON line. Returns `None` for lines
@@ -366,6 +480,60 @@ mod tests {
         .expect("progress");
         assert_eq!(p.downloaded_bytes, Some(5));
         assert_eq!(p.total_bytes, None);
+    }
+
+    #[test]
+    fn preset_labels_are_honest_without_ffmpeg() {
+        let labels = preset_labels(false);
+        let best = labels.iter().find(|p| p.id == "best").unwrap();
+        assert_eq!(best.label, "Best combined");
+        assert!(best.warning.is_some());
+        let mp3 = labels.iter().find(|p| p.id == "mp3").unwrap();
+        assert!(mp3.label.contains("as-is"), "{}", mp3.label);
+        assert!(mp3.warning.is_some());
+        // With ffmpeg the plain names are truthful again.
+        let labels = preset_labels(true);
+        assert_eq!(labels[0].label, "Best");
+        assert!(labels.iter().all(|p| p.warning.is_none()));
+    }
+
+    #[test]
+    fn annotate_formats_flags_video_only_and_best_combined() {
+        let mut info = MediaInfo {
+            formats: vec![
+                Format {
+                    format_id: Some("137".into()),
+                    height: Some(1080),
+                    vcodec: Some("avc1".into()),
+                    acodec: Some("none".into()),
+                    ..Format::default()
+                },
+                Format {
+                    format_id: Some("18".into()),
+                    height: Some(360),
+                    vcodec: Some("avc1".into()),
+                    acodec: Some("mp4a".into()),
+                    ..Format::default()
+                },
+                Format {
+                    format_id: Some("140".into()),
+                    vcodec: Some("none".into()),
+                    acodec: Some("mp4a".into()),
+                    ..Format::default()
+                },
+            ],
+            ..MediaInfo::default()
+        };
+        info.annotate_formats();
+        assert!(info.formats[0].video_only);
+        assert!(info.formats[0]
+            .format_warning
+            .as_deref()
+            .is_some_and(|w| w.contains("silent")));
+        assert!(info.formats[1].combined);
+        assert!(info.formats[2].audio_only);
+        assert_eq!(info.best_combined_height, Some(360));
+        assert_eq!(info.best_combined_format_id.as_deref(), Some("18"));
     }
 
     #[test]

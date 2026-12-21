@@ -14,6 +14,8 @@
 //! (`probe_args`, `parse_probe`, `parse_progress_line`) is preserved.
 
 pub mod accelerated;
+#[cfg(target_os = "android")]
+pub mod android;
 pub mod components;
 pub mod delegate;
 pub mod error;
@@ -28,17 +30,18 @@ pub use components::{
     VersionRecord, UPDATE_CHECK_INTERVAL_SECS,
 };
 pub use delegate::{
-    DelegateJob, JobSnapshot, JobSpec, MediaManager, Stage, DEFAULT_OUTPUT_TEMPLATE,
-    DOWNLOAD_TEMPLATE, MAX_PARALLEL_JOBS, PROBE_CACHE_TTL,
+    downgrade_selector_without_ffmpeg, youtube_player_clients, DelegateJob, JobSnapshot, JobSpec,
+    MediaManager, Stage, DEFAULT_OUTPUT_TEMPLATE, DOWNLOAD_TEMPLATE, MAX_PARALLEL_JOBS,
+    PROBE_CACHE_TTL,
 };
 pub use error::{classify, redact, ErrorKind, MediaError};
 pub use model::{
-    parse_progress_line, preset_audio_format, preset_selector, Chapter, EntryInfo, Format,
-    MediaInfo, Progress, Subtitle,
+    parse_progress_line, preset_audio_format, preset_labels, preset_selector, Chapter, EntryInfo,
+    Format, MediaInfo, PresetLabel, Progress, Subtitle,
 };
 pub use probe::{
-    build_probe_args, parse_probe, probe_args, run_probe, validate_cookies, validate_media_url,
-    validate_proxy, CookiesMode, ProbeOptions,
+    build_probe_args, is_youtube_host, parse_probe, probe_args, run_probe, validate_cookies,
+    validate_media_url, validate_proxy, CookiesMode, JsRuntime, ProbeOptions,
 };
 pub use proc::scrubbed_command;
 

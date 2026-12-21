@@ -13,7 +13,8 @@ use crate::error::{classify, redact, ErrorKind, MediaError};
 use crate::model::MediaInfo;
 use crate::model::{parse_progress_line, Progress};
 use crate::probe::{
-    run_probe, validate_cookies, validate_media_url, validate_proxy, CookiesMode, ProbeOptions,
+    run_probe, validate_cookies, validate_media_url, validate_proxy, CookiesMode, JsRuntime,
+    ProbeOptions,
 };
 use crate::proc::{scrubbed_command, signal_tree};
 use serde::Serialize;
@@ -22,7 +23,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -83,14 +84,23 @@ pub struct JobSpec {
     pub split_chapters: bool,
     /// Download subtitles (manual and automatic captions).
     pub write_subtitles: bool,
+    /// Embed subtitles into the output file (`--embed-subs`, ffmpeg).
+    pub embed_subtitles: bool,
+    /// Convert subtitles to this format (`srt`/`vtt`/`ass`/`lrc`,
+    /// `--convert-subs`, ffmpeg).
+    pub subtitle_format: Option<String>,
+    /// YouTube player client that won the probe, remembered so the
+    /// download starts from a working client (audit §2).
+    pub player_client: Option<String>,
     /// Subtitle languages to fetch; empty means yt-dlp's default (all).
     pub subtitle_langs: Vec<String>,
     /// Authentication mode.
     pub cookies: CookiesMode,
     /// Proxy URL, when configured.
     pub proxy: Option<String>,
-    /// Managed Deno path (`--js-runtimes deno:<path>`).
-    pub js_runtime: Option<PathBuf>,
+    /// JS runtime (`--js-runtimes deno:<path>` desktop,
+    /// `quickjs:<path>` Android full flavor).
+    pub js_runtime: Option<JsRuntime>,
     /// Managed ffmpeg location (`--ffmpeg-location`).
     pub ffmpeg_location: Option<PathBuf>,
     /// Concurrent fragments (default 4, docs/06 section 6).
@@ -116,6 +126,9 @@ impl JobSpec {
             embed_thumbnail: false,
             split_chapters: false,
             write_subtitles: false,
+            embed_subtitles: false,
+            subtitle_format: None,
+            player_client: None,
             subtitle_langs: Vec::new(),
             cookies: CookiesMode::None,
             proxy: None,
@@ -173,6 +186,24 @@ impl JobSpec {
         {
             return Err(MediaError::InvalidSpec("invalid subtitle languages".into()));
         }
+        if let Some(fmt) = &self.subtitle_format {
+            if !matches!(fmt.as_str(), "srt" | "vtt" | "ass" | "lrc") {
+                return Err(MediaError::InvalidSpec(format!(
+                    "unsupported subtitle format: {fmt}"
+                )));
+            }
+        }
+        if let Some(client) = &self.player_client {
+            if !matches!(
+                client.as_str(),
+                "default" | "tv" | "web_safari" | "android_vr" | "android" | "ios" | "web"
+                    | "mweb" | "tv_embedded" | "web_embedded"
+            ) {
+                return Err(MediaError::InvalidSpec(format!(
+                    "unsupported player client: {client}"
+                )));
+            }
+        }
         if !(1..=16).contains(&self.concurrent_fragments) {
             return Err(MediaError::InvalidSpec(
                 "concurrent fragments must be 1..=16".into(),
@@ -181,23 +212,86 @@ impl JobSpec {
         Ok(())
     }
 
+    /// True when this spec will run without ffmpeg: Android with no
+    /// managed ffmpeg location (desktop may still find a system
+    /// ffmpeg on PATH, so it is never gated on location alone).
+    pub fn without_ffmpeg(&self) -> bool {
+        cfg!(target_os = "android") && self.ffmpeg_location.is_none()
+    }
+
+    /// Honest caveats for what this spec will actually do, for the
+    /// UI snapshot. Empty when nothing is downgraded/gated.
+    pub fn warnings(&self) -> Vec<String> {
+        self.warnings_for(self.without_ffmpeg())
+    }
+
+    fn warnings_for(&self, without_ffmpeg: bool) -> Vec<String> {
+        if !without_ffmpeg {
+            return Vec::new();
+        }
+        let mut warnings = Vec::new();
+        if self.format_selector.contains('+') {
+            warnings.push(
+                "No merging on this device: downloading the best combined                  single file with audio instead of separate video+audio streams."
+                    .into(),
+            );
+        }
+        if self.audio_format.is_some() {
+            warnings.push(
+                "No audio conversion on this device: audio is saved in the                  site's original format."
+                    .into(),
+            );
+        }
+        if self.merge_output_format.is_some() {
+            warnings.push("Merge container choice ignored: no ffmpeg on this device.".into());
+        }
+        if self.embed_thumbnail {
+            warnings.push("Thumbnail embedding skipped: no ffmpeg on this device.".into());
+        }
+        if self.split_chapters {
+            warnings.push("Chapter splitting skipped: no ffmpeg on this device.".into());
+        }
+        if self.embed_subtitles || self.subtitle_format.is_some() {
+            warnings.push(
+                "Subtitle embedding/conversion skipped: no ffmpeg on this device.                  Subtitles are saved as separate files."
+                    .into(),
+            );
+        }
+        warnings
+    }
+
     /// Full yt-dlp argument array. `resume` adds `--continue` with the
     /// same output template (docs/06 section 6). Callers should run
     /// [`JobSpec::validate`] first; `args` still confines the output
     /// template and places `--` before the URL as defence in depth.
     pub fn args(&self, resume: bool) -> Vec<String> {
+        self.args_for(resume, self.without_ffmpeg(), cfg!(target_os = "android"))
+    }
+
+    /// `args` with the platform facts explicit, so the Android
+    /// containment behaviour is unit-testable on any host:
+    /// `without_ffmpeg` gates every ffmpeg post-processor and
+    /// downgrades merge selectors; `force_player_client` always
+    /// passes the YouTube player-client list (Android has no JS
+    /// runtime to trigger the desktop branch).
+    fn args_for(&self, resume: bool, without_ffmpeg: bool, force_player_client: bool) -> Vec<String> {
         let template = if validate_output_template(&self.output_template).is_ok() {
             self.output_template.as_str()
         } else {
             DEFAULT_OUTPUT_TEMPLATE
         };
         let full_template = self.output_dir.join(template).display().to_string();
+        let selector = if without_ffmpeg {
+            downgrade_selector_without_ffmpeg(&self.format_selector)
+        } else {
+            self.format_selector.clone()
+        };
         let mut args: Vec<String> = vec![
             "--ignore-config".into(),
             "--newline".into(),
             "--no-playlist".into(),
             "-f".into(),
-            self.format_selector.clone(),
+            selector,
             "-o".into(),
             full_template,
             "--progress-template".into(),
@@ -207,22 +301,37 @@ impl JobSpec {
             "--concurrent-fragments".into(),
             self.concurrent_fragments.clamp(1, 16).to_string(),
         ];
-        if let Some(fmt) = &self.audio_format {
-            args.push("-x".into());
-            args.push("--audio-format".into());
-            args.push(fmt.clone());
+        // Every ffmpeg post-processor is gated when there is no
+        // ffmpeg: sending the flag anyway fails the whole download
+        // at post-processing time (audit §1). Plain subtitle
+        // download needs no ffmpeg and stays.
+        if !without_ffmpeg {
+            if let Some(fmt) = &self.audio_format {
+                args.push("-x".into());
+                args.push("--audio-format".into());
+                args.push(fmt.clone());
+            }
+            if let Some(fmt) = &self.merge_output_format {
+                args.push("--merge-output-format".into());
+                args.push(fmt.clone());
+            }
+            if self.embed_thumbnail {
+                args.push("--embed-thumbnail".into());
+            }
+            if self.split_chapters {
+                args.push("--split-chapters".into());
+            }
+            if self.embed_subtitles {
+                args.push("--embed-subs".into());
+            }
+            if let Some(fmt) = &self.subtitle_format {
+                args.push("--convert-subs".into());
+                args.push(fmt.clone());
+            }
         }
-        if let Some(fmt) = &self.merge_output_format {
-            args.push("--merge-output-format".into());
-            args.push(fmt.clone());
-        }
-        if self.embed_thumbnail {
-            args.push("--embed-thumbnail".into());
-        }
-        if self.split_chapters {
-            args.push("--split-chapters".into());
-        }
-        if self.write_subtitles {
+        if self.write_subtitles
+            || (without_ffmpeg && (self.embed_subtitles || self.subtitle_format.is_some()))
+        {
             args.push("--write-subs".into());
             args.push("--write-auto-subs".into());
             if !self.subtitle_langs.is_empty() {
@@ -238,21 +347,29 @@ impl JobSpec {
             args.push("--proxy".into());
             args.push(proxy.clone());
         }
+        let is_youtube = crate::probe::url_host(&self.url)
+            .is_some_and(|h| crate::probe::is_youtube_host(&h));
         if let Some(runtime) = &self.js_runtime {
             args.push("--js-runtimes".into());
-            args.push(format!("deno:{}", runtime.display()));
-            if crate::probe::url_host(&self.url)
-                .is_some_and(|h| crate::probe::is_youtube_host(&h))
-            {
-                // EJS challenge solver + client list: yt-dlp skips
-                // bot-walled clients and merges formats from the rest,
-                // so a download that probed OK does not die on the
-                // default client alone.
+            args.push(runtime.arg());
+            if is_youtube && runtime.needs_remote_ejs() {
+                // EJS challenge scripts via remote component
+                // (desktop Deno). Android QuickJS uses the
+                // yt_dlp_ejs scripts bundled in the zipapp — no
+                // runtime download.
                 args.push("--remote-components".into());
                 args.push("ejs:github".into());
-                args.push("--extractor-args".into());
-                args.push("youtube:player_client=default,tv,web_safari".into());
             }
+        }
+        if is_youtube && (force_player_client || self.js_runtime.is_some() || self.player_client.is_some()) {
+            // Always on Android (no JS runtime there, audit §2), and
+            // whenever the probe remembered a winning client: that
+            // client goes first, then the usual fallbacks.
+            args.push("--extractor-args".into());
+            args.push(format!(
+                "youtube:player_client={}",
+                youtube_player_clients(self.player_client.as_deref())
+            ));
         }
         if let Some(ffmpeg) = &self.ffmpeg_location {
             args.push("--ffmpeg-location".into());
@@ -261,6 +378,100 @@ impl JobSpec {
         args.push("--".into());
         args.push(self.url.clone());
         args
+    }
+}
+
+
+/// Player-client list for a YouTube download: the probe-winning
+/// client first (when remembered), then the standard fallbacks,
+/// deduplicated.
+pub fn youtube_player_clients(winning: Option<&str>) -> String {
+    let mut clients: Vec<&str> = Vec::new();
+    if let Some(client) = winning {
+        clients.push(client);
+    }
+    for client in ["default", "tv", "web_safari"] {
+        if !clients.contains(&client) {
+            clients.push(client);
+        }
+    }
+    clients.join(",")
+}
+
+/// Split a yt-dlp selector on `sep` at the top level only (not
+/// inside `[...]` filters or `(...)` groups).
+fn split_selector_top_level(selector: &str, sep: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth_bracket = 0i32;
+    let mut depth_paren = 0i32;
+    let mut start = 0;
+    for (i, c) in selector.char_indices() {
+        match c {
+            '[' => depth_bracket += 1,
+            ']' => depth_bracket -= 1,
+            '(' => depth_paren += 1,
+            ')' => depth_paren -= 1,
+            _ if c == sep && depth_bracket == 0 && depth_paren == 0 => {
+                parts.push(&selector[start..i]);
+                start = i + c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&selector[start..]);
+    parts
+}
+
+/// Rewrite a merge selector (`bv*+ba`, `137+140`, …) into the best
+/// combined single-file equivalent, for platforms without ffmpeg.
+/// Each `/` alternative containing `+` becomes `b` carrying the
+/// video part's `[...]` filters (so height caps survive); exact
+/// format-id pairs have no combined equivalent and become plain
+/// `b`. Alternatives without `+` pass through. Duplicates collapse.
+/// A selector with no `+` is returned unchanged.
+pub fn downgrade_selector_without_ffmpeg(selector: &str) -> String {
+    if !selector.contains('+') {
+        return selector.to_owned();
+    }
+    let mut out: Vec<String> = Vec::new();
+    for alternative in split_selector_top_level(selector, '/') {
+        let alternative = alternative.trim();
+        if alternative.is_empty() {
+            continue;
+        }
+        let rewritten = if alternative.contains('+') {
+            let first = split_selector_top_level(alternative, '+')
+                .into_iter()
+                .next()
+                .unwrap_or("")
+                .trim();
+            // Keep the video part's filters: bv*[height<=720] -> b[height<=720].
+            let filters: String = {
+                let mut kept = String::new();
+                let mut rest = first;
+                while let Some(open) = rest.find('[') {
+                    match rest[open..].find(']') {
+                        Some(close) => {
+                            kept.push_str(&rest[open..=open + close]);
+                            rest = &rest[open + close + 1..];
+                        }
+                        None => break,
+                    }
+                }
+                kept
+            };
+            format!("b{filters}")
+        } else {
+            alternative.to_owned()
+        };
+        if !out.contains(&rewritten) {
+            out.push(rewritten);
+        }
+    }
+    if out.is_empty() {
+        "b".to_owned()
+    } else {
+        out.join("/")
     }
 }
 
@@ -391,6 +602,15 @@ pub struct JobSnapshot {
     pub cookies_mode: String,
     /// Destination directory.
     pub output_dir: PathBuf,
+    /// Android: a detached in-process writer is still running after
+    /// pause/cancel. Resume is blocked while this is true.
+    pub detached_running: bool,
+    /// True when Resume will be accepted right now (paused and no
+    /// detached writer still writing the partial file).
+    pub can_resume: bool,
+    /// Honest downgrade/gating caveats for this job (no-ffmpeg
+    /// combined download, skipped embedding, …).
+    pub warnings: Vec<String>,
 }
 
 /// One running/paused Delegate job.
@@ -401,6 +621,18 @@ pub struct DelegateJob {
     progress: Progress,
     log: VecDeque<String>,
     child: Option<Child>,
+    /// Android Chaquopy job completion (exit code); no child process.
+    android_done: Option<mpsc::Receiver<i32>>,
+    /// Completion receiver of a writer detached by pause/cancel:
+    /// in-process Python cannot be signalled, so it keeps writing
+    /// until it exits on its own. Tracked (not dropped) so resume
+    /// can be blocked and the orphan output handled (audit §6.2).
+    detached_done: Option<mpsc::Receiver<i32>>,
+    /// Liveness of the current Android writer thread, readable
+    /// without polling the receiver.
+    writer_alive: Option<Arc<AtomicBool>>,
+    /// Stop flag for the Android log-tail thread.
+    tail_stop: Option<Arc<AtomicBool>>,
     out_rx: Option<mpsc::Receiver<String>>,
     err_rx: Option<mpsc::Receiver<String>>,
     readers: Vec<std::thread::JoinHandle<()>>,
@@ -418,6 +650,10 @@ impl DelegateJob {
             progress: Progress::default(),
             log: VecDeque::new(),
             child: None,
+            android_done: None,
+            detached_done: None,
+            writer_alive: None,
+            tail_stop: None,
             out_rx: None,
             err_rx: None,
             readers: Vec::new(),
@@ -436,15 +672,40 @@ impl DelegateJob {
         self.stage
     }
 
-    /// True while a child process is alive.
+    /// True while a child process — or a detached Android writer —
+    /// is alive. Detached writers count against the parallel cap:
+    /// pause/resume cycles must not stack unbounded Python threads.
     pub fn is_running(&self) -> bool {
         self.child.is_some()
+            || self.android_done.is_some()
+            || self.detached_running()
+    }
+
+    /// True while a pause/cancel-detached Android writer is still
+    /// writing the partial file.
+    pub fn detached_running(&self) -> bool {
+        self.writer_alive
+            .as_ref()
+            .is_some_and(|alive| alive.load(Ordering::SeqCst))
+            && self.detached_done.is_some()
+    }
+
+    fn stop_tail(&mut self) {
+        if let Some(stop) = &self.tail_stop {
+            stop.store(true, Ordering::SeqCst);
+        }
     }
 
     /// Spawn yt-dlp. `resume=true` passes `--continue`.
     pub fn start(&mut self, binary: &Path, resume: bool) -> Result<(), MediaError> {
         if self.child.is_some() {
             return Ok(());
+        }
+        // A detached Android writer still owns the partial file:
+        // starting a second writer on it corrupts both (audit §6.2).
+        self.poll_detached();
+        if self.detached_running() {
+            return Err(MediaError::WriterStillRunning);
         }
         if self.stage.is_terminal() {
             return Err(MediaError::InvalidSpec(
@@ -453,6 +714,75 @@ impl DelegateJob {
         }
         self.spec.validate()?;
         let args = self.spec.args(resume);
+        #[cfg(target_os = "android")]
+        {
+            let _ = binary;
+            if self.android_done.is_some() { return Ok(()); }
+            let _ = std::fs::create_dir_all(&self.spec.output_dir);
+            let log_path = self.spec.output_dir.join(format!(".getrix-media-{}.log", self.id));
+            let _ = std::fs::remove_file(&log_path);
+            let (out_tx, out_rx) = mpsc::sync_channel::<String>(OUTPUT_CHANNEL_CAP);
+            let (done_tx, done_rx) = mpsc::channel::<i32>();
+            // Tail the streaming log written by the Python tee. The
+            // stop flag ends the thread on terminal stage / detached
+            // writer exit instead of waking every 300 ms forever.
+            let tail_path = log_path.clone();
+            let tail_tx = out_tx.clone();
+            let tail_stop = Arc::new(AtomicBool::new(false));
+            let tail_stop_thread = tail_stop.clone();
+            if let Ok(h) = std::thread::Builder::new().name("getrix-media-tail".into()).spawn(move || {
+                use std::io::{Read as _, Seek as _, SeekFrom};
+                let mut pos: u64 = 0; let mut buf = String::new();
+                loop {
+                    if tail_stop_thread.load(Ordering::SeqCst) { return; }
+                    match std::fs::File::open(&tail_path) {
+                        Ok(mut f) => {
+                            let _ = f.seek(SeekFrom::Start(pos));
+                            let mut s = String::new();
+                            if let Ok(n) = f.read_to_string(&mut s) {
+                                if n > 0 { pos += n as u64; buf.push_str(&s);
+                                    while let Some(i) = buf.find('\n') {
+                                        let line: String = buf.drain(..=i).collect();
+                                        match tail_tx.try_send(line.trim_end().to_owned()) {
+                                            Ok(()) => {}
+                                            // Full: drop the line, keep tailing.
+                                            Err(mpsc::TrySendError::Full(_)) => {}
+                                            Err(mpsc::TrySendError::Disconnected(_)) => return,
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+            }) { self.readers.push(h); }
+            let log_str = log_path.to_string_lossy().into_owned();
+            self.tail_stop = Some(tail_stop);
+            let writer_alive = Arc::new(AtomicBool::new(true));
+            let writer_alive_thread = writer_alive.clone();
+            std::thread::Builder::new().name("getrix-media-android".into()).spawn(move || {
+                let code = match crate::android::run_ytdlp(&args, &log_str, None) {
+                    Ok((code, output)) => {
+                        for line in output.lines() { let _ = out_tx.try_send(line.to_owned()); }
+                        code
+                    }
+                    Err(e) => { let _ = out_tx.try_send(format!("ERROR: {e:?}")); 1 }
+                };
+                writer_alive_thread.store(false, Ordering::SeqCst);
+                let _ = done_tx.send(code);
+            }).map_err(|e| MediaError::Spawn(e.to_string()))?;
+            self.writer_alive = Some(writer_alive);
+            self.android_done = Some(done_rx);
+            self.out_rx = Some(out_rx);
+            self.stage = Stage::Extracting;
+            self.error = None;
+            return Ok(());
+        }
+        #[cfg(target_os = "android")]
+        unreachable!("android start returns above");
+        #[allow(unreachable_code)]
         let mut child = scrubbed_command(binary, &self.spec.env_extra)
             .args(&args)
             .spawn()
@@ -495,6 +825,55 @@ impl DelegateJob {
     pub fn poll(&mut self) {
         self.drain();
         self.reap();
+        self.poll_detached();
+    }
+
+    /// Reap a pause/cancel-detached Android writer once it actually
+    /// exits: stop the tail thread, unblock resume, and settle the
+    /// stage honestly — a writer that finished while "paused"
+    /// completes the job; one that finished after cancel has its
+    /// orphan output quarantined instead of appearing from nowhere.
+    fn poll_detached(&mut self) {
+        let Some(rx) = &self.detached_done else { return };
+        let code = match rx.try_recv() {
+            Ok(code) => Some(code),
+            Err(mpsc::TryRecvError::Disconnected) => None,
+            Err(mpsc::TryRecvError::Empty) => return,
+        };
+        self.detached_done = None;
+        self.drain();
+        self.stop_tail();
+        match self.stage {
+            Stage::Paused if code == Some(0) && self.final_path.is_some() => {
+                self.stage = Stage::Done;
+            }
+            Stage::Cancelled => self.quarantine_orphan(),
+            _ => {}
+        }
+    }
+
+    /// Rename a cancelled job's completed-after-detach output to
+    /// `<name>.cancelled-orphan` so it is neither silently kept as
+    /// a finished download nor silently deleted.
+    fn quarantine_orphan(&mut self) {
+        let Some(path) = self.final_path.take() else { return };
+        if !path.is_file() {
+            return;
+        }
+        let mut orphan = path.clone().into_os_string();
+        orphan.push(".cancelled-orphan");
+        let orphan = PathBuf::from(orphan);
+        if std::fs::rename(&path, &orphan).is_ok() {
+            self.log.push_back(format!(
+                "download finished after cancel; output quarantined as {}",
+                orphan.display()
+            ));
+            while self.log.len() > LOG_TAIL_LINES {
+                self.log.pop_front();
+            }
+        } else {
+            self.final_path = Some(path);
+        }
     }
 
     fn drain(&mut self) {
@@ -518,6 +897,28 @@ impl DelegateJob {
     }
 
     fn reap(&mut self) {
+        if let Some(rx) = &self.android_done {
+            match rx.try_recv() {
+                Ok(code) => {
+                    self.android_done = None;
+                    self.drain();
+                    self.stop_tail();
+                    if code == 0 { self.stage = Stage::Done; }
+                    else {
+                        let tail: Vec<String> = self.log.iter().cloned().collect();
+                        let kind = classify(&tail.join("\n"));
+                        self.error = Some((kind, format!("exit status: {code}")));
+                        self.stage = Stage::Failed;
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.android_done = None;
+                    self.stop_tail();
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+            return;
+        }
         let Some(mut child) = self.child.take() else {
             return;
         };
@@ -578,9 +979,15 @@ impl DelegateJob {
         if !stdout {
             return;
         }
+        // A detached writer's late output must never resurrect a
+        // Paused/Cancelled/terminal job into Merging/PostProcessing
+        // (audit §6.2). Log, progress and final_path still update:
+        // final_path is how a finished-while-paused or orphaned
+        // output is settled when the writer exits.
+        let stage_locked = self.stage.is_terminal() || self.stage == Stage::Paused;
         if let Some(progress) = parse_progress_line(line) {
             self.progress = progress;
-            if matches!(self.stage, Stage::Queued | Stage::Extracting) {
+            if !stage_locked && matches!(self.stage, Stage::Queued | Stage::Extracting) {
                 self.stage = if is_audio_filename(self.progress.filename.as_deref()) {
                     Stage::DownloadingAudio
                 } else {
@@ -590,15 +997,19 @@ impl DelegateJob {
             return;
         }
         if line.contains("[Merger]") {
-            self.stage = Stage::Merging;
+            if !stage_locked {
+                self.stage = Stage::Merging;
+            }
         } else if line.contains("[ExtractAudio]") || line.contains("Post-processing") {
-            self.stage = Stage::PostProcessing;
+            if !stage_locked {
+                self.stage = Stage::PostProcessing;
+            }
         } else if let Some(dest) = destination_candidate(line) {
             // `[download] Destination: <path>` — the progress template
             // carries no filename, so this drives the audio/video
             // stage label, including the second (audio) file (C5).
             self.progress.filename = Some(dest.clone());
-            if !self.stage.is_terminal() && self.stage != Stage::Paused {
+            if !stage_locked {
                 self.stage = if is_audio_filename(Some(&dest)) {
                     Stage::DownloadingAudio
                 } else {
@@ -615,6 +1026,18 @@ impl DelegateJob {
     /// (docs/06 section 6). The job stays resumable via `--continue`.
     pub fn pause(&mut self) {
         self.poll();
+        if self.android_done.is_some() {
+            // In-process Python cannot be signalled; mark paused and
+            // detach — but keep tracking the writer. Resume stays
+            // blocked (WriterStillRunning / snapshot.can_resume =
+            // false) until it actually exits, so --continue never
+            // puts a second writer on the same partial file. The
+            // tail thread keeps running so final_path is captured
+            // if the writer finishes while paused.
+            self.detached_done = self.android_done.take();
+            if self.stage != Stage::Done { self.stage = Stage::Paused; }
+            return;
+        }
         if self.child.is_none() || self.stage.is_terminal() {
             return;
         }
@@ -654,6 +1077,10 @@ impl DelegateJob {
         if self.child.is_some() {
             return Ok(());
         }
+        self.poll_detached();
+        if self.detached_running() {
+            return Err(MediaError::WriterStillRunning);
+        }
         if self.stage != Stage::Paused {
             return Err(MediaError::InvalidSpec(
                 "only a paused job can be resumed".into(),
@@ -666,7 +1093,23 @@ impl DelegateJob {
     /// Partial-file deletion is a UI decision and not done here.
     pub fn cancel(&mut self) {
         self.poll();
+        if self.android_done.is_some() {
+            // Detach but keep tracking: when the writer exits, its
+            // orphan output is quarantined (poll_detached) and the
+            // tail thread stops. Until then it counts as running.
+            self.detached_done = self.android_done.take();
+            self.stage = Stage::Cancelled;
+            return;
+        }
+        if self.detached_done.is_some() {
+            // Paused with the writer still detached: cancelling just
+            // re-labels it; poll_detached quarantines the orphan
+            // output and stops the tail when the writer exits.
+            self.stage = Stage::Cancelled;
+            return;
+        }
         if self.stage.is_terminal() {
+            self.stop_tail();
             return;
         }
         if let Some(mut child) = self.child.take() {
@@ -678,6 +1121,7 @@ impl DelegateJob {
         }
         self.join_readers();
         self.drain();
+        self.stop_tail();
         self.stage = Stage::Cancelled;
     }
 
@@ -705,6 +1149,9 @@ impl DelegateJob {
             format_selector: self.spec.format_selector.clone(),
             cookies_mode: self.spec.cookies.describe(),
             output_dir: self.spec.output_dir.clone(),
+            detached_running: self.detached_running(),
+            can_resume: self.stage == Stage::Paused && !self.detached_running(),
+            warnings: self.spec.warnings(),
         }
     }
 }
@@ -817,6 +1264,10 @@ pub struct MediaManager {
     /// Component manager (managed yt-dlp/deno/ffmpeg binaries).
     pub components: ComponentManager,
     cache: Mutex<HashMap<String, (Instant, MediaInfo)>>,
+    /// URL -> probe-winning YouTube player client (audit §2), so a
+    /// later media_download for the same URL reuses it even when
+    /// the download payload does not carry it.
+    player_clients: Mutex<HashMap<String, (Instant, String)>>,
     jobs: Mutex<HashMap<String, Arc<Mutex<DelegateJob>>>>,
     accelerated: Mutex<HashMap<String, crate::accelerated::AcceleratedJob>>,
     counter: AtomicU64,
@@ -835,6 +1286,7 @@ impl MediaManager {
         MediaManager {
             components: ComponentManager::new(components_root),
             cache: Mutex::new(HashMap::new()),
+            player_clients: Mutex::new(HashMap::new()),
             jobs: Mutex::new(HashMap::new()),
             accelerated: Mutex::new(HashMap::new()),
             counter: AtomicU64::new(0),
@@ -860,11 +1312,15 @@ impl MediaManager {
             let cache = lock(&self.cache);
             if let Some((at, info)) = cache.get(&key) {
                 if at.elapsed() < PROBE_CACHE_TTL {
-                    return Ok(info.clone());
+                    let info = info.clone();
+                    drop(cache);
+                    self.remember_player_client(url, &info);
+                    return Ok(info);
                 }
             }
         }
         let info = run_probe(binary, url, opts)?;
+        self.remember_player_client(url, &info);
         let mut cache = lock(&self.cache);
         // Sweep expired, then evict oldest beyond the cap (C2).
         cache.retain(|_, (at, _)| at.elapsed() < PROBE_CACHE_TTL);
@@ -882,6 +1338,25 @@ impl MediaManager {
         }
         cache.insert(key, (Instant::now(), info.clone()));
         Ok(info)
+    }
+
+    fn remember_player_client(&self, url: &str, info: &MediaInfo) {
+        let Some(client) = &info.probe_player_client else { return };
+        let mut map = lock(&self.player_clients);
+        map.retain(|_, (at, _)| at.elapsed() < PROBE_CACHE_TTL);
+        if map.len() >= MAX_PROBE_CACHE_ENTRIES {
+            map.clear();
+        }
+        map.insert(url.to_owned(), (Instant::now(), client.clone()));
+    }
+
+    /// Probe-winning YouTube player client remembered for `url`,
+    /// when a probe succeeded within the cache TTL.
+    pub fn remembered_player_client(&self, url: &str) -> Option<String> {
+        let map = lock(&self.player_clients);
+        map.get(url)
+            .filter(|(at, _)| at.elapsed() < PROBE_CACHE_TTL)
+            .map(|(_, client)| client.clone())
     }
 
     /// Start a Delegate download. Returns the job id. Fails with
@@ -913,7 +1388,14 @@ impl MediaManager {
             let mut jobs = lock(&self.jobs);
             let mut terminal: Vec<String> = jobs
                 .iter()
-                .filter(|(_, job)| lock_arc(job).stage().is_terminal())
+                .filter(|(_, job)| {
+                    let mut job = lock_arc(job);
+                    job.poll();
+                    // Never prune a cancelled job whose detached
+                    // writer is still running: its orphan output
+                    // still needs quarantining when it exits.
+                    job.stage().is_terminal() && !job.detached_running()
+                })
                 .map(|(id, _)| id.clone())
                 .collect();
             terminal.sort_by_key(|id| job_number(id));
@@ -998,6 +1480,13 @@ impl MediaManager {
             return Ok(job.snapshot());
         }
         let job = self.job_arc(id)?;
+        {
+            let mut job = lock_arc(&job);
+            job.poll();
+            if job.detached_running() {
+                return Err(MediaError::WriterStillRunning);
+            }
+        }
         let paused = lock_arc(&job).stage() == Stage::Paused;
         if paused && self.active_count() >= MAX_PARALLEL_JOBS {
             return Err(MediaError::Busy);
@@ -1137,7 +1626,7 @@ fn probe_cache_key(binary: &Path, url: &str, opts: &ProbeOptions) -> String {
     field(
         opts.js_runtime
             .as_ref()
-            .map(|p| p.to_string_lossy().into_owned())
+            .map(|runtime| runtime.arg())
             .unwrap_or_default()
             .as_bytes(),
     );
@@ -1243,6 +1732,196 @@ mod tests {
         assert!(final_path_candidate(file.to_str().unwrap(), &dir).is_some());
         assert!(final_path_candidate("/etc/passwd.mp4", &dir).is_none());
         assert!(final_path_candidate("A banner ending in .mp4", &dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn downgrade_selector_without_ffmpeg_cases() {
+        // Presets: combined fallback, height cap preserved, deduped.
+        assert_eq!(downgrade_selector_without_ffmpeg("bv*+ba/b"), "b");
+        assert_eq!(
+            downgrade_selector_without_ffmpeg(
+                "bv*[height<=1080]+ba/b[height<=1080]/b[height<=1080]"
+            ),
+            "b[height<=1080]"
+        );
+        assert_eq!(
+            downgrade_selector_without_ffmpeg("bv*[height<=720][ext=mp4]+ba[ext=m4a]"),
+            "b[height<=720][ext=mp4]"
+        );
+        // Custom exact-id pair with no '/' fallback (audit §1):
+        // previously sent through and failed at merge time.
+        assert_eq!(downgrade_selector_without_ffmpeg("137+140"), "b");
+        assert_eq!(downgrade_selector_without_ffmpeg("137+140/18"), "b/18");
+        // No merge requested: unchanged.
+        assert_eq!(downgrade_selector_without_ffmpeg("ba/b"), "ba/b");
+        assert_eq!(downgrade_selector_without_ffmpeg("18"), "18");
+    }
+
+    #[test]
+    fn args_without_ffmpeg_gate_postprocessors_and_force_player_client() {
+        let mut s = JobSpec::new(
+            "https://www.youtube.com/watch?v=x",
+            "137+140",
+            PathBuf::from("/tmp/out"),
+        );
+        s.audio_format = Some("mp3".into());
+        s.merge_output_format = Some("mp4".into());
+        s.embed_thumbnail = true;
+        s.split_chapters = true;
+        s.embed_subtitles = true;
+        s.subtitle_format = Some("srt".into());
+        s.player_client = Some("tv".into());
+        // Android shape: no ffmpeg, player_client forced, no JS runtime.
+        let args = s.args_for(false, true, true);
+        let joined = args.join(" ");
+        assert!(args.windows(2).any(|w| w == ["-f", "b"]), "{joined}");
+        for gated in [
+            "-x",
+            "--audio-format",
+            "--merge-output-format",
+            "--embed-thumbnail",
+            "--split-chapters",
+            "--embed-subs",
+            "--convert-subs",
+        ] {
+            assert!(!args.iter().any(|a| a == gated), "{gated} in {joined}");
+        }
+        // Subtitles still download as sidecar files.
+        assert!(args.iter().any(|a| a == "--write-subs"), "{joined}");
+        // Winning client first, fallbacks after, even with no JS runtime.
+        assert!(
+            args.windows(2).any(|w| w
+                == ["--extractor-args", "youtube:player_client=tv,default,web_safari"]),
+            "{joined}"
+        );
+        assert!(!s.warnings_for(true).is_empty());
+        assert!(s.warnings_for(false).is_empty());
+
+        // With ffmpeg everything is emitted as requested.
+        let args = s.args_for(false, false, false);
+        let joined = args.join(" ");
+        assert!(args.windows(2).any(|w| w == ["-f", "137+140"]), "{joined}");
+        for flag in [
+            "-x",
+            "--merge-output-format",
+            "--embed-thumbnail",
+            "--split-chapters",
+            "--embed-subs",
+            "--convert-subs",
+        ] {
+            assert!(args.iter().any(|a| a == flag), "{flag} in {joined}");
+        }
+    }
+
+    #[test]
+    fn download_args_quickjs_prefix_no_remote_ejs() {
+        let mut s = JobSpec::new(
+            "https://www.youtube.com/watch?v=x",
+            "b",
+            PathBuf::from("/tmp/out"),
+        );
+        s.js_runtime = Some(JsRuntime::QuickJs(PathBuf::from(
+            "/data/app/com.getrix.app/lib/arm64/libqjs.so",
+        )));
+        let args = s.args_for(false, true, true);
+        assert!(args.windows(2).any(|w| w
+            == ["--js-runtimes", "quickjs:/data/app/com.getrix.app/lib/arm64/libqjs.so"]));
+        assert!(!args.iter().any(|a| a == "--remote-components"));
+        // Player-client list still always present on Android shape.
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--extractor-args", "youtube:player_client=default,tv,web_safari"]));
+    }
+
+    #[test]
+    fn player_client_and_subtitle_format_validation() {
+        let mut s = spec();
+        s.player_client = Some("tv; rm -rf".into());
+        assert!(s.validate().is_err());
+        s.player_client = Some("web_safari".into());
+        assert!(s.validate().is_ok());
+        s.subtitle_format = Some("../../x".into());
+        assert!(s.validate().is_err());
+        assert_eq!(youtube_player_clients(None), "default,tv,web_safari");
+        assert_eq!(
+            youtube_player_clients(Some("tv")),
+            "tv,default,web_safari"
+        );
+    }
+
+    #[test]
+    fn note_line_never_resurrects_paused_or_terminal() {
+        for stage in [Stage::Paused, Stage::Cancelled, Stage::Done, Stage::Failed] {
+            let mut job = DelegateJob::new("media-1".into(), spec());
+            job.stage = stage;
+            job.note_line(true, "[Merger] Merging formats into \"x.mp4\"");
+            assert_eq!(job.stage, stage);
+            job.note_line(true, "[ExtractAudio] Destination: x.mp3");
+            assert_eq!(job.stage, stage);
+            job.note_line(true, "[download] Destination: /tmp/out/movie.mp4");
+            assert_eq!(job.stage, stage);
+        }
+    }
+
+    fn detached_job(stage: Stage) -> (DelegateJob, mpsc::Sender<i32>) {
+        let mut job = DelegateJob::new("media-1".into(), spec());
+        job.stage = stage;
+        let (tx, rx) = mpsc::channel::<i32>();
+        job.detached_done = Some(rx);
+        job.writer_alive = Some(Arc::new(AtomicBool::new(true)));
+        job.tail_stop = Some(Arc::new(AtomicBool::new(false)));
+        (job, tx)
+    }
+
+    #[test]
+    fn resume_blocked_while_detached_writer_alive() {
+        let (mut job, tx) = detached_job(Stage::Paused);
+        assert!(job.detached_running());
+        assert!(job.is_running(), "detached writer counts as running");
+        assert!(!job.snapshot().can_resume);
+        assert!(job.snapshot().detached_running);
+        let err = job.resume(Path::new("/nonexistent-yt-dlp")).unwrap_err();
+        assert!(matches!(err, MediaError::WriterStillRunning), "{err:?}");
+        // Writer exits (non-zero: partial remains): resume unblocks,
+        // tail thread is told to stop, job stays Paused.
+        tx.send(1).unwrap();
+        job.poll();
+        assert!(!job.detached_running());
+        assert_eq!(job.stage, Stage::Paused);
+        assert!(job.snapshot().can_resume);
+        assert!(job
+            .tail_stop
+            .as_ref()
+            .is_some_and(|stop| stop.load(Ordering::SeqCst)));
+    }
+
+    #[test]
+    fn detached_writer_finishing_while_paused_completes_job() {
+        let (mut job, tx) = detached_job(Stage::Paused);
+        job.final_path = Some(PathBuf::from("/tmp/out/movie.mp4"));
+        tx.send(0).unwrap();
+        job.poll();
+        assert_eq!(job.stage, Stage::Done);
+    }
+
+    #[test]
+    fn cancel_after_detach_quarantines_orphan_output() {
+        let dir = std::env::temp_dir().join(format!("getrix-orphan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("movie.mp4");
+        std::fs::write(&file, b"x").unwrap();
+        let (mut job, tx) = detached_job(Stage::Paused);
+        job.spec.output_dir = dir.clone();
+        job.final_path = Some(file.clone());
+        job.cancel();
+        assert_eq!(job.stage, Stage::Cancelled);
+        assert!(job.detached_running(), "writer still tracked after cancel");
+        tx.send(0).unwrap();
+        job.poll();
+        assert!(!file.exists(), "orphan must not sit as a finished file");
+        assert!(dir.join("movie.mp4.cancelled-orphan").exists());
+        assert!(job.final_path.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

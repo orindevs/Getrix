@@ -5,3 +5,16 @@ jobs = 2
 incremental = true
 # Uncomment on the dev machine if installed (do not commit a machine-specific linker):
 # rustc-wrapper = "sccache"
+
+# Android 16 KB page-size alignment (audit §3): Play requires native
+# libs with PT_LOAD align >= 16384 for targetSdk 35+; libgetrix_lib.so
+# was 4096 while Chaquopy's .so files were already 16384. Target-scoped
+# so desktop builds are unaffected. Note: a RUSTFLAGS env var overrides
+# these rustflags wholesale — BuildTask.kt appends the flag to RUSTFLAGS
+# when the outer build sets one. Verify after a build with:
+#   llvm-readelf -l libgetrix_lib.so | grep LOAD   (Align 0x4000)
+[target.aarch64-linux-android]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
+
+[target.x86_64-linux-android]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]

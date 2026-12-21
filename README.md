@@ -2,8 +2,8 @@
 
 **Every download, under your control.**
 
-Getrix is a fast, modern desktop download manager for Windows, Linux and
-macOS. It grabs files from your browser, accelerates them with parallel
+Getrix is a fast, modern download manager for Windows, Linux, macOS
+and Android. It grabs files from your browser, accelerates them with parallel
 connections, resumes them after interruptions, and keeps everything
 organised — so a dropped connection or a closed laptop never means
 starting over.
@@ -59,6 +59,11 @@ starting over.
 - **Linux** — `.deb`, `.rpm` and AppImage packages.
 - **macOS** — `.app` / `.dmg` built by GitHub Actions (currently
   unsigned/ad-hoc signed, so macOS may ask you to confirm on first open).
+- **Android** — arm64 APK (Android 7.0+) with background downloads,
+  progress notifications with pause/resume/cancel, share-to-Getrix,
+  magnet and `.torrent` intake, video & audio downloads, torrents,
+  Wi-Fi-only mode, and dark/light amber-glass design. A Google Play
+  flavor without YouTube downloading is also built from the same code.
 
 ## License
 

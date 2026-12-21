@@ -3095,10 +3095,17 @@ fn url_host(url: &str) -> Option<String> {
 }
 
 /// True when the URL's host (or a parent domain) has an extractor.
+/// In the `play-safe` flavor YouTube hosts always answer unsupported
+/// (the generated table below still lists them; the flavor gate here
+/// and in `probe::validate_media_url` is what a store build enforces).
 pub fn is_supported_url(url: &str) -> bool {
     let Some(host) = url_host(url) else {
         return false;
     };
+    #[cfg(feature = "play-safe")]
+    if crate::probe::is_youtube_host(&host) {
+        return false;
+    }
     let listed = |candidate: &str| {
         !SUFFIX_ENTRIES.contains(&candidate) && SITE_HOSTS.binary_search(&candidate).is_ok()
     };
@@ -3131,7 +3138,17 @@ mod tests {
         assert!(!is_supported_url("https://blog.wordpress.com/post"));
         assert!(!is_supported_url("ftp://youtube.com/watch"));
         assert!(!is_supported_url("file:///etc/passwd"));
-        assert!(is_supported_url("https://music.youtube.com/watch?v=1"));
-        assert!(is_supported_url("https://www.youtube.com/watch?v=1"));
+        // Flavor-dependent: full lists YouTube, play-safe hides it.
+        #[cfg(not(feature = "play-safe"))]
+        {
+            assert!(is_supported_url("https://music.youtube.com/watch?v=1"));
+            assert!(is_supported_url("https://www.youtube.com/watch?v=1"));
+        }
+        #[cfg(feature = "play-safe")]
+        {
+            assert!(!is_supported_url("https://music.youtube.com/watch?v=1"));
+            assert!(!is_supported_url("https://www.youtube.com/watch?v=1"));
+            assert!(!is_supported_url("https://youtu.be/abc"));
+        }
     }
 }
