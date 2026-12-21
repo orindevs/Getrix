@@ -21,7 +21,7 @@ No account. No ads. No tracking. Your downloads stay on your device.
 [Browser extensions](#browser-extensions) ·
 [FAQ](#faq)
 
-<img src="docs/assets/desktop-main.png" alt="Getrix on Windows — downloads, queues and categories" width="880">
+<img src="docs/assets/desktop-main.png" alt="Getrix desktop — downloads, queues and categories, dark theme with custom titlebar" width="880">
 
 </div>
 
@@ -143,9 +143,21 @@ policy conflicts.
 
 ### Desktop
 
-| Downloads, queues & categories | Transfer details |
+| Downloads (dark) | Downloads (light) |
 |---|---|
-| <img src="docs/assets/desktop-main.png" alt="Getrix desktop main window" width="440"> | <img src="docs/assets/desktop-details.png" alt="Getrix desktop transfer details panel" width="440"> |
+| <img src="docs/assets/desktop-main-dark.png" alt="Getrix desktop main window, dark theme" width="440"> | <img src="docs/assets/desktop-main-light.png" alt="Getrix desktop main window, light theme" width="440"> |
+
+| Transfer details | Add download |
+|---|---|
+| <img src="docs/assets/desktop-details.png" alt="Getrix desktop transfer details panel" width="440"> | <img src="docs/assets/desktop-add.png" alt="Getrix desktop add-download dialog" width="440"> |
+
+| Settings | Torrents |
+|---|---|
+| <img src="docs/assets/desktop-settings-dark.png" alt="Getrix desktop settings, dark theme" width="440"> | <img src="docs/assets/desktop-torrents.png" alt="Getrix desktop torrents view" width="440"> |
+
+| Welcome setup | Appearance & accent colors |
+|---|---|
+| <img src="docs/assets/desktop-onboarding.png" alt="Getrix desktop welcome setup" width="440"> | <img src="docs/assets/desktop-appearance.png" alt="Getrix desktop appearance settings" width="440"> |
 
 ### Android
 
