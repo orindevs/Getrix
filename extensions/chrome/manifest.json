@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Getrix",
   "short_name": "Getrix",
-  "version": "0.1.0",
+  "version": "1.0.1",
   "description": "Send downloads to the Getrix app: automatic takeover, download-all picker, media grabbing and an in-page video pill.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAkdsZT2iWawME9sNOM5R2/lYaBuybmxJSgvB+BZI8raHW+OsL7XLziAUjxUBFkOXNcVnQq8bButwn4JVfpgZLLeiIlLMXdnyxG4tZ8yUd1cxlqlgMKzqhlZjKMWSUg9XXiHx3ltfpE4cYn8+tgqADht8Lqs2Uy2L3jbLQERrTNZVbXJX2YXoaePS3Gp6OsJDZGW3BAagDZGId71dndbyiqUqWxNMnY/Sx6BJS2CpeR7FPlBXnkWug1cVGaO9LEA7e22mNLeTTSpZ7oG04CPKAl+MEqEYRgyLrayIpGlt6Y4v2Y74keHUEbplOggiv2hwWBJgTZbQsHEq4iOtjIfSTHQIDAQAB",
   "icons": {

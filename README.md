@@ -14,6 +14,7 @@ No account. No ads. No tracking. Your downloads stay on your device.
 [![Downloads](https://img.shields.io/github/downloads/orindevs/Getrix/total?color=F97316)](https://github.com/orindevs/Getrix/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS%20%7C%20Android-555555)](#download)
+[![Version](https://img.shields.io/badge/version-v1.0.1-F97316)](https://github.com/orindevs/Getrix/releases/tag/v1.0.1)
 
 [**⬇ Download Getrix**](https://github.com/orindevs/Getrix/releases/latest) ·
 [Features](#features) ·

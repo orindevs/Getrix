@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Getrix",
   "short_name": "Getrix",
-  "version": "0.1.0",
+  "version": "1.0.1",
   "description": "Send downloads to the Getrix app: automatic takeover, download-all picker, media grabbing and an in-page video pill.",
   "browser_specific_settings": {
     "gecko": {

@@ -1,6 +1,6 @@
 {
   "name": "getrix-extensions",
-  "version": "0.1.0",
+  "version": "1.0.1",
   "private": true,
   "description": "Getrix browser extensions (MV3: Chrome/Brave/Edge/Opera/Vivaldi/Firefox) \u2014 shared TypeScript core",
   "type": "module",
