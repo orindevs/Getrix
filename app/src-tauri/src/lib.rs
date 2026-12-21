@@ -3316,6 +3316,18 @@ pub fn run() {
         });
     builder
         .setup(move |app| {
+            // Custom titlebar: Windows/Linux drop the native (white) frame
+            // and draw caption buttons in the app header (TopBar.tsx) in
+            // app colors; main starts hidden so there is no flash. macOS
+            // keeps native traffic lights overlaid on the header via
+            // titleBarStyle/hiddenTitle/trafficLightPosition in
+            // tauri.conf.json. Resizing/snap keep working: Tauri retains
+            // the thick frame on Windows and GTK resize edges on Linux.
+            #[cfg(all(desktop, not(target_os = "macos")))]
+            if let Some(main) = app.get_webview_window("main") {
+                let _ = main.set_decorations(false);
+                let _ = main.set_shadow(true);
+            }
             // Refresh a pre-existing autostart entry so it picks up the
             // --minimized argument added after it was first registered.
             #[cfg(desktop)]

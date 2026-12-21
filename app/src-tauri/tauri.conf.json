@@ -31,7 +31,13 @@
         "height": 700,
         "minWidth": 520,
         "minHeight": 420,
-        "visible": false
+        "visible": false,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "trafficLightPosition": {
+          "x": 16,
+          "y": 20
+        }
       },
       {
         "label": "tray",
@@ -66,7 +72,7 @@
   "bundle": {
     "active": true,
     "publisher": "Orin Developers",
-    "copyright": "Copyright © 2026 Orin Developers",
+    "copyright": "Copyright \u00a9 2026 Orin Developers",
     "resources": [
       "resources/extensions",
       "resources/media-tools"

@@ -1,8 +1,8 @@
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { useStore } from "../lib/store";
-import { errText } from "../lib/transport";
+import { errText, isTauriRuntime } from "../lib/transport";
 import { Button, IconButton } from "./Button";
 import { CheckIcon, MenuIcon, PlusIcon, SearchIcon } from "./icons";
 import { Wordmark } from "./Logo";
@@ -170,6 +170,55 @@ function SearchFilterChips() {
   );
 }
 
+
+/**
+ * Caption buttons for the frameless Windows/Linux window, drawn in app
+ * colors at the header's right edge (Windows caption size 46px, full
+ * header height). macOS keeps native traffic lights overlaid at the
+ * left (titleBarStyle: Overlay), so this renders nothing there.
+ * Close goes through the normal close path (hide to tray).
+ */
+function WindowControls() {
+  const [maximized, setMaximized] = useState(false);
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    void import("@tauri-apps/api/window").then(async (m) => {
+      const win = m.getCurrentWindow();
+      const sync = () => { void win.isMaximized().then(setMaximized).catch(() => undefined); };
+      sync();
+      const off = await win.onResized(sync).catch(() => undefined);
+      if (cancelled) off?.(); else unlisten = off;
+    }).catch(() => undefined);
+    return () => { cancelled = true; unlisten?.(); };
+  }, []);
+  if (!isTauriRuntime()) return null;
+  const act = (fn: (win: import("@tauri-apps/api/window").Window) => Promise<void>) => () => {
+    void import("@tauri-apps/api/window").then((m) => fn(m.getCurrentWindow())).catch(() => undefined);
+  };
+  return (
+    <div className="window-controls" role="group" aria-label="Window controls">
+      <button type="button" className="wc-btn" aria-label="Minimize" title="Minimize"
+        onClick={act((w) => w.minimize())}>
+        <svg width="11" height="11" viewBox="0 0 11 11" aria-hidden="true"><path d="M1 5.5h9" stroke="currentColor" strokeWidth="1.1" /></svg>
+      </button>
+      <button type="button" className="wc-btn" aria-label={maximized ? "Restore" : "Maximize"} title={maximized ? "Restore" : "Maximize"}
+        onClick={act((w) => w.toggleMaximize())}>
+        {maximized ? (
+          <svg width="11" height="11" viewBox="0 0 11 11" aria-hidden="true"><path d="M3 3.5V1.5h6.5V8H8M1.5 3.5h6V9.5h-6z" fill="none" stroke="currentColor" strokeWidth="1.1" /></svg>
+        ) : (
+          <svg width="11" height="11" viewBox="0 0 11 11" aria-hidden="true"><rect x="1.5" y="1.5" width="8" height="8" fill="none" stroke="currentColor" strokeWidth="1.1" /></svg>
+        )}
+      </button>
+      <button type="button" className="wc-btn wc-close" aria-label="Close" title="Close"
+        onClick={act((w) => w.close())}>
+        <svg width="11" height="11" viewBox="0 0 11 11" aria-hidden="true"><path d="M1.5 1.5l8 8M9.5 1.5l-8 8" stroke="currentColor" strokeWidth="1.1" /></svg>
+      </button>
+    </div>
+  );
+}
+
 export function TopBar() {
   const { t } = useTranslation();
   const searchQuery = useStore((s) => s.searchQuery);
@@ -190,7 +239,7 @@ export function TopBar() {
   const chipsOpen = (view === "downloads" || view === "history") && (searchFocused || trimmedQuery !== "");
 
   return (
-    <header className="topbar">
+    <header className={`topbar${isMac ? " topbar--mac" : ""}`} data-tauri-drag-region>
       {!isMac ? <MainMenu /> : null}
       <Wordmark />
       <div
@@ -228,10 +277,11 @@ export function TopBar() {
           Save filter
         </Button>
       ) : null}
-      <div className="spacer" />
+      <div className="spacer" data-tauri-drag-region />
       <Button variant="primary" aria-label={t("toolbar.add_download")} onClick={() => openAdd(clipboardUrl ?? undefined, { deferProbe: Boolean(clipboardUrl) })}>
         <PlusIcon width={18} height={18} /> <span className="topbar-add-label">{t("toolbar.add_download")}</span><span className="topbar-add-short" aria-hidden="true">{t("toolbar.add")}</span>
       </Button>
+      {!isMac ? <WindowControls /> : null}
     </header>
   );
 }
