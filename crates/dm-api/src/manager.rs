@@ -24,13 +24,23 @@ use std::time::{Duration, Instant};
 
 use crate::stop_intent::{StopIntent, StopIntentState};
 
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android",
+    windows
+))]
 use dm_torrent::{
     rqbit_backend::RqbitBackend, AddOptions as TorrentAddOptions, FilePriority, TorrentBackend,
     TorrentLimits, TorrentSource, TorrentState,
 };
 
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android",
+    windows
+))]
 #[derive(Default)]
 struct TorrentRuntime {
     backend: Option<Arc<RqbitBackend>>,
@@ -38,12 +48,22 @@ struct TorrentRuntime {
     // A failed DB handoff plus an unconfirmed engine stop blocks all dispatch.
     dispatch_blocked: bool,
 }
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android",
+    windows
+))]
 fn torrent_error(error: dm_torrent::TorrentError) -> DmError {
     DmError::new("torrent_error", error.to_string())
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android",
+    windows
+))]
 fn torrent_priorities(payload: &serde_json::Value) -> Result<Vec<FilePriority>, DmError> {
     let values = payload
         .get("priorities")
@@ -60,7 +80,12 @@ fn torrent_priorities(payload: &serde_json::Value) -> Result<Vec<FilePriority>, 
         .collect()
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android",
+    windows
+))]
 fn torrent_limits(payload: &serde_json::Value) -> Result<TorrentLimits, DmError> {
     let download_bps = payload
         .get("download_bps")
@@ -82,7 +107,12 @@ fn torrent_limits(payload: &serde_json::Value) -> Result<TorrentLimits, DmError>
     })
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android",
+    windows
+))]
 fn torrent_sequential(payload: &serde_json::Value) -> Result<bool, DmError> {
     payload
         .get("sequential")
@@ -167,10 +197,20 @@ impl WhenDoneState {
 /// so monitor threads can re-enter `pump` when a slot frees.
 pub struct DownloadManager {
     store: Arc<Mutex<Store>>,
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        windows
+    ))]
     torrents: Mutex<TorrentRuntime>,
     /// Lazily started loopback stream endpoint for torrent playback.
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        windows
+    ))]
     stream_server: Mutex<Option<Arc<crate::torrent_stream::StreamServer>>>,
     running: Arc<Mutex<HashMap<String, Arc<RunCtl>>>>,
     self_arc: Mutex<Option<std::sync::Weak<DownloadManager>>>,
@@ -267,7 +307,12 @@ impl DownloadManager {
             let mut busy = !running.is_empty()
                 || store.has_scheduler_paused_downloads()?
                 || store.has_unconfirmed_completions()?;
-            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "android",
+                windows
+            ))]
             {
                 busy |= self
                     .torrents
@@ -581,7 +626,12 @@ impl DownloadManager {
         for ctl in running.values() {
             *active_per_queue.entry(ctl.queue_id.clone()).or_insert(0) += 1;
         }
-        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "android",
+            windows
+        ))]
         {
             let torrents = self.torrents.lock().unwrap_or_else(|e| e.into_inner());
             if torrents.dispatch_blocked {
@@ -639,7 +689,12 @@ impl DownloadManager {
                     continue;
                 }
                 if row.source == "torrent" {
-                    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+                    #[cfg(any(
+                        target_os = "linux",
+                        target_os = "macos",
+                        target_os = "android",
+                        windows
+                    ))]
                     {
                         match self.torrent_resume(&store, row) {
                             Ok(_) => {
@@ -779,9 +834,19 @@ impl DownloadManager {
             .unwrap_or(0);
         let mgr = Arc::new(Self {
             store: Arc::new(Mutex::new(store)),
-            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "android",
+                windows
+            ))]
             torrents: Mutex::new(TorrentRuntime::default()),
-            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "android",
+                windows
+            ))]
             stream_server: Mutex::new(None),
             running: Arc::new(Mutex::new(HashMap::new())),
             self_arc: Mutex::new(None),
@@ -808,7 +873,12 @@ impl DownloadManager {
 
     // Caller holds the store lock. Torrent jobs may start outside pump, so
     // initialize the effective scheduled rates before they can request pieces.
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        windows
+    ))]
     fn torrent_queue_budget(
         &self,
         store: &Store,
@@ -882,7 +952,12 @@ impl DownloadManager {
             return Err(DmError::new("not_found", "queue not found"));
         }
         let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
-        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "android",
+            windows
+        ))]
         if row.source == "torrent"
             && row.queue_id != queue_id
             && self
@@ -923,7 +998,12 @@ impl DownloadManager {
             return Err(DmError::new("not_found", "queue not found"));
         }
         let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
-        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "android",
+            windows
+        ))]
         {
             let torrents = self.torrents.lock().unwrap_or_else(|e| e.into_inner());
             for torrent_id in torrents.jobs.keys() {
@@ -1065,7 +1145,12 @@ impl DownloadManager {
     // An engine change and SQLite write cannot be atomic. Restore the prior
     // live value on either error; if rollback itself fails, block dispatch
     // until restart because engine and persisted controls may differ.
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        windows
+    ))]
     fn persist_torrent_control(
         runtime: &mut TorrentRuntime,
         store: &Store,
@@ -1094,7 +1179,12 @@ impl DownloadManager {
 
     // Editing an unopened stopped job changes only its restart record. It
     // does not create a backend or access the torrent's storage/network.
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        windows
+    ))]
     fn update_offline_torrent_control(
         store: &Store,
         row: &DownloadRow,
@@ -1208,7 +1298,12 @@ impl DownloadManager {
     // ---- commands ------------------------------------------------------
 
     /// Execute a torrent-specific operation while serializing against removal.
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        windows
+    ))]
     pub fn torrent_command(
         &self,
         id: &str,
@@ -1485,7 +1580,12 @@ impl DownloadManager {
     /// opener resolves (download, file) to a fresh engine stream at
     /// request time, so removing the torrent closes access even if a
     /// URL was copied elsewhere.
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        windows
+    ))]
     fn stream_server(&self) -> Result<Arc<crate::torrent_stream::StreamServer>, DmError> {
         let mut slot = self.stream_server.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(server) = slot.as_ref() {
@@ -1516,9 +1616,7 @@ impl DownloadManager {
                 };
                 backend
                     .open_file_stream(&torrent_id, file_index)
-                    .map(|stream| {
-                        Box::new(stream) as Box<dyn crate::torrent_stream::StreamReader>
-                    })
+                    .map(|stream| Box::new(stream) as Box<dyn crate::torrent_stream::StreamReader>)
                     .map_err(|e| std::io::Error::other(e.to_string()))
             });
         let server = crate::torrent_stream::StreamServer::start(opener).map_err(|e| {
@@ -1536,7 +1634,12 @@ impl DownloadManager {
     /// torrent if the file is incomplete, and return a loopback
     /// capability URL for the built-in player or an external
     /// VLC/mpv handoff. Caller holds the store and runtime locks.
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        windows
+    ))]
     fn torrent_play(
         &self,
         store: &Store,
@@ -1566,23 +1669,26 @@ impl DownloadManager {
             .metadata(&torrent_id)
             .map_err(torrent_error)?
             .ok_or_else(|| DmError::new("torrent_error", "Torrent metadata is unavailable"))?;
-        let file = metadata.files.get(file_index).ok_or_else(|| {
-            DmError::new("invalid", "That file is not part of this torrent")
-        })?;
-        let kind = classify(&file.path).filter(|k| *k != MediaKind::Subtitle).ok_or_else(|| {
-            DmError::new(
-                "invalid",
-                "Only video and audio files can be played while downloading",
-            )
-        })?;
-        let subtitle_indexes = dm_torrent::streaming::subtitle_siblings(&metadata.files, file_index);
+        let file = metadata
+            .files
+            .get(file_index)
+            .ok_or_else(|| DmError::new("invalid", "That file is not part of this torrent"))?;
+        let kind = classify(&file.path)
+            .filter(|k| *k != MediaKind::Subtitle)
+            .ok_or_else(|| {
+                DmError::new(
+                    "invalid",
+                    "Only video and audio files can be played while downloading",
+                )
+            })?;
+        let subtitle_indexes =
+            dm_torrent::streaming::subtitle_siblings(&metadata.files, file_index);
 
         // Persist the streaming-friendly controls (played file High,
         // its subtitles at least Normal, sequential on) with the
         // same apply/rollback discipline as manual control edits, so
         // a restart keeps downloading in play order.
-        let previous: Vec<FilePriority> =
-            metadata.files.iter().map(|f| f.priority).collect();
+        let previous: Vec<FilePriority> = metadata.files.iter().map(|f| f.priority).collect();
         let mut priorities = previous.clone();
         priorities[file_index] = FilePriority::High;
         for &sub in &subtitle_indexes {
@@ -1822,9 +1928,19 @@ impl DownloadManager {
             }
         }
         if dm_core::url_scheme(&params.url) == "magnet" {
-            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "android",
+                windows
+            ))]
             return self.add_torrent(TorrentSource::Magnet(params.url.clone()), params);
-            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
+            #[cfg(not(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "android",
+                windows
+            )))]
             return Err(DmError::new(
                 "torrent_unavailable",
                 "Torrent backend unsupported on this platform",
@@ -1916,6 +2032,7 @@ impl DownloadManager {
         nd.priority = params.priority.unwrap_or(0);
         nd.connections = connections.clamp(1, 32);
         nd.speed_limit_bps = speed_limit_bps.max(0);
+        nd.private = params.private;
         let row = store.insert_download(&nd).map_err(|e| e.to_dm_error())?;
         self.when_done
             .lock()
@@ -1927,7 +2044,12 @@ impl DownloadManager {
     }
 
     /// Inject a real backend (for an isolated local swarm or embedding).
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        windows
+    ))]
     pub fn shared_with_torrent_backend(store: Store, backend: RqbitBackend) -> Arc<Self> {
         let manager = Self::shared(store);
         manager
@@ -1938,7 +2060,12 @@ impl DownloadManager {
         manager
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        windows
+    ))]
     fn torrent_network_settings(store: &Store) -> (u16, bool, Option<String>) {
         let port = store
             .get_setting("torrent_listen_port")
@@ -1962,7 +2089,12 @@ impl DownloadManager {
         (port, dht, proxy)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        windows
+    ))]
     fn torrent_backend(&self) -> Result<Arc<RqbitBackend>, DmError> {
         let (port, dht, proxy) =
             Self::torrent_network_settings(&self.store.lock().unwrap_or_else(|e| e.into_inner()));
@@ -1990,7 +2122,12 @@ impl DownloadManager {
 
     /// Resolve magnet metadata without creating a download or payload files.
     /// This contacts trackers/peers and may take up to the backend timeout.
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        windows
+    ))]
     pub fn resolve_magnet_preview(
         &self,
         magnet: &str,
@@ -2007,7 +2144,12 @@ impl DownloadManager {
 
     /// Create a real torrent job. The supplied save path is a parent folder;
     /// the backend creates a unique fresh child directory for this job.
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        windows
+    ))]
     pub fn add_torrent(
         &self,
         source: TorrentSource,
@@ -2152,6 +2294,7 @@ impl DownloadManager {
         input.filename = Some(metadata.name.clone());
         input.queue_id = params.queue_id.clone();
         input.category_id = params.category_id.clone();
+        input.private = params.private;
         let queue_id = match &input.queue_id {
             Some(id) => id.clone(),
             None => store.default_queue_id().map_err(|e| e.to_dm_error())?,
@@ -2221,7 +2364,12 @@ impl DownloadManager {
     }
 
     /// Add live stats to serialized rows without changing direct-download schema.
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        windows
+    ))]
     pub fn snapshot_downloads(&self, rows: &[DownloadRow]) -> Vec<serde_json::Value> {
         let runtime = self.torrents.lock().unwrap_or_else(|e| e.into_inner());
         rows.iter()
@@ -2249,7 +2397,12 @@ impl DownloadManager {
             })
             .collect()
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        windows
+    )))]
     pub fn snapshot_downloads(&self, rows: &[DownloadRow]) -> Vec<serde_json::Value> {
         rows.iter()
             .map(|r| {
@@ -2260,7 +2413,12 @@ impl DownloadManager {
             .collect()
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        windows
+    ))]
     fn torrent_pause(&self, store: &Store, row: &DownloadRow) -> Result<DownloadRow, DmError> {
         if row.state == DownloadState::Paused {
             return Ok(row.clone());
@@ -2287,7 +2445,12 @@ impl DownloadManager {
 
     // Caller owns the store and runtime locks. No peers are contacted before
     // explicit queue dispatch; reopening always verifies on-disk pieces.
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        windows
+    ))]
     fn ensure_torrent_open_paused(
         &self,
         store: &Store,
@@ -2332,7 +2495,12 @@ impl DownloadManager {
         Ok((backend, id))
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        windows
+    ))]
     fn torrent_resume(&self, store: &Store, row: &DownloadRow) -> Result<DownloadRow, DmError> {
         // The caller owns the store lock and serializes lifecycle changes.
         if row.state == DownloadState::Downloading
@@ -2383,7 +2551,12 @@ impl DownloadManager {
             .get_download(id)
             .map_err(|e| e.to_dm_error())?
             .ok_or_else(|| DmError::new("not_found", format!("download not found: {id}")))?;
-        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "android",
+            windows
+        ))]
         if row.source == "torrent" {
             let paused = self.torrent_pause(&store, &row)?;
             drop(store);
@@ -2525,7 +2698,12 @@ impl DownloadManager {
                 .map_err(|e| e.to_dm_error())?
                 .ok_or_else(|| DmError::new("not_found", format!("download not found: {id}")))?;
             if row.source == "torrent" {
-                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+                #[cfg(any(
+                    target_os = "linux",
+                    target_os = "macos",
+                    target_os = "android",
+                    windows
+                ))]
                 {
                     if row.state == DownloadState::Paused {
                         store
@@ -2559,7 +2737,12 @@ impl DownloadManager {
                     self.pump();
                     return self.get_row(id);
                 }
-                #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
+                #[cfg(not(any(
+                    target_os = "linux",
+                    target_os = "macos",
+                    target_os = "android",
+                    windows
+                )))]
                 return Err(DmError::new(
                     "torrent_unavailable",
                     "Torrent backend unsupported on this platform",
@@ -2614,6 +2797,59 @@ impl DownloadManager {
         self.get_row(id)
     }
 
+    /// Refresh-address: point a direct download at a fresh URL
+    /// (expired signed link), keeping downloaded segments so the
+    /// engine resumes where it left off. Failed/paused/cancelled
+    /// rows are re-queued via the normal resume path; queued rows
+    /// just swap URL. Active/completed/torrent rows are rejected —
+    /// never yank a live engine onto a new origin.
+    pub fn refresh_address(&self, id: &str, url: &str) -> Result<DownloadRow, DmError> {
+        let lower = url.to_ascii_lowercase();
+        if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+            return Err(DmError::new(
+                "unsupported_scheme",
+                "refresh address must be an http/https URL",
+            ));
+        }
+        let row = self.get_row(id)?;
+        if row.source != "direct" {
+            return Err(DmError::new(
+                "invalid",
+                "refresh address is only available for direct downloads",
+            ));
+        }
+        match row.state {
+            DownloadState::Queued
+            | DownloadState::Paused
+            | DownloadState::Failed
+            | DownloadState::Cancelled => {}
+            state => {
+                return Err(DmError::new(
+                    "invalid_transition",
+                    format!(
+                        "cannot refresh the address of a {} download",
+                        state.as_str()
+                    ),
+                ));
+            }
+        }
+        let stopped = matches!(
+            row.state,
+            DownloadState::Paused | DownloadState::Failed | DownloadState::Cancelled
+        );
+        {
+            let store = self.lock_store();
+            store.update_url(id, url).map_err(|e| e.to_dm_error())?;
+        }
+        if stopped {
+            // queue_user_retry clears the old error and pumps.
+            self.resume(id)
+        } else {
+            self.pump();
+            self.get_row(id)
+        }
+    }
+
     /// Removes a download row (and optionally its files from disk).
     pub fn remove(&self, id: &str, delete_file: bool) -> Result<(), DmError> {
         // Never retire the row or unlink paths while the engine may be
@@ -2625,7 +2861,12 @@ impl DownloadManager {
                 .map_err(|e| e.to_dm_error())?
                 .ok_or_else(|| DmError::new("not_found", format!("download not found: {id}")))?;
             if row.source == "torrent" {
-                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+                #[cfg(any(
+                    target_os = "linux",
+                    target_os = "macos",
+                    target_os = "android",
+                    windows
+                ))]
                 {
                     let mut runtime = self.torrents.lock().unwrap_or_else(|e| e.into_inner());
                     if let (Some(backend), Some(torrent_id)) =
@@ -2715,7 +2956,12 @@ impl DownloadManager {
         // Synchronize with lifecycle commands, and pause managed torrents.
         {
             let store = self.lock_store();
-            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "android",
+                windows
+            ))]
             {
                 let runtime = self.torrents.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(backend) = &runtime.backend {
@@ -2849,6 +3095,9 @@ pub struct AddParams {
     /// browser extensions for this download only (docs/05 section 4).
     /// Stored in `headers_json`; never logged.
     pub headers: Option<Vec<(String, String)>>,
+    /// Private-mode download: excluded from history and non-desktop
+    /// listings; the file is kept on completion.
+    pub private: bool,
 }
 
 /// A02/A03: a caller-supplied filename must be exactly one path
@@ -3102,7 +3351,10 @@ fn monitor_run(
                     &store_arc,
                     &running,
                     &id,
-                    Some(DmError::new("invalid_proxy", format!("invalid proxy setting: {e}"))),
+                    Some(DmError::new(
+                        "invalid_proxy",
+                        format!("invalid proxy setting: {e}"),
+                    )),
                 );
                 manager.pump();
                 return;

@@ -107,6 +107,10 @@ pub struct JobSpec {
     pub ffmpeg_location: Option<PathBuf>,
     /// Concurrent fragments (default 4, docs/06 section 6).
     pub concurrent_fragments: u32,
+    /// yt-dlp `--limit-rate` in bytes/sec; 0 = unlimited.
+    pub speed_limit_bps: u64,
+    /// Private-mode job: UI keeps it out of history; file is kept.
+    pub private: bool,
     /// Extra child environment (tests use it for fake-binary modes).
     pub env_extra: Vec<(String, String)>,
 }
@@ -138,6 +142,8 @@ impl JobSpec {
             js_runtime: None,
             ffmpeg_location: None,
             concurrent_fragments: 4,
+            speed_limit_bps: 0,
+            private: false,
             env_extra: Vec::new(),
         }
     }
@@ -199,13 +205,26 @@ impl JobSpec {
         if let Some(client) = &self.player_client {
             if !matches!(
                 client.as_str(),
-                "default" | "tv" | "web_safari" | "android_vr" | "android" | "ios" | "web"
-                    | "mweb" | "tv_embedded" | "web_embedded"
+                "default"
+                    | "tv"
+                    | "web_safari"
+                    | "android_vr"
+                    | "android"
+                    | "ios"
+                    | "web"
+                    | "mweb"
+                    | "tv_embedded"
+                    | "web_embedded"
             ) {
                 return Err(MediaError::InvalidSpec(format!(
                     "unsupported player client: {client}"
                 )));
             }
+        }
+        if self.speed_limit_bps > 1_000_000_000_000 {
+            return Err(MediaError::InvalidSpec(
+                "speed limit must be 0..=1000000000000 bytes/sec".into(),
+            ));
         }
         if !(1..=16).contains(&self.concurrent_fragments) {
             return Err(MediaError::InvalidSpec(
@@ -280,7 +299,12 @@ impl JobSpec {
     /// downgrades merge selectors; `force_player_client` always
     /// passes the YouTube player-client list (Android has no JS
     /// runtime to trigger the desktop branch).
-    fn args_for(&self, resume: bool, without_ffmpeg: bool, force_player_client: bool) -> Vec<String> {
+    fn args_for(
+        &self,
+        resume: bool,
+        without_ffmpeg: bool,
+        force_player_client: bool,
+    ) -> Vec<String> {
         let template = if validate_output_template(&self.output_template).is_ok() {
             self.output_template.as_str()
         } else {
@@ -349,6 +373,10 @@ impl JobSpec {
                 args.push(self.subtitle_langs.join(","));
             }
         }
+        if self.speed_limit_bps > 0 {
+            args.push("--limit-rate".into());
+            args.push(self.speed_limit_bps.to_string());
+        }
         if resume {
             args.push("--continue".into());
         }
@@ -357,8 +385,8 @@ impl JobSpec {
             args.push("--proxy".into());
             args.push(proxy.clone());
         }
-        let is_youtube = crate::probe::url_host(&self.url)
-            .is_some_and(|h| crate::probe::is_youtube_host(&h));
+        let is_youtube =
+            crate::probe::url_host(&self.url).is_some_and(|h| crate::probe::is_youtube_host(&h));
         if let Some(runtime) = &self.js_runtime {
             args.push("--js-runtimes".into());
             args.push(runtime.arg());
@@ -371,7 +399,9 @@ impl JobSpec {
                 args.push("ejs:github".into());
             }
         }
-        if is_youtube && (force_player_client || self.js_runtime.is_some() || self.player_client.is_some()) {
+        if is_youtube
+            && (force_player_client || self.js_runtime.is_some() || self.player_client.is_some())
+        {
             // Always on Android (no JS runtime there, audit §2), and
             // whenever the probe remembered a winning client: that
             // client goes first, then the usual fallbacks.
@@ -390,7 +420,6 @@ impl JobSpec {
         args
     }
 }
-
 
 /// Player-client list for a YouTube download: the probe-winning
 /// client first (when remembered), then the standard fallbacks,
@@ -621,6 +650,10 @@ pub struct JobSnapshot {
     /// Honest downgrade/gating caveats for this job (no-ffmpeg
     /// combined download, skipped embedding, …).
     pub warnings: Vec<String>,
+    /// Private-mode job (kept out of history by the UI).
+    pub private: bool,
+    /// Applied `--limit-rate` bytes/sec; 0 = unlimited.
+    pub speed_limit_bps: u64,
 }
 
 /// One running/paused Delegate job.
@@ -686,9 +719,7 @@ impl DelegateJob {
     /// is alive. Detached writers count against the parallel cap:
     /// pause/resume cycles must not stack unbounded Python threads.
     pub fn is_running(&self) -> bool {
-        self.child.is_some()
-            || self.android_done.is_some()
-            || self.detached_running()
+        self.child.is_some() || self.android_done.is_some() || self.detached_running()
     }
 
     /// True while a pause/cancel-detached Android writer is still
@@ -727,9 +758,14 @@ impl DelegateJob {
         #[cfg(target_os = "android")]
         {
             let _ = binary;
-            if self.android_done.is_some() { return Ok(()); }
+            if self.android_done.is_some() {
+                return Ok(());
+            }
             let _ = std::fs::create_dir_all(&self.spec.output_dir);
-            let log_path = self.spec.output_dir.join(format!(".getrix-media-{}.log", self.id));
+            let log_path = self
+                .spec
+                .output_dir
+                .join(format!(".getrix-media-{}.log", self.id));
             let _ = std::fs::remove_file(&log_path);
             let (out_tx, out_rx) = mpsc::sync_channel::<String>(OUTPUT_CHANNEL_CAP);
             let (done_tx, done_rx) = mpsc::channel::<i32>();
@@ -740,49 +776,67 @@ impl DelegateJob {
             let tail_tx = out_tx.clone();
             let tail_stop = Arc::new(AtomicBool::new(false));
             let tail_stop_thread = tail_stop.clone();
-            if let Ok(h) = std::thread::Builder::new().name("getrix-media-tail".into()).spawn(move || {
-                use std::io::{Read as _, Seek as _, SeekFrom};
-                let mut pos: u64 = 0; let mut buf = String::new();
-                loop {
-                    if tail_stop_thread.load(Ordering::SeqCst) { return; }
-                    match std::fs::File::open(&tail_path) {
-                        Ok(mut f) => {
-                            let _ = f.seek(SeekFrom::Start(pos));
-                            let mut s = String::new();
-                            if let Ok(n) = f.read_to_string(&mut s) {
-                                if n > 0 { pos += n as u64; buf.push_str(&s);
-                                    while let Some(i) = buf.find('\n') {
-                                        let line: String = buf.drain(..=i).collect();
-                                        match tail_tx.try_send(line.trim_end().to_owned()) {
-                                            Ok(()) => {}
-                                            // Full: drop the line, keep tailing.
-                                            Err(mpsc::TrySendError::Full(_)) => {}
-                                            Err(mpsc::TrySendError::Disconnected(_)) => return,
+            if let Ok(h) = std::thread::Builder::new()
+                .name("getrix-media-tail".into())
+                .spawn(move || {
+                    use std::io::{Read as _, Seek as _, SeekFrom};
+                    let mut pos: u64 = 0;
+                    let mut buf = String::new();
+                    loop {
+                        if tail_stop_thread.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        match std::fs::File::open(&tail_path) {
+                            Ok(mut f) => {
+                                let _ = f.seek(SeekFrom::Start(pos));
+                                let mut s = String::new();
+                                if let Ok(n) = f.read_to_string(&mut s) {
+                                    if n > 0 {
+                                        pos += n as u64;
+                                        buf.push_str(&s);
+                                        while let Some(i) = buf.find('\n') {
+                                            let line: String = buf.drain(..=i).collect();
+                                            match tail_tx.try_send(line.trim_end().to_owned()) {
+                                                Ok(()) => {}
+                                                // Full: drop the line, keep tailing.
+                                                Err(mpsc::TrySendError::Full(_)) => {}
+                                                Err(mpsc::TrySendError::Disconnected(_)) => return,
+                                            }
                                         }
                                     }
                                 }
                             }
+                            Err(_) => {}
                         }
-                        Err(_) => {}
+                        std::thread::sleep(Duration::from_millis(300));
                     }
-                    std::thread::sleep(Duration::from_millis(300));
-                }
-            }) { self.readers.push(h); }
+                })
+            {
+                self.readers.push(h);
+            }
             let log_str = log_path.to_string_lossy().into_owned();
             self.tail_stop = Some(tail_stop);
             let writer_alive = Arc::new(AtomicBool::new(true));
             let writer_alive_thread = writer_alive.clone();
-            std::thread::Builder::new().name("getrix-media-android".into()).spawn(move || {
-                let code = match crate::android::run_ytdlp(&args, &log_str, None) {
-                    Ok((code, output)) => {
-                        for line in output.lines() { let _ = out_tx.try_send(line.to_owned()); }
-                        code
-                    }
-                    Err(e) => { let _ = out_tx.try_send(format!("ERROR: {e:?}")); 1 }
-                };
-                writer_alive_thread.store(false, Ordering::SeqCst);
-                let _ = done_tx.send(code);
-            }).map_err(|e| MediaError::Spawn(e.to_string()))?;
+            std::thread::Builder::new()
+                .name("getrix-media-android".into())
+                .spawn(move || {
+                    let code = match crate::android::run_ytdlp(&args, &log_str, None) {
+                        Ok((code, output)) => {
+                            for line in output.lines() {
+                                let _ = out_tx.try_send(line.to_owned());
+                            }
+                            code
+                        }
+                        Err(e) => {
+                            let _ = out_tx.try_send(format!("ERROR: {e:?}"));
+                            1
+                        }
+                    };
+                    writer_alive_thread.store(false, Ordering::SeqCst);
+                    let _ = done_tx.send(code);
+                })
+                .map_err(|e| MediaError::Spawn(e.to_string()))?;
             self.writer_alive = Some(writer_alive);
             self.android_done = Some(done_rx);
             self.out_rx = Some(out_rx);
@@ -844,7 +898,9 @@ impl DelegateJob {
     /// completes the job; one that finished after cancel has its
     /// orphan output quarantined instead of appearing from nowhere.
     fn poll_detached(&mut self) {
-        let Some(rx) = &self.detached_done else { return };
+        let Some(rx) = &self.detached_done else {
+            return;
+        };
         let code = match rx.try_recv() {
             Ok(code) => Some(code),
             Err(mpsc::TryRecvError::Disconnected) => None,
@@ -866,7 +922,9 @@ impl DelegateJob {
     /// `<name>.cancelled-orphan` so it is neither silently kept as
     /// a finished download nor silently deleted.
     fn quarantine_orphan(&mut self) {
-        let Some(path) = self.final_path.take() else { return };
+        let Some(path) = self.final_path.take() else {
+            return;
+        };
         if !path.is_file() {
             return;
         }
@@ -913,8 +971,9 @@ impl DelegateJob {
                     self.android_done = None;
                     self.drain();
                     self.stop_tail();
-                    if code == 0 { self.stage = Stage::Done; }
-                    else {
+                    if code == 0 {
+                        self.stage = Stage::Done;
+                    } else {
                         let tail: Vec<String> = self.log.iter().cloned().collect();
                         let kind = classify(&tail.join("\n"));
                         self.error = Some((kind, format!("exit status: {code}")));
@@ -1045,7 +1104,9 @@ impl DelegateJob {
             // tail thread keeps running so final_path is captured
             // if the writer finishes while paused.
             self.detached_done = self.android_done.take();
-            if self.stage != Stage::Done { self.stage = Stage::Paused; }
+            if self.stage != Stage::Done {
+                self.stage = Stage::Paused;
+            }
             return;
         }
         if self.child.is_none() || self.stage.is_terminal() {
@@ -1162,6 +1223,8 @@ impl DelegateJob {
             detached_running: self.detached_running(),
             can_resume: self.stage == Stage::Paused && !self.detached_running(),
             warnings: self.spec.warnings(),
+            private: self.spec.private,
+            speed_limit_bps: self.spec.speed_limit_bps,
         }
     }
 }
@@ -1351,7 +1414,9 @@ impl MediaManager {
     }
 
     fn remember_player_client(&self, url: &str, info: &MediaInfo) {
-        let Some(client) = &info.probe_player_client else { return };
+        let Some(client) = &info.probe_player_client else {
+            return;
+        };
         let mut map = lock(&self.player_clients);
         map.retain(|_, (at, _)| at.elapsed() < PROBE_CACHE_TTL);
         if map.len() >= MAX_PROBE_CACHE_ENTRIES {
@@ -1706,6 +1771,20 @@ mod tests {
     }
 
     #[test]
+    fn args_include_limit_rate_only_when_set() {
+        let mut s = spec();
+        assert!(!s.args(false).iter().any(|a| a == "--limit-rate"));
+        s.speed_limit_bps = 123_456;
+        s.private = true;
+        let args = s.args(true);
+        let pos = args.iter().position(|a| a == "--limit-rate").unwrap();
+        assert_eq!(args[pos + 1], "123456");
+        assert!(s.validate().is_ok());
+        s.speed_limit_bps = 1_000_000_000_001;
+        assert!(s.validate().is_err());
+    }
+
+    #[test]
     fn cache_key_separates_accounts_and_proxies() {
         let base = ProbeOptions::default();
         let mut a = base.clone();
@@ -1805,7 +1884,10 @@ mod tests {
         // Winning client first, fallbacks after, even with no JS runtime.
         assert!(
             args.windows(2).any(|w| w
-                == ["--extractor-args", "youtube:player_client=tv,default,web_safari"]),
+                == [
+                    "--extractor-args",
+                    "youtube:player_client=tv,default,web_safari"
+                ]),
             "{joined}"
         );
         assert!(!s.warnings_for(true).is_empty());
@@ -1878,12 +1960,17 @@ mod tests {
         )));
         let args = s.args_for(false, true, true);
         assert!(args.windows(2).any(|w| w
-            == ["--js-runtimes", "quickjs:/data/app/com.getrix.app/lib/arm64/libqjs.so"]));
+            == [
+                "--js-runtimes",
+                "quickjs:/data/app/com.getrix.app/lib/arm64/libqjs.so"
+            ]));
         assert!(!args.iter().any(|a| a == "--remote-components"));
         // Player-client list still always present on Android shape.
-        assert!(args
-            .windows(2)
-            .any(|w| w == ["--extractor-args", "youtube:player_client=default,tv,web_safari"]));
+        assert!(args.windows(2).any(|w| w
+            == [
+                "--extractor-args",
+                "youtube:player_client=default,tv,web_safari"
+            ]));
     }
 
     #[test]
@@ -1896,10 +1983,7 @@ mod tests {
         s.subtitle_format = Some("../../x".into());
         assert!(s.validate().is_err());
         assert_eq!(youtube_player_clients(None), "default,tv,web_safari");
-        assert_eq!(
-            youtube_player_clients(Some("tv")),
-            "tv,default,web_safari"
-        );
+        assert_eq!(youtube_player_clients(Some("tv")), "tv,default,web_safari");
     }
 
     #[test]

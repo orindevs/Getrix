@@ -692,6 +692,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1",
+ "sha2",
  "subtle",
  "url",
  "windows-sys 0.61.2",

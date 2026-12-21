@@ -73,20 +73,37 @@ fn registered_manager() -> Option<Arc<DownloadManager>> {
 /// Current dashboard status for the settings row. Includes the paired
 /// device list (ids/names only, never tokens) so the desktop can show
 /// and revoke devices.
+fn host_port(authority: &str) -> (String, u16) {
+    match authority.rsplit_once(':') {
+        Some((host, port)) => (
+            host.trim_matches(['[', ']']).to_owned(),
+            port.parse().unwrap_or(DEFAULT_PORT),
+        ),
+        None => (authority.to_owned(), DEFAULT_PORT),
+    }
+}
+
 pub fn status() -> Value {
     let guard = state().lock().unwrap_or_else(|e| e.into_inner());
     match guard.as_ref() {
         Some(r) => {
             let now = Instant::now();
             let mut control = r.control.lock().unwrap_or_else(|e| e.into_inner());
+            let (host, port) = host_port(&r.authority);
             json!({
                 "enabled": true,
                 "url": r.url,
+                "host": host,
+                "port": port,
                 "pairing_open": control.pairing_open(now),
+                "pairing_expires_in_secs": control.pairing_expires_in_secs(now),
                 "devices": control.devices_json(now),
             })
         }
-        None => json!({ "enabled": false, "url": null, "pairing_open": false, "devices": [] }),
+        None => json!({
+            "enabled": false, "url": null, "host": null, "port": null,
+            "pairing_open": false, "pairing_expires_in_secs": null, "devices": []
+        }),
     }
 }
 
@@ -107,32 +124,56 @@ pub fn begin_pairing() -> Result<Value, String> {
         .unwrap_or_else(|e| e.into_inner())
         .begin_pairing(Instant::now())
         .map_err(|e| e.to_string())?;
+    let (host, port) = host_port(&r.authority);
+    let pairing_url = format!("http://{}/#p={code}", r.authority);
+    let expires_in_secs = crate::remote_control::PAIRING_TTL.as_secs();
+    let devices = r
+        .control
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .devices_json(Instant::now());
     Ok(json!({
-        "pairing_url": format!("http://{}/#p={code}", r.authority),
-        "expires_in_secs": crate::remote_control::PAIRING_TTL.as_secs(),
+        "enabled": true,
+        "url": r.url,
+        "host": host,
+        "port": port,
+        "pairing_url": pairing_url,
+        "pairing_code": code,
+        "expires_in_secs": expires_in_secs,
+        "expires_at_ms": dm_store::now_ms() + (expires_in_secs as i64) * 1000,
+        "devices": devices,
     }))
 }
 
 /// Revokes one paired device by id (desktop settings action).
 pub fn revoke_device(device_id: &str) -> Value {
     let guard = state().lock().unwrap_or_else(|e| e.into_inner());
-    let revoked = guard.as_ref().is_some_and(|r| {
-        r.control
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .revoke(device_id)
-    });
-    json!({ "revoked": revoked, "id": device_id })
+    match guard.as_ref() {
+        Some(r) => {
+            let mut control = r.control.lock().unwrap_or_else(|e| e.into_inner());
+            let revoked = control.revoke(device_id);
+            let (host, port) = host_port(&r.authority);
+            json!({
+                "revoked": revoked, "id": device_id, "enabled": true,
+                "url": r.url, "host": host, "port": port,
+                "devices": control.devices_json(Instant::now()),
+            })
+        }
+        None => json!({
+            "revoked": false, "id": device_id, "enabled": false,
+            "url": null, "host": null, "port": null, "devices": []
+        }),
+    }
 }
 
 /// Enables or disables the LAN dashboard. Returns the shareable URL when
 /// enabled. Idempotent; persists `remote_enabled` next to the listener.
 pub fn set_enabled(store: &Arc<Mutex<Store>>, enable: bool) -> Result<Option<String>, String> {
-    // The phone dashboard is a desktop feature: on mobile the phone
-    // *is* the app, and a LAN listener is pure attack surface.
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    // Opt-in only (Settings toggle + pairing code): Android can host
+    // remote control of its own downloads from another LAN device.
+    #[cfg(target_os = "ios")]
     if enable {
-        return Err("the phone dashboard is only available on desktop".into());
+        return Err("the phone dashboard is only available on desktop and Android".into());
     }
     // A30: one enable/disable transition at a time.
     static SET_LOCK: Mutex<()> = Mutex::new(());
@@ -200,11 +241,9 @@ pub fn set_enabled(store: &Arc<Mutex<Store>>, enable: bool) -> Result<Option<Str
 /// Restarts the dashboard after an app restart when the setting is on.
 /// Best effort: a moved network or busy port only logs, never blocks boot.
 pub fn autostart(manager: &Arc<DownloadManager>) {
-    // Desktop-only (see set_enabled): never auto-start on mobile,
-    // even if a synced/restored setting says it was on.
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(target_os = "ios")]
     let _ = manager;
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[cfg(not(target_os = "ios"))]
     {
         let store = manager.store().clone();
         let enabled = store
@@ -584,6 +623,7 @@ fn handle_conn(
                         torrent_start_paused: false,
                         referer: None,
                         headers: None,
+                        private: false,
                     })
                     .map(|row| json!({ "item": project_download(&row) }))
                     .map_err(|e| e.message),
@@ -681,7 +721,8 @@ fn collect_rows(store: &Arc<Mutex<Store>>) -> Vec<dm_store::DownloadRow> {
             Ok(batch) if batch.is_empty() => break,
             Ok(batch) => {
                 offset += batch.len() as i64;
-                rows.extend(batch);
+                // Private-mode downloads never cross the LAN boundary.
+                rows.extend(batch.into_iter().filter(|r| !r.private));
             }
             Err(_) => break,
         }

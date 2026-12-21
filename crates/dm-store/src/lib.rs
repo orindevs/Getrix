@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Current schema version (applied by embedded migrations on open).
-pub const SCHEMA_VERSION: u32 = 11;
+pub const SCHEMA_VERSION: u32 = 12;
 
 /// Errors returned by the store.
 #[derive(Debug, thiserror::Error)]
@@ -251,6 +251,9 @@ pub struct DownloadRow {
     pub checksum_actual: Option<String>,
     /// Source kind: direct | ytdlp | torrent | grabber.
     pub source: String,
+    /// Private-mode download: kept out of history and non-desktop
+    /// listings; the file itself is kept on completion.
+    pub private: bool,
     /// ETag validator from probe.
     pub etag: Option<String>,
     /// Last-Modified validator from probe.
@@ -306,6 +309,8 @@ pub struct NewDownload {
     pub checksum_expected: Option<String>,
     /// Source kind.
     pub source: String,
+    /// Private-mode download (see `DownloadRow::private`).
+    pub private: bool,
 }
 
 impl NewDownload {
@@ -325,6 +330,7 @@ impl NewDownload {
             speed_limit_bps: 0,
             checksum_expected: None,
             source: "direct".to_owned(),
+            private: false,
         }
     }
 }
@@ -785,6 +791,12 @@ CREATE TRIGGER trg_proxies_delete_null_sites AFTER DELETE ON proxies
 BEGIN UPDATE sites SET proxy_id = NULL WHERE proxy_id = OLD.id; END;
 ";
 
+// Private-mode flag: excluded from history / non-desktop listings.
+const MIGRATION_12: &str = "
+ALTER TABLE downloads ADD COLUMN private INTEGER NOT NULL DEFAULT 0
+  CHECK(private IN (0, 1));
+";
+
 const MIGRATIONS: &[&str] = &[
     MIGRATION_1,
     MIGRATION_2,
@@ -797,6 +809,7 @@ const MIGRATIONS: &[&str] = &[
     MIGRATION_9,
     MIGRATION_10,
     MIGRATION_11,
+    MIGRATION_12,
 ];
 
 /// Persisted weekly start window. None for queue_id means global scope.
@@ -1045,8 +1058,8 @@ impl Store {
             "INSERT INTO downloads(id, url, save_path, filename, referer, headers_json, \
              cookies_ref, state, category_id, queue_id, priority, position, \
              checksum_expected, source, connections, speed_limit_bps, auto_start, \
-             created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'queued', ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 1, ?16, ?16)",
+             created_at, updated_at, private) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'queued', ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 1, ?16, ?16, ?17)",
             params![
                 id,
                 nd.url,
@@ -1064,6 +1077,7 @@ impl Store {
                 nd.connections,
                 nd.speed_limit_bps,
                 now,
+                nd.private,
             ],
         )?;
         let row = self
@@ -1278,7 +1292,7 @@ impl Store {
              filename, size, downloaded, state, error_json, category_id, queue_id, \
              priority, position, checksum_expected, checksum_actual, source, etag, \
              last_modified, connections, speed_limit_bps, auto_start, created_at, updated_at, \
-             pause_reason, manual_start, generation, pending_stop, run_id FROM downloads WHERE id = ?1",
+             pause_reason, manual_start, generation, pending_stop, run_id, private FROM downloads WHERE id = ?1",
             params![id],
             map_download,
         );
@@ -1302,7 +1316,7 @@ impl Store {
              filename, size, downloaded, state, error_json, category_id, queue_id, \
              priority, position, checksum_expected, checksum_actual, source, etag, \
              last_modified, connections, speed_limit_bps, auto_start, created_at, updated_at, \
-             pause_reason, manual_start, generation, pending_stop, run_id FROM downloads WHERE 1=1",
+             pause_reason, manual_start, generation, pending_stop, run_id, private FROM downloads WHERE 1=1",
         );
         let mut args: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
         if let Some(state) = filter.state {
@@ -1711,8 +1725,11 @@ impl Store {
         if changed == 0 {
             return Ok(None);
         }
-        tx.execute("INSERT INTO history(url, filename, download_id, size, completed_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![row.url, filename, id, size, now_ms()])?;
+        // Private-mode downloads never enter history (file is kept).
+        if !row.private {
+            tx.execute("INSERT INTO history(url, filename, download_id, size, completed_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![row.url, filename, id, size, now_ms()])?;
+        }
         tx.commit()?;
         self.get_download(id)
     }
@@ -1792,6 +1809,44 @@ impl Store {
             params![checksum, now_ms(), id],
         )?;
         ensure_changed(changed, id)
+    }
+
+    /// Sets (or clears, with `None`) the expected checksum.
+    pub fn set_checksum_expected(&self, id: &str, checksum: Option<&str>) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE downloads SET checksum_expected = ?1, updated_at = ?2 WHERE id = ?3",
+            params![checksum, now_ms(), id],
+        )?;
+        ensure_changed(changed, id)
+    }
+
+    /// Refresh-address: point a stopped/queued download at a new URL
+    /// (e.g. a fresh signed link). Clears final_url/etag/last_modified/
+    /// error; downloaded bytes and segment rows are kept so the engine
+    /// can resume. Only queued/paused/failed/cancelled rows may move —
+    /// an active or completed row is rejected, never yanked mid-run.
+    pub fn update_url(&self, id: &str, url: &str) -> Result<DownloadRow> {
+        if url.trim().is_empty() {
+            return Err(invalid("url must not be empty"));
+        }
+        let changed = self.conn.execute(
+            "UPDATE downloads SET url = ?1, final_url = NULL, etag = NULL, \
+             last_modified = NULL, error_json = NULL, generation = generation + 1, \
+             updated_at = ?2 WHERE id = ?3 \
+             AND state IN ('queued', 'paused', 'failed', 'cancelled')",
+            params![url, now_ms(), id],
+        )?;
+        if changed == 0 {
+            return match self.get_download(id)? {
+                None => Err(StoreError::NotFound(id.to_owned())),
+                Some(row) => Err(StoreError::InvalidTransition {
+                    from: row.state.as_str().to_owned(),
+                    to: "refresh_address".to_owned(),
+                }),
+            };
+        }
+        self.get_download(id)?
+            .ok_or_else(|| StoreError::NotFound(id.to_owned()))
     }
 
     /// Sets scheduling priority (higher runs earlier).
@@ -2929,12 +2984,16 @@ impl Store {
             | "remote_enabled"
             | "torrent_dht_enabled"
             | "auto_extract"
+            | "ui_private_mode"
             | "categories_seeded" => {
                 if !matches!(value.trim(), "0" | "1" | "true" | "false") {
                     return Err(invalid(format!("setting {key} must be 0 or 1")));
                 }
             }
-            "max_parallel" | "global_speed_limit_bps" | "history_retention_days" => {
+            "max_parallel"
+            | "global_speed_limit_bps"
+            | "media_speed_limit_bps"
+            | "history_retention_days" => {
                 if parse_i64(value)? < 0 {
                     return Err(invalid(format!("setting {key} must be >= 0")));
                 }
@@ -3028,6 +3087,13 @@ impl Store {
         if size.is_some_and(|s| s < 0) {
             return Err(invalid("history size must be >= 0"));
         }
+        // Private-mode downloads never enter history.
+        if self
+            .get_download(download_id)?
+            .is_some_and(|row| row.private)
+        {
+            return Ok(());
+        }
         self.conn.execute(
             "INSERT INTO history(url, filename, download_id, size, completed_at) \
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -3054,6 +3120,7 @@ impl Store {
         let (sql, args): (String, Vec<Box<dyn rusqlite::types::ToSql>>) = if terms.is_empty() {
             (
                 "SELECT url, filename, download_id, size, completed_at FROM history \
+                 WHERE NOT EXISTS (SELECT 1 FROM downloads d WHERE d.id = history.download_id AND d.private = 1) \
                  ORDER BY completed_at DESC, rowid DESC LIMIT ?"
                     .to_owned(),
                 vec![Box::new(limit)],
@@ -3061,7 +3128,8 @@ impl Store {
         } else {
             (
                 "SELECT url, filename, download_id, size, completed_at FROM history \
-                 WHERE history MATCH ? ORDER BY completed_at DESC, rowid DESC LIMIT ?"
+                 WHERE history MATCH ? AND NOT EXISTS (SELECT 1 FROM downloads d WHERE d.id = history.download_id AND d.private = 1) \
+                 ORDER BY completed_at DESC, rowid DESC LIMIT ?"
                     .to_owned(),
                 vec![Box::new(terms.join(" ")), Box::new(limit)],
             )
@@ -3182,6 +3250,7 @@ fn map_download(r: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRow> {
         generation: r.get(28)?,
         pending_stop,
         run_id: r.get(30)?,
+        private: r.get::<_, i64>(31)? != 0,
     })
 }
 
@@ -3251,6 +3320,97 @@ mod tests {
             store.get_download(&row.id).unwrap().unwrap().state,
             DownloadState::Completed
         );
+    }
+
+    #[test]
+    fn private_flag_round_trips_and_update_url_keeps_segments() {
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+        let mut nd = NewDownload::direct("https://example.com/old.zip?sig=1", "/tmp");
+        nd.private = true;
+        let row = store.insert_download(&nd).unwrap();
+        assert!(row.private);
+        store
+            .set_meta(
+                &row.id,
+                Some("https://cdn.example.com/old.zip"),
+                Some("old.zip"),
+                Some(100),
+                Some("etag1"),
+                None,
+            )
+            .unwrap();
+        store.update_progress(&row.id, 40, Some(100)).unwrap();
+        store
+            .replace_segments(
+                &row.id,
+                &[SegmentRow {
+                    download_id: row.id.clone(),
+                    idx: 0,
+                    start: 0,
+                    end: 100,
+                    downloaded: 40,
+                }],
+            )
+            .unwrap();
+        store
+            .set_error(&row.id, Some(&DmError::new("http_403", "expired")))
+            .unwrap();
+        // Failed state is refreshable; validators/error clear,
+        // progress + segments survive.
+        store
+            .conn
+            .execute(
+                "UPDATE downloads SET state='failed' WHERE id=?1",
+                params![row.id],
+            )
+            .unwrap();
+        let updated = store
+            .update_url(&row.id, "https://example.com/old.zip?sig=2")
+            .unwrap();
+        assert_eq!(updated.url, "https://example.com/old.zip?sig=2");
+        assert!(updated.final_url.is_none() && updated.etag.is_none());
+        assert!(updated.error.is_none() && updated.private);
+        assert_eq!(updated.downloaded, 40);
+        assert_eq!(store.list_segments(&row.id).unwrap().len(), 1);
+        // Completed rows refuse refresh; missing rows are NotFound.
+        store
+            .conn
+            .execute(
+                "UPDATE downloads SET state='completed' WHERE id=?1",
+                params![row.id],
+            )
+            .unwrap();
+        assert!(store.update_url(&row.id, "https://example.com/x").is_err());
+        assert!(matches!(
+            store.update_url("missing", "https://example.com/x"),
+            Err(StoreError::NotFound(_))
+        ));
+        // Private rows never enter history.
+        store
+            .record_history(&row.id, &row.url, "old.zip", Some(100))
+            .unwrap();
+        assert!(store.search_history("old", 10).unwrap().is_empty());
+        // Checksum expectation set/clear.
+        store
+            .set_checksum_expected(&row.id, Some("sha256:abc"))
+            .unwrap();
+        assert_eq!(
+            store
+                .get_download(&row.id)
+                .unwrap()
+                .unwrap()
+                .checksum_expected
+                .as_deref(),
+            Some("sha256:abc")
+        );
+        store.set_checksum_expected(&row.id, None).unwrap();
+        assert!(store
+            .get_download(&row.id)
+            .unwrap()
+            .unwrap()
+            .checksum_expected
+            .is_none());
     }
 
     #[test]

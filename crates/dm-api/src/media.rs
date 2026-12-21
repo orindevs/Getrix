@@ -20,6 +20,13 @@ pub struct MediaDefaults {
     pub proxy: Option<String>,
     /// App-private Netscape cookies file from in-app login.
     pub cookies_file: Option<std::path::PathBuf>,
+    /// `media_speed_limit_bps` setting: yt-dlp `--limit-rate`
+    /// bytes/sec for new media jobs; 0 = unlimited. A per-request
+    /// `speed_limit_bps` field overrides it.
+    pub speed_limit_bps: u64,
+    /// `ui_private_mode` setting: default for new media jobs when
+    /// the request carries no explicit `private` field.
+    pub private_mode: bool,
 }
 #[cfg(feature = "media-ytdlp")]
 use serde_json::json;
@@ -199,7 +206,9 @@ mod inner {
     /// True when every component the background bootstrap can install
     /// has a usable managed binary (ffmpeg is Windows-only remotely).
     pub fn media_components_ready() -> bool {
-        if cfg!(target_os = "android") { return true; } // bundled Chaquopy yt-dlp
+        if cfg!(target_os = "android") {
+            return true;
+        } // bundled Chaquopy yt-dlp
         let mgr = media_manager();
         ComponentKind::all().into_iter().all(|kind| {
             (kind == ComponentKind::Ffmpeg && !cfg!(windows))
@@ -365,6 +374,15 @@ mod inner {
             }
         }
         spec.proxy = proxy_from(p, defaults);
+        spec.speed_limit_bps = p
+            .get("speed_limit_bps")
+            .and_then(Value::as_u64)
+            .filter(|n| *n <= 1_000_000_000_000)
+            .unwrap_or(defaults.speed_limit_bps);
+        spec.private = p
+            .get("private")
+            .and_then(Value::as_bool)
+            .unwrap_or(defaults.private_mode);
         spec.js_runtime = resolve_js_runtime();
         spec.ffmpeg_location = resolve_ffmpeg();
         if let Some(preset) = opt_str(p, "preset") {
@@ -398,8 +416,8 @@ mod inner {
         spec.subtitle_format = opt_str(p, "subtitle_format");
         // Probe-winning YouTube client: explicit payload wins, else
         // the client remembered from the last probe of this URL.
-        spec.player_client = opt_str(p, "player_client")
-            .or_else(|| mgr.remembered_player_client(url));
+        spec.player_client =
+            opt_str(p, "player_client").or_else(|| mgr.remembered_player_client(url));
         spec.write_subtitles = p
             .get("write_subtitles")
             .and_then(Value::as_bool)
@@ -484,6 +502,15 @@ mod inner {
         selector: &str,
         defaults: &MediaDefaults,
     ) -> Option<Result<String, DmError>> {
+        // Accelerated downloads bypass yt-dlp, so they cannot honour
+        // --limit-rate; a configured/per-request limit forces Delegate.
+        let limit = p
+            .get("speed_limit_bps")
+            .and_then(Value::as_u64)
+            .unwrap_or(defaults.speed_limit_bps);
+        if limit > 0 {
+            return None;
+        }
         let mgr = media_manager();
         let binary = mgr.components.resolve_binary(ComponentKind::YtDlp)?;
         let opts = ProbeOptions {
@@ -580,7 +607,11 @@ mod inner {
     }
 
     /// Handle one media/components command.
-    pub fn dispatch_media(cmd: &str, p: &Value, defaults: &MediaDefaults) -> Result<Value, DmError> {
+    pub fn dispatch_media(
+        cmd: &str,
+        p: &Value,
+        defaults: &MediaDefaults,
+    ) -> Result<Value, DmError> {
         let mgr = media_manager();
         // A07 (desktop surface): validate the dangerous string fields
         // even for desktop callers. Extension callers never reach
@@ -625,6 +656,19 @@ mod inner {
                     || !(lower.starts_with("http://") || lower.starts_with("https://"))
                 {
                     return Err(err("unsupported_scheme", "media url must be http/https"));
+                }
+            }
+            if let Some(v) = p.get("speed_limit_bps") {
+                if !v.is_null() && v.as_u64().is_none_or(|n| n > 1_000_000_000_000) {
+                    return Err(err(
+                        "invalid",
+                        "speed_limit_bps must be an integer in 0..=1000000000000",
+                    ));
+                }
+            }
+            if let Some(v) = p.get("private") {
+                if !v.is_null() && !v.is_boolean() {
+                    return Err(err("invalid", "private must be a boolean"));
                 }
             }
         }
@@ -713,8 +757,7 @@ mod inner {
                 // Desktop yt-dlp may still find a system ffmpeg on
                 // PATH even when resolve_ffmpeg is None; Android
                 // availability is exactly the bundled binary.
-                let ffmpeg_available =
-                    !cfg!(target_os = "android") || resolve_ffmpeg().is_some();
+                let ffmpeg_available = !cfg!(target_os = "android") || resolve_ffmpeg().is_some();
                 let mut resp = json!({
                     "probe": probe_value,
                     "preset": preset,
@@ -897,6 +940,8 @@ mod inner {
             MediaDefaults {
                 proxy: Some("socks5://127.0.0.1:1080".into()),
                 cookies_file: Some(PathBuf::from("/data/login-cookies/cookies.txt")),
+                speed_limit_bps: 0,
+                private_mode: false,
             }
         }
 
@@ -904,7 +949,10 @@ mod inner {
         fn defaults_apply_and_explicit_fields_win() {
             let d = defaults();
             let empty = json!({});
-            assert_eq!(proxy_from(&empty, &d).as_deref(), Some("socks5://127.0.0.1:1080"));
+            assert_eq!(
+                proxy_from(&empty, &d).as_deref(),
+                Some("socks5://127.0.0.1:1080")
+            );
             assert_eq!(
                 cookies_from(&empty, &d),
                 CookiesMode::File(PathBuf::from("/data/login-cookies/cookies.txt"))
@@ -913,11 +961,17 @@ mod inner {
             assert_eq!(spec.proxy.as_deref(), Some("socks5://127.0.0.1:1080"));
             assert_eq!(
                 spec.cookies.args(),
-                vec!["--cookies".to_string(), "/data/login-cookies/cookies.txt".to_string()]
+                vec![
+                    "--cookies".to_string(),
+                    "/data/login-cookies/cookies.txt".to_string()
+                ]
             );
             let explicit =
                 json!({"proxy": "http://127.0.0.1:8080", "cookies_file": "/tmp/other.txt"});
-            assert_eq!(proxy_from(&explicit, &d).as_deref(), Some("http://127.0.0.1:8080"));
+            assert_eq!(
+                proxy_from(&explicit, &d).as_deref(),
+                Some("http://127.0.0.1:8080")
+            );
             assert_eq!(
                 cookies_from(&explicit, &d),
                 CookiesMode::File(PathBuf::from("/tmp/other.txt"))
@@ -930,11 +984,7 @@ mod inner {
 }
 
 /// Handle one `media_*` / `components_*` command.
-pub fn dispatch_media(
-    cmd: &str,
-    p: &Value,
-    defaults: &MediaDefaults,
-) -> Result<Value, DmError> {
+pub fn dispatch_media(cmd: &str, p: &Value, defaults: &MediaDefaults) -> Result<Value, DmError> {
     #[cfg(feature = "media-ytdlp")]
     {
         inner::dispatch_media(cmd, p, defaults)

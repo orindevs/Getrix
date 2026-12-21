@@ -174,6 +174,8 @@ impl AcceleratedJob {
             detached_running: false,
             can_resume: g.stage == crate::delegate::Stage::Paused,
             warnings: g.spec.warnings(),
+            private: g.spec.private,
+            speed_limit_bps: g.spec.speed_limit_bps,
         }
     }
 }

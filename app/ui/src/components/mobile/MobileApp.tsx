@@ -228,6 +228,294 @@ function ProgressBar({ value, label }: { value: number | null; label: string }) 
   );
 }
 
+/** Private downloads: backend row flag (`private` on add params; the
+ *  row may also surface it as `is_private`). Read defensively until the
+ *  shared row type carries it. */
+function isPrivateRow(d: ViewDownload): boolean {
+  const r = d as unknown as { private?: unknown; is_private?: unknown };
+  return r.private === true || r.is_private === true;
+}
+function PrivateBadge() {
+  return <span className="m-badge-private">Private</span>;
+}
+async function copyText(text: string, label: string) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast.success(`${label} copied`);
+  } catch {
+    toast.error(`Could not copy the ${label.toLowerCase()}`);
+  }
+}
+
+// ── Compact vendored QR encoder (no qrcode dependency, no external
+// service — pairing URLs carry a secret code and must never leave the
+// device). Byte mode, error-correction level M, versions 1–9 (up to
+// 180 bytes: pairing/dashboard URLs are ~60–95). Returns null when the
+// text doesn't fit, so callers fall back to showing the code + URL.
+// QR-ENCODER-BEGIN
+const QR_M: { ec: number; blocks: [number, number][]; align: number[]; remainder: number }[] = [
+  { ec: 10, blocks: [[1, 16]], align: [], remainder: 0 },
+  { ec: 16, blocks: [[1, 28]], align: [6, 18], remainder: 7 },
+  { ec: 26, blocks: [[1, 44]], align: [6, 22], remainder: 7 },
+  { ec: 18, blocks: [[2, 32]], align: [6, 26], remainder: 7 },
+  { ec: 24, blocks: [[2, 43]], align: [6, 30], remainder: 7 },
+  { ec: 16, blocks: [[4, 27]], align: [6, 34], remainder: 7 },
+  { ec: 18, blocks: [[4, 31]], align: [6, 22, 38], remainder: 0 },
+  { ec: 22, blocks: [[2, 38], [2, 39]], align: [6, 24, 42], remainder: 0 },
+  { ec: 22, blocks: [[3, 36], [2, 37]], align: [6, 26, 46], remainder: 0 },
+];
+const QR_EXP = new Array<number>(512).fill(0);
+const QR_LOG = new Array<number>(256).fill(0);
+for (let i = 0, x = 1; i < 255; i += 1) {
+  QR_EXP[i] = x; QR_LOG[x] = i;
+  x <<= 1; if (x & 0x100) x ^= 0x11d;
+}
+for (let i = 255; i < 512; i += 1) QR_EXP[i] = QR_EXP[i - 255] as number;
+function qrMul(a: number, b: number): number {
+  return a && b ? (QR_EXP[(QR_LOG[a] as number) + (QR_LOG[b] as number)] as number) : 0;
+}
+function qrEcBytes(data: number[], ecLen: number): number[] {
+  // Reed–Solomon divisor for ∏(x − α^i), i = 0..ecLen−1, coefficients
+  // in descending order without the leading 1.
+  const divisor = new Array<number>(ecLen).fill(0);
+  divisor[ecLen - 1] = 1;
+  let root = 1;
+  for (let i = 0; i < ecLen; i += 1) {
+    for (let j = 0; j < divisor.length; j += 1) {
+      divisor[j] = qrMul(divisor[j] as number, root);
+      if (j + 1 < divisor.length) divisor[j] = (divisor[j] as number) ^ (divisor[j + 1] as number);
+    }
+    root = qrMul(root, 0x02);
+  }
+  const rem = new Array<number>(ecLen).fill(0);
+  for (const byte of data) {
+    const factor = byte ^ (rem.shift() as number);
+    rem.push(0);
+    divisor.forEach((coef, j) => {
+      rem[j] = (rem[j] as number) ^ qrMul(coef, factor);
+    });
+  }
+  return rem;
+}
+function qrMatrix(text: string): boolean[][] | null {
+  const bytes = [...new TextEncoder().encode(text)];
+  const version = QR_M.findIndex((v) =>
+    bytes.length + 2 <= v.blocks.reduce((n, [count, len]) => n + count * len, 0)) + 1;
+  if (version === 0) return null;
+  const spec = QR_M[version - 1] as (typeof QR_M)[number];
+  const dataCapacity = spec.blocks.reduce((n, [count, len]) => n + count * len, 0);
+  // Bitstream: byte mode (0100) + 8-bit length (versions ≤ 9) + data.
+  const bits: number[] = [];
+  const push = (value: number, len: number) => {
+    for (let i = len - 1; i >= 0; i -= 1) bits.push((value >>> i) & 1);
+  };
+  push(0b0100, 4); push(bytes.length, 8);
+  bytes.forEach((b) => push(b, 8));
+  push(0, Math.min(4, dataCapacity * 8 - bits.length));
+  while (bits.length % 8) bits.push(0);
+  const data: number[] = [];
+  for (let i = 0; i < bits.length; i += 8) {
+    data.push(bits.slice(i, i + 8).reduce((n, b) => (n << 1) | b, 0));
+  }
+  for (let pad = 0xec; data.length < dataCapacity; pad ^= 0xec ^ 0x11) data.push(pad);
+  // Split into blocks, EC per block, interleave data then EC.
+  const blocks: { data: number[]; ec: number[] }[] = [];
+  let offset = 0;
+  for (const [count, len] of spec.blocks) {
+    for (let k = 0; k < count; k += 1) {
+      const block = data.slice(offset, offset + len);
+      offset += len;
+      blocks.push({ data: block, ec: qrEcBytes(block, spec.ec) });
+    }
+  }
+  const codewords: number[] = [];
+  const maxData = Math.max(...blocks.map((b) => b.data.length));
+  for (let i = 0; i < maxData; i += 1) {
+    blocks.forEach((b) => { if (i < b.data.length) codewords.push(b.data[i] as number); });
+  }
+  for (let i = 0; i < spec.ec; i += 1) {
+    blocks.forEach((b) => codewords.push(b.ec[i] as number));
+  }
+  const stream: number[] = [];
+  codewords.forEach((cw) => { for (let i = 7; i >= 0; i -= 1) stream.push((cw >>> i) & 1); });
+  for (let i = 0; i < spec.remainder; i += 1) stream.push(0);
+
+  const size = 17 + version * 4;
+  const modules: boolean[][] = Array.from({ length: size }, () => new Array<boolean>(size).fill(false));
+  const isFunction: boolean[][] = Array.from({ length: size }, () => new Array<boolean>(size).fill(false));
+  const setFn = (x: number, y: number, dark: boolean) => {
+    if (x >= 0 && x < size && y >= 0 && y < size) {
+      (modules[y] as boolean[])[x] = dark;
+      (isFunction[y] as boolean[])[x] = true;
+    }
+  };
+  // Timing, finders (+ separators), alignment, dark module.
+  for (let i = 0; i < size; i += 1) {
+    setFn(6, i, i % 2 === 0);
+    setFn(i, 6, i % 2 === 0);
+  }
+  const finder = (cx: number, cy: number) => {
+    for (let dy = -4; dy <= 4; dy += 1) {
+      for (let dx = -4; dx <= 4; dx += 1) {
+        const dist = Math.max(Math.abs(dx), Math.abs(dy));
+        setFn(cx + dx, cy + dy, dist !== 2 && dist !== 4);
+      }
+    }
+  };
+  finder(3, 3); finder(size - 4, 3); finder(3, size - 4);
+  for (const cy of spec.align) {
+    for (const cx of spec.align) {
+      const nearFinder = (cx <= 8 && cy <= 8) || (cx >= size - 9 && cy <= 8)
+        || (cx <= 8 && cy >= size - 9);
+      if (nearFinder) continue;
+      for (let dy = -2; dy <= 2; dy += 1) {
+        for (let dx = -2; dx <= 2; dx += 1) {
+          setFn(cx + dx, cy + dy, Math.max(Math.abs(dx), Math.abs(dy)) !== 1);
+        }
+      }
+    }
+  }
+  // Reserve format-info cells (filled per mask below).
+  const formatCells: [number, number][] = [];
+  for (let i = 0; i <= 5; i += 1) formatCells.push([8, i]);
+  formatCells.push([8, 7], [8, 8], [7, 8]);
+  for (let i = 9; i <= 14; i += 1) formatCells.push([14 - i, 8]);
+  for (let i = 0; i <= 7; i += 1) formatCells.push([size - 1 - i, 8]);
+  for (let i = 8; i <= 14; i += 1) formatCells.push([8, size - 15 + i]);
+  formatCells.forEach(([x, y]) => setFn(x, y, false));
+  setFn(8, size - 8, true);
+  if (version >= 7) {
+    let rem = version;
+    for (let i = 0; i < 12; i += 1) rem = (rem << 1) ^ ((rem >>> 11) * 0x1f25);
+    const vbits = (version << 12) | rem;
+    for (let i = 0; i < 18; i += 1) {
+      const dark = ((vbits >>> i) & 1) === 1;
+      setFn(size - 11 + (i % 3), Math.floor(i / 3), dark);
+      setFn(Math.floor(i / 3), size - 11 + (i % 3), dark);
+    }
+  }
+  // Place data bits in the zigzag, skipping column 6.
+  const placed: (number | null)[][] = modules.map((row) => row.map(() => null));
+  let bitIndex = 0;
+  for (let right = size - 1; right >= 1; right -= 2) {
+    if (right === 6) right = 5;
+    for (let vert = 0; vert < size; vert += 1) {
+      for (let j = 0; j < 2; j += 1) {
+        const x = right - j;
+        const upward = ((right + 1) & 2) === 0;
+        const y = upward ? size - 1 - vert : vert;
+        if (!(isFunction[y] as boolean[])[x]) {
+          (placed[y] as (number | null)[])[x] = bitIndex < stream.length
+            ? (stream[bitIndex] as number) : 0;
+          bitIndex += 1;
+        }
+      }
+    }
+  }
+  const maskBit = (mask: number, x: number, y: number): boolean => {
+    switch (mask) {
+      case 0: return (x + y) % 2 === 0;
+      case 1: return y % 2 === 0;
+      case 2: return x % 3 === 0;
+      case 3: return (x + y) % 3 === 0;
+      case 4: return (Math.floor(y / 2) + Math.floor(x / 3)) % 2 === 0;
+      case 5: return ((x * y) % 2) + ((x * y) % 3) === 0;
+      case 6: return (((x * y) % 2) + ((x * y) % 3)) % 2 === 0;
+      default: return (((x + y) % 2) + ((x * y) % 3)) % 2 === 0;
+    }
+  };
+  // Try every mask; keep the lowest-penalty result (runs + 2×2 blocks
+  // + dark proportion — an approximation of the spec scoring, enough
+  // for a scannable code since format bits declare the mask used).
+  let best: boolean[][] | null = null;
+  let bestPenalty = Infinity;
+  for (let mask = 0; mask < 8; mask += 1) {
+    const candidate = modules.map((row) => [...row]);
+    for (let y = 0; y < size; y += 1) {
+      for (let x = 0; x < size; x += 1) {
+        const bit = (placed[y] as (number | null)[])[x];
+        if (bit !== null) {
+          (candidate[y] as boolean[])[x] = (bit === 1) !== maskBit(mask, x, y);
+        }
+      }
+    }
+    // Format info: EC level M = 00, BCH(15,5), XOR mask 0x5412.
+    const formatData = mask;
+    let frem = formatData;
+    for (let i = 0; i < 10; i += 1) frem = (frem << 1) ^ ((frem >>> 9) * 0x537);
+    const fbits = ((formatData << 10) | frem) ^ 0x5412;
+    const fbit = (i: number) => ((fbits >>> i) & 1) === 1;
+    for (let i = 0; i <= 5; i += 1) (candidate[i] as boolean[])[8] = fbit(i);
+    (candidate[7] as boolean[])[8] = fbit(6);
+    (candidate[8] as boolean[])[8] = fbit(7);
+    (candidate[8] as boolean[])[7] = fbit(8);
+    for (let i = 9; i <= 14; i += 1) (candidate[8] as boolean[])[14 - i] = fbit(i);
+    for (let i = 0; i <= 7; i += 1) (candidate[8] as boolean[])[size - 1 - i] = fbit(i);
+    for (let i = 8; i <= 14; i += 1) (candidate[size - 15 + i] as boolean[])[8] = fbit(i);
+    (candidate[size - 8] as boolean[])[8] = true;
+    let penalty = 0;
+    let dark = 0;
+    for (let y = 0; y < size; y += 1) {
+      let runX = 1; let runY = 1;
+      for (let x = 0; x < size; x += 1) {
+        const cell = (candidate[y] as boolean[])[x] as boolean;
+        if (cell) dark += 1;
+        if (x > 0) {
+          if (cell === (candidate[y] as boolean[])[x - 1]) {
+            runX += 1;
+            if (runX === 5) penalty += 3; else if (runX > 5) penalty += 1;
+          } else runX = 1;
+        }
+        if (y > 0) {
+          if (cell === (candidate[y - 1] as boolean[])[x]) {
+            runY += 1;
+            if (runY === 5) penalty += 3; else if (runY > 5) penalty += 1;
+          } else runY = 1;
+        }
+        if (x > 0 && y > 0
+          && cell === (candidate[y] as boolean[])[x - 1]
+          && cell === (candidate[y - 1] as boolean[])[x]
+          && cell === (candidate[y - 1] as boolean[])[x - 1]) penalty += 3;
+      }
+    }
+    penalty += Math.abs(Math.floor((dark * 100) / (size * size)) - 50) * 2;
+    if (penalty < bestPenalty) { bestPenalty = penalty; best = candidate; }
+  }
+  return best;
+}
+// QR-ENCODER-END
+
+/** QR rendered locally on canvas (white quiet zone kept in both
+ *  themes — scanners need the contrast). Null matrix → renders
+ *  nothing; the caller shows the code/URL as text instead. */
+function QrCode({ value, label }: { value: string; label: string }) {
+  const ref = useRef<HTMLCanvasElement | null>(null);
+  const matrix = useMemo(() => qrMatrix(value), [value]);
+  useEffect(() => {
+    const canvas = ref.current;
+    if (!canvas || !matrix) return;
+    const quiet = 4;
+    const scale = 8;
+    const dim = (matrix.length + quiet * 2) * scale;
+    canvas.width = dim;
+    canvas.height = dim;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, dim, dim);
+    ctx.fillStyle = "#111111";
+    matrix.forEach((row, y) => row.forEach((dark, x) => {
+      if (dark) ctx.fillRect((x + quiet) * scale, (y + quiet) * scale, scale, scale);
+    }));
+  }, [matrix]);
+  if (!matrix) return null;
+  return (
+    <div className="m-qr-wrap">
+      <canvas ref={ref} className="m-qr" role="img" aria-label={label} />
+    </div>
+  );
+}
+
 /** Card with swipe-to-reveal actions (left: remove, right: pause/resume)
  *  and long-press / tap for the detail sheet. Buttons stay reachable
  *  without gestures for accessibility. */
@@ -316,6 +604,7 @@ function DownloadCard({ d, index = 0, onOpen, showThumbs = true }: { d: ViewDown
           <div className="m-card-main">
             <p className="m-card-name">{d.name}</p>
             <p className="m-card-sub">
+              {isPrivateRow(d) ? "Private · " : ""}
               {d.source === "torrent" ? "Torrent · " : d.source === "media" ? "Media · " : ""}
               {STATE_LABEL[d.state] ?? d.state}
               {d.torrent ? ` · ${d.torrent.peers} peers` : hostOf(d.final_url ?? d.url) ? ` · ${hostOf(d.final_url ?? d.url)}` : ""}
@@ -364,6 +653,26 @@ function DetailSheet({ id, onClose }: { id: string; onClose: () => void }) {
   const setSelected = useStore((s) => s.setSelected);
   const [tfiles, setTfiles] = useState<{index:number;path:string[];length:number;downloaded:number;priority:string}[]>([]);
   const [tfilesLoading, setTfilesLoading] = useState(false);
+  // Refresh-address (expired direct links), checksum verify, and the
+  // torrent peers/trackers lists — all loaded on open, honest errors.
+  const [refreshUrl, setRefreshUrl] = useState("");
+  const [refreshBusy, setRefreshBusy] = useState(false);
+  const [refreshError, setRefreshError] = useState("");
+  const [checksumExpected, setChecksumExpected] = useState<string | null>(null);
+  const [checksumBusy, setChecksumBusy] = useState(false);
+  const [checksumError, setChecksumError] = useState("");
+  const [checksumResult, setChecksumResult] = useState<{
+    algorithm: string; actual: string; expected: string | null; match: boolean | null;
+  } | null>(null);
+  type PeerRow = { address: string; client: string | null; pieces_have: number | null;
+    pieces_total: number; down_speed: number | null; up_speed: number | null };
+  type TrackerRow = { url: string; tier: number; enabled: boolean; status: string | null;
+    seeders: number | null; leechers: number | null; last_announce_unix: number | null };
+  const [peers, setPeers] = useState<PeerRow[] | null>(null);
+  const [trackers, setTrackers] = useState<TrackerRow[] | null>(null);
+  const [peersError, setPeersError] = useState("");
+  const [trackersError, setTrackersError] = useState("");
+  const [swarmTick, setSwarmTick] = useState(0);
   useEffect(() => { setSelected(id); }, [id, setSelected]);
   useEffect(() => {
     if (!d?.torrent || !isTauriRuntime()) return;
@@ -375,21 +684,34 @@ function DetailSheet({ id, onClose }: { id: string; onClose: () => void }) {
     return ()=>{live=false;};
   },[id, d?.torrent?.state]);
 
-  // Seeds are only reported per-tracker by the backend; show the highest
-  // tracker-reported count, labelled as such. No tracker data → "—".
+  // Peers + trackers load when the sheet opens (and on Refresh).
+  // Seeds are only reported per-tracker by the backend; the summary
+  // row shows the highest tracker-reported count, labelled as such.
+  const isTorrent = Boolean(d?.torrent);
   useEffect(() => {
-    if (!d?.torrent || !isTauriRuntime()) return;
+    if (!isTorrent) return;
+    if (!isTauriRuntime()) {
+      setPeersError("Peer list is unavailable in this build.");
+      setTrackersError("Tracker list is unavailable in this build.");
+      return;
+    }
     let live = true;
-    getTransport()
-      .command<{ seeders: number | null }[]>("torrent_trackers", { id })
+    setPeersError(""); setTrackersError("");
+    getTransport().command<PeerRow[]>("torrent_peers", { id })
+      .then((rows) => { if (live) setPeers(Array.isArray(rows) ? rows : []); })
+      .catch((e: unknown) => { if (live) { setPeers([]); setPeersError(errText(e)); } });
+    getTransport().command<TrackerRow[]>("torrent_trackers", { id })
       .then((rows) => {
         if (!live || !Array.isArray(rows)) return;
+        setTrackers(rows);
         const counts = rows.map((r) => r.seeders).filter((n): n is number => n !== null);
         setSeeds(counts.length ? Math.max(...counts) : null);
       })
-      .catch(() => { if (live) setSeeds(null); });
+      .catch((e: unknown) => {
+        if (live) { setTrackers([]); setTrackersError(errText(e)); setSeeds(null); }
+      });
     return () => { live = false; };
-  }, [id, d?.torrent]);
+  }, [id, isTorrent, swarmTick]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (!d) {
     return (
@@ -426,7 +748,7 @@ function DetailSheet({ id, onClose }: { id: string; onClose: () => void }) {
   }
   return (
     <Sheet title="Details" onClose={onClose}>
-      <p className="m-detail-name">{d.name}</p>
+      <p className="m-detail-name">{d.name} {isPrivateRow(d) && <PrivateBadge />}</p>
       {d.state !== "completed" && <ProgressBar value={d.progress} label={`Progress: ${d.name}`} />}
       <dl className="m-detail-rows">
         {rows.map(([k, v]) => (
@@ -459,6 +781,151 @@ function DetailSheet({ id, onClose }: { id: string; onClose: () => void }) {
               </select></div>
           ))}
         </div>
+      )}
+      {(d.state === "failed" || d.state === "paused") && d.source !== "torrent" && d.source !== "media" && (
+        <div className="m-detail-section">
+          <p className="m-setting-label">Refresh address</p>
+          <p className="m-note">
+            Link expired? Paste a fresh address for the same file — the
+            part already downloaded is kept and Resume continues from it.
+          </p>
+          <label className="m-field">
+            <span>New link</span>
+            <span className="m-input-row">
+              <input value={refreshUrl} inputMode="url" autoCapitalize="off" autoCorrect="off"
+                placeholder={hostOf(d.final_url ?? d.url) || "https://…"}
+                aria-label="New download link"
+                onChange={(e) => { setRefreshUrl(e.target.value); setRefreshError(""); }} />
+              <button type="button" className="m-btn m-btn-small"
+                onClick={() => void pasteFromClipboard().then((t) => { if (t) setRefreshUrl(t); })}>
+                Paste
+              </button>
+            </span>
+          </label>
+          {refreshError && <p className="m-error" role="alert">{refreshError}</p>}
+          <button type="button" className="m-btn m-btn-block"
+            disabled={refreshBusy || !/^https?:\/\//i.test(refreshUrl.trim())}
+            onClick={() => {
+              setRefreshBusy(true); setRefreshError("");
+              void getTransport().command("download_refresh_address",
+                { id: d.id, url: refreshUrl.trim() })
+                .then(() => {
+                  toast.success("Address refreshed — tap Resume to continue");
+                  setRefreshUrl("");
+                })
+                .catch((e: unknown) => setRefreshError(errText(e)))
+                .finally(() => setRefreshBusy(false));
+            }}>
+            {refreshBusy ? "Refreshing…" : "Refresh address"}
+          </button>
+        </div>
+      )}
+      {d.source !== "torrent" && (d.state === "completed" || d.state === "paused" || d.state === "failed") && d.downloaded > 0 && (
+        <div className="m-detail-section">
+          <p className="m-setting-label">Checksum</p>
+          <p className="m-note">
+            Hash the file on this device and compare it with the
+            publisher's checksum, if you have one.
+          </p>
+          <label className="m-field">
+            <span>Expected checksum (optional)</span>
+            <span className="m-input-row">
+              <input value={checksumExpected ?? d.checksum_expected ?? ""}
+                autoCapitalize="off" autoCorrect="off" spellCheck={false}
+                placeholder="Paste the expected hash"
+                aria-label="Expected checksum"
+                onChange={(e) => { setChecksumExpected(e.target.value); setChecksumError(""); }} />
+            </span>
+          </label>
+          {checksumError && <p className="m-error" role="alert">{checksumError}</p>}
+          <button type="button" className="m-btn m-btn-block" disabled={checksumBusy}
+            onClick={() => {
+              const expected = (checksumExpected ?? d.checksum_expected ?? "").trim();
+              setChecksumBusy(true); setChecksumError(""); setChecksumResult(null);
+              void getTransport().command<{
+                algorithm: string; actual: string;
+                expected: string | null; match: boolean | null;
+              }>("checksum_verify", { id: d.id, ...(expected ? { expected } : {}) })
+                .then((res) => setChecksumResult(res))
+                .catch((e: unknown) => setChecksumError(errText(e)))
+                .finally(() => setChecksumBusy(false));
+            }}>
+            {checksumBusy ? "Verifying…" : "Verify checksum"}
+          </button>
+          {checksumResult && (
+            <div role="status">
+              <p className={checksumResult.match === true ? "m-match-ok"
+                : checksumResult.match === false ? "m-match-bad" : "m-note"}>
+                {checksumResult.match === true
+                  ? `✓ ${checksumResult.algorithm} matches the expected checksum`
+                  : checksumResult.match === false
+                    ? `✗ ${checksumResult.algorithm} does not match — the file differs from the expected checksum`
+                    : `${checksumResult.algorithm} computed`}
+              </p>
+              <p className="m-hash mono">{checksumResult.actual}</p>
+              <button type="button" className="m-btn m-btn-small"
+                onClick={() => void copyText(checksumResult.actual, "Checksum")}>
+                <CopyIcon width={14} height={14} /> Copy hash
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+      {d.torrent && (
+        <>
+          <div className="m-detail-section" aria-label="Torrent peers">
+            <div className="m-section-head">
+              <p className="m-setting-label">Peers{peers ? ` (${peers.length})` : ""}</p>
+              <button type="button" className="m-btn m-btn-small"
+                onClick={() => { setPeers(null); setTrackers(null); setSwarmTick((n) => n + 1); }}>
+                Refresh
+              </button>
+            </div>
+            {peers === null && <FileListSkeleton label="Loading peers" />}
+            {peersError && <p className="m-error" role="alert">{peersError}</p>}
+            {peers !== null && peers.length === 0 && !peersError && (
+              <p className="m-note">No peers connected right now.</p>
+            )}
+            {(peers ?? []).slice(0, 50).map((p, i) => (
+              <div key={`${p.address}-${i}`} className="m-peer-row">
+                <span className="m-file-name mono">{p.address}</span>
+                <span className="m-note">
+                  {[p.client,
+                    p.pieces_have !== null && p.pieces_total > 0
+                      ? `${Math.round((p.pieces_have / p.pieces_total) * 100)}%` : null,
+                    p.down_speed ? `↓ ${formatSpeed(p.down_speed)}` : null,
+                    p.up_speed ? `↑ ${formatSpeed(p.up_speed)}` : null,
+                  ].filter(Boolean).join(" · ")}
+                </span>
+              </div>
+            ))}
+            {peers !== null && peers.length > 50 && (
+              <p className="m-note">Showing 50 of {peers.length} peers.</p>
+            )}
+          </div>
+          <div className="m-detail-section" aria-label="Torrent trackers">
+            <p className="m-setting-label">Trackers{trackers ? ` (${trackers.length})` : ""}</p>
+            {trackers === null && <FileListSkeleton label="Loading trackers" />}
+            {trackersError && <p className="m-error" role="alert">{trackersError}</p>}
+            {trackers !== null && trackers.length === 0 && !trackersError && (
+              <p className="m-note">No trackers — peers come from DHT / peer exchange.</p>
+            )}
+            {(trackers ?? []).slice(0, 50).map((t, i) => (
+              <div key={`${t.url}-${i}`} className="m-peer-row">
+                <span className="m-file-name">{hostOf(t.url) || t.url}</span>
+                <span className="m-note">
+                  {[t.enabled ? null : "disabled", t.status,
+                    t.seeders !== null ? `${t.seeders} seeds` : null,
+                    t.leechers !== null ? `${t.leechers} leeches` : null,
+                  ].filter(Boolean).join(" · ") || "—"}
+                </span>
+              </div>
+            ))}
+            {trackers !== null && trackers.length > 50 && (
+              <p className="m-note">Showing 50 of {trackers.length} trackers.</p>
+            )}
+          </div>
+        </>
       )}
       <div className="m-org-times">
         <label className="m-field">
@@ -576,7 +1043,7 @@ function saveThumb(url: string, thumb: string | null) {
   if (!thumb) return;
   try { const m = JSON.parse(localStorage.getItem("getrix-thumbs") ?? "{}"); m[url] = thumb; localStorage.setItem("getrix-thumbs", JSON.stringify(m)); } catch { /* ignore */ }
 }
-function MediaForm({ initialUrl, onDone, embedded = false, quick = QUICK_DEFAULTS, source = "manual" }: { initialUrl: string; onDone: () => void; embedded?: boolean; quick?: QuickSettings; source?: AddSource }) {
+function MediaForm({ initialUrl, onDone, embedded = false, quick = QUICK_DEFAULTS, source = "manual", privateMode = false }: { initialUrl: string; onDone: () => void; embedded?: boolean; quick?: QuickSettings; source?: AddSource; privateMode?: boolean }) {
   const refreshMediaJobs = useStore((s) => s.refreshMediaJobs);
   const [url, setUrl] = useState(initialUrl);
   const [preset, setPreset] = useState<string>(quick.defaultQuality);
@@ -672,7 +1139,7 @@ function MediaForm({ initialUrl, onDone, embedded = false, quick = QUICK_DEFAULT
       await getTransport().command("media_download", {
         ...payload,
         embed_thumbnail: embedThumb, split_chapters: splitChapters, sponsorblock: sponsorBlock, output_template: nameTemplate,
-        ...subtitlePayload(), mode: "delegate",
+        ...subtitlePayload(), mode: "delegate", private: privateMode,
       });
       toast.success("Media download added");
       void refreshMediaJobs();
@@ -697,7 +1164,7 @@ function MediaForm({ initialUrl, onDone, embedded = false, quick = QUICK_DEFAULT
           url: entryUrl, preset,
           ...(preset === "1080p" || preset === "720p" ? { merge_output_format: "mp4" } : {}),
           embed_thumbnail: embedThumb, split_chapters: splitChapters, sponsorblock: sponsorBlock, output_template: nameTemplate,
-          ...subtitlePayload(), mode: "delegate",
+          ...subtitlePayload(), mode: "delegate", private: privateMode,
         });
         added += 1;
       } catch (e) { failures.push(errText(e)); }
@@ -1131,6 +1598,129 @@ function DirectPreview({ urls, autoProbe = true }: { urls: string[]; autoProbe?:
   );
 }
 
+type GrabItem = { url: string; kind: string; ext: string | null; name: string };
+
+/** Site grabber for page links: fetch the page's downloadable links
+ *  (site_grab), pick with checkboxes, add the selection in one batch.
+ *  Keyed by URL in the Add sheet so a new link resets the list. */
+function SiteGrabPanel({ url, assignParams, onDone }: {
+  url: string; assignParams: Record<string, unknown>; onDone: () => void;
+}) {
+  const addBatch = useStore((s) => s.addBatch);
+  const [open, setOpen] = useState(false);
+  const [items, setItems] = useState<GrabItem[] | null>(null);
+  const [selected, setSelected] = useState<boolean[]>([]);
+  const [busy, setBusy] = useState<"grab" | "add" | null>(null);
+  const [error, setError] = useState("");
+  const selectedItems = (items ?? []).filter((_, i) => selected[i]);
+
+  const grab = async () => {
+    if (busy) return;
+    setOpen(true); setBusy("grab"); setError(""); setItems(null);
+    try {
+      const res = await getTransport().command<{ items: GrabItem[]; count: number }>(
+        "site_grab", { url });
+      const list = Array.isArray(res?.items) ? res.items : [];
+      setItems(list);
+      setSelected(list.map(() => true));
+      if (list.length === 0) setError("No downloadable links were found on this page.");
+    } catch (e) {
+      setItems([]);
+      setError(errText(e));
+    } finally { setBusy(null); }
+  };
+  const addSelected = async () => {
+    if (busy || selectedItems.length === 0) return;
+    const urls = selectedItems.map((item) => item.url);
+    if (urls.some((u) => playBlocksUrl(u))) { setError(PLAY_YOUTUBE_MESSAGE); return; }
+    setBusy("add"); setError("");
+    try {
+      const result = await addBatch(urls, assignParams);
+      toast.success(`${result.added.length} of ${urls.length} downloads added`);
+      if (result.failed.length > 0) {
+        setError(`${result.failed.length} link(s) could not be added: ${result.failed[0]?.message ?? "unknown error"}`);
+        return;
+      }
+      onDone();
+    } catch (e) {
+      setError(errText(e));
+    } finally { setBusy(null); }
+  };
+
+  return (
+    <div className="m-detail-section m-grab">
+      <div className="m-setting-row">
+        <div>
+          <p>Site grabber</p>
+          <p className="m-note">List every downloadable link on this page and add the ones you pick.</p>
+        </div>
+        <button type="button" className={open ? "m-switch m-switch-on" : "m-switch"}
+          role="switch" aria-checked={open} aria-label="Site grabber"
+          onClick={() => { if (open) setOpen(false); else void grab(); }}>
+          <span />
+        </button>
+      </div>
+      {open && (
+        <>
+          {busy === "grab" && <FileListSkeleton label="Grabbing links from the page" />}
+          {error && <p className="m-error" role="alert">{error}</p>}
+          {items !== null && items.length > 0 && (
+            <>
+              <p className="m-label">
+                {selectedItems.length} of {items.length} selected
+              </p>
+              <div className="m-btn-row">
+                <button type="button" className="m-btn m-btn-small"
+                  onClick={() => setSelected(items.map(() => true))}>Select all</button>
+                <button type="button" className="m-btn m-btn-small"
+                  onClick={() => setSelected(items.map(() => false))}>Select none</button>
+                <button type="button" className="m-btn m-btn-small" disabled={busy !== null}
+                  onClick={() => void grab()}>Grab again</button>
+              </div>
+              <div className="m-grab-list">
+                {items.slice(0, 200).map((item, i) => (
+                  <label key={`${item.url}-${i}`} className="m-file-row">
+                    <input type="checkbox" disabled={busy !== null}
+                      checked={Boolean(selected[i])}
+                      onChange={(e) => setSelected((sel) =>
+                        sel.map((v, j) => (j === i ? e.target.checked : v)))} />
+                    <span className="m-file-name">{item.name || item.url}</span>
+                    <span className="m-grab-kind mono">
+                      {[item.kind, item.ext ? `.${item.ext.replace(/^\./, "")}` : null]
+                        .filter(Boolean).join(" · ")}
+                    </span>
+                  </label>
+                ))}
+              </div>
+              {items.length > 200 && (
+                <p className="m-note">
+                  Showing the first 200 of {items.length} links; Select all/none still applies to every link.
+                </p>
+              )}
+              <button type="button" className="m-btn m-btn-primary m-btn-block"
+                disabled={busy !== null || selectedItems.length === 0}
+                onClick={() => void addSelected()}>
+                {busy === "add" ? "Starting…"
+                  : `Add ${selectedItems.length} selected download${selectedItems.length === 1 ? "" : "s"}`}
+              </button>
+            </>
+          )}
+          {items !== null && items.length === 0 && busy === null && (
+            <button type="button" className="m-btn" onClick={() => void grab()}>
+              Grab links again
+            </button>
+          )}
+        </>
+      )}
+      {!open && (
+        <button type="button" className="m-btn m-btn-block" onClick={() => void grab()}>
+          Grab links from this page
+        </button>
+      )}
+    </div>
+  );
+}
+
 /** The one smart Add sheet (center + and share quick-download alike):
  *  paste anything — magnet, .torrent, YouTube/yt-dlp page, https file —
  *  and the right options appear automatically. */
@@ -1150,9 +1740,24 @@ function AddSheet({ initialUrl, initialFile, onClose, quick = QUICK_DEFAULTS, so
   const categories = useStore((s) => s.categories);
   const [queueId, setQueueId] = useState("__default__");
   const [categoryId, setCategoryId] = useState("__auto__");
+  // Private toggle: defaults from the ui_private_mode setting
+  // (Settings → Privacy), changeable per download here.
+  const [privateMode, setPrivateMode] = useState(false);
+  const privateTouched = useRef(false);
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let live = true;
+    getTransport().getUiSettings()
+      .then((ui) => {
+        if (live && !privateTouched.current) setPrivateMode(ui["ui_private_mode"] === "1");
+      })
+      .catch(() => { /* default stays off; the toggle still works */ });
+    return () => { live = false; };
+  }, []);
   const assignParams: Record<string, unknown> = {
     ...(queueId === "__default__" ? {} : { queue_id: queueId }),
     ...(categoryId === "__auto__" ? {} : { category_id: categoryId }),
+    private: privateMode,
   };
 
   // Let the link settle before probing/inspecting, so typing or a
@@ -1169,6 +1774,17 @@ function AddSheet({ initialUrl, initialFile, onClose, quick = QUICK_DEFAULTS, so
     () => (kind === "direct" ? expandPatterns(settled) : { urls: [] as string[], error: null }),
     [kind, settled],
   );
+  // A single http(s) page link (not a direct file / magnet / .torrent)
+  // can also be site-grabbed for its downloadable links.
+  const pageUrl = (() => {
+    const t = settled.trim();
+    if (file || !/^https?:\/\//i.test(t) || /\s/.test(t)) return null;
+    if (/\.torrent($|[?#])/i.test(t)) return null;
+    try {
+      if (DIRECT_EXT.test(new URL(t).pathname)) return null;
+    } catch { return null; }
+    return t;
+  })();
   const done = () => {
     if (quick.closeAfterStart || source === "manual" && !initialUrl) { closeAdd(); onClose(); }
     else toast.success("Added — sheet stays open (Quick download setting)");
@@ -1267,7 +1883,7 @@ function AddSheet({ initialUrl, initialFile, onClose, quick = QUICK_DEFAULTS, so
 
       {kind === "media" && (
         <>
-          <MediaForm key={settled} initialUrl={settled} embedded onDone={done} quick={quick} source={source} />
+          <MediaForm key={settled} initialUrl={settled} embedded onDone={done} quick={quick} source={source} privateMode={privateMode} />
           <button type="button" className="m-btn m-btn-block"
             onClick={() => setOverride("direct")}>
             Not a video? Download as a direct file
@@ -1301,6 +1917,22 @@ function AddSheet({ initialUrl, initialFile, onClose, quick = QUICK_DEFAULTS, so
         </div>
       )}
 
+      {pageUrl && kind !== "torrent" && (
+        <SiteGrabPanel key={pageUrl} url={pageUrl} assignParams={assignParams} onDone={done} />
+      )}
+      {kind && (
+        <div className="m-setting-row">
+          <div>
+            <p>Private download {privateMode && <PrivateBadge />}</p>
+            <p className="m-note">Marked private on this device. Default comes from Settings → Privacy.</p>
+          </div>
+          <button type="button" className={privateMode ? "m-switch m-switch-on" : "m-switch"}
+            role="switch" aria-checked={privateMode} aria-label="Private download"
+            onClick={() => { privateTouched.current = true; setPrivateMode((v) => !v); }}>
+            <span />
+          </button>
+        </div>
+      )}
       {kind && <SaveLocationRow />}
       {(kind === "direct" || kind === "torrent") && (
         <div className="m-org-times">
@@ -1760,6 +2392,252 @@ const ACCENT_PRESETS = [
   { id: "teal", label: "Teal", swatch: "oklch(70% 0.12 190)", swatchLight: "oklch(48% 0.13 190)" },
 ] as const;
 
+type RemoteDevice = {
+  id: string; name: string; expires_in_secs: number; last_seen_secs_ago: number;
+};
+type RemoteStatus = {
+  enabled: boolean; url: string | null; pairing_open: boolean; devices: RemoteDevice[];
+};
+function agoLabel(secs: number): string {
+  if (secs < 60) return "just now";
+  if (secs < 3600) return `${Math.floor(secs / 60)} min ago`;
+  if (secs < 86_400) return `${Math.floor(secs / 3600)} h ago`;
+  return `${Math.floor(secs / 86_400)} d ago`;
+}
+function untilLabel(secs: number): string {
+  if (secs < 3600) return `${Math.max(1, Math.floor(secs / 60))} min`;
+  if (secs < 86_400) return `${Math.floor(secs / 3600)} h`;
+  return `${Math.floor(secs / 86_400)} d`;
+}
+
+/** Remote control (LAN dashboard + paired devices). Payloads mirror
+ *  crates/dm-api/src/remote_listener.rs: remote_status →
+ *  {enabled,url,pairing_open,devices[{id,name,expires_in_secs,
+ *  last_seen_secs_ago}]}, remote_pair_begin → {pairing_url,
+ *  expires_in_secs} (code rides in the #p= fragment), remote_revoke
+ *  {device_id}. QR codes render locally — the pairing code is a
+ *  secret and never goes to an external QR service. */
+function RemoteControlPanel() {
+  const askConfirm = useStore((s) => s.askConfirm);
+  const [status, setStatus] = useState<RemoteStatus | null>(null);
+  const [loadError, setLoadError] = useState("");
+  const [busy, setBusy] = useState<"toggle" | "pair" | "revoke" | null>(null);
+  const [pairing, setPairing] = useState<{ url: string; code: string; expiresAt: number } | null>(null);
+  const [now, setNow] = useState(() => Date.now());
+
+  const refresh = useCallback(async () => {
+    try {
+      const res = await getTransport().command<RemoteStatus>("remote_status", {});
+      setStatus({
+        enabled: Boolean(res?.enabled),
+        url: res?.url ?? null,
+        pairing_open: Boolean(res?.pairing_open),
+        devices: Array.isArray(res?.devices) ? res.devices : [],
+      });
+      setLoadError("");
+    } catch (e) {
+      setLoadError(errText(e));
+    }
+  }, []);
+  useEffect(() => { void refresh(); }, [refresh]);
+  // While on (or pairing), keep devices/pairing state fresh; tick the
+  // pairing countdown every second.
+  useEffect(() => {
+    if (!status?.enabled && !pairing) return;
+    const poll = window.setInterval(() => void refresh(), 5000);
+    const tick = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => { window.clearInterval(poll); window.clearInterval(tick); };
+  }, [status?.enabled, pairing, refresh]);
+
+  const toggle = async (on: boolean) => {
+    if (busy) return;
+    setBusy("toggle");
+    try {
+      await getTransport().command("remote_set", { enabled: on });
+      if (!on) setPairing(null);
+      await refresh();
+      toast.success(on ? "Remote control is on" : "Remote control is off");
+    } catch (e) {
+      toast.error(errText(e));
+      await refresh();
+    } finally { setBusy(null); }
+  };
+  const pair = async () => {
+    if (busy) return;
+    setBusy("pair");
+    try {
+      const res = await getTransport().command<{ pairing_url: string; expires_in_secs: number }>(
+        "remote_pair_begin", {});
+      const code = res.pairing_url.split("#p=")[1] ?? "";
+      setPairing({
+        url: res.pairing_url,
+        code,
+        expiresAt: Date.now() + (res.expires_in_secs ?? 600) * 1000,
+      });
+      setNow(Date.now());
+      await refresh();
+    } catch (e) {
+      toast.error(errText(e));
+    } finally { setBusy(null); }
+  };
+  const revoke = (device: RemoteDevice | null) => {
+    askConfirm({
+      title: device ? `Revoke ${device.name}?` : "Revoke all devices?",
+      body: device
+        ? "This device will no longer be able to see or control downloads. It can pair again with a fresh code."
+        : "Every paired device loses access immediately. They can pair again with a fresh code.",
+      confirmLabel: "Revoke",
+      danger: true,
+      onConfirm: () => {
+        setBusy("revoke");
+        void getTransport().command("remote_revoke",
+          device ? { id: device.id } : { id: "" })
+          .then(async () => {
+            toast.success(device ? `${device.name} revoked` : "All devices revoked");
+            await refresh();
+          })
+          .catch((e: unknown) => toast.error(errText(e)))
+          .finally(() => setBusy(null));
+      },
+    });
+  };
+  const pairingSecsLeft = pairing
+    ? Math.max(0, Math.round((pairing.expiresAt - now) / 1000)) : 0;
+  const pairingLive = Boolean(pairing && pairingSecsLeft > 0 && status?.pairing_open !== false);
+
+  return (
+    <section className="m-panel" data-category="network">
+      <h2 className="m-panel-title">Remote control</h2>
+      <p className="m-note">
+        Control downloads from another device on the same Wi-Fi network.
+        Off by default; paired devices can be revoked any time, and
+        turning this off disconnects everyone.
+      </p>
+      {status === null && !loadError && <SettingsSkeleton rows={2} />}
+      {loadError && (
+        <>
+          <p className="m-error" role="alert">{loadError}</p>
+          <button type="button" className="m-btn" onClick={() => void refresh()}>Retry</button>
+        </>
+      )}
+      {status !== null && (
+        <>
+          <div className="m-setting-row">
+            <div>
+              <p>Remote control</p>
+              <p className="m-note">
+                {status.enabled
+                  ? `On${status.url ? ` · ${hostOf(status.url) || status.url}` : ""} · ${status.devices.length} paired device${status.devices.length === 1 ? "" : "s"}`
+                  : "Off — nothing is listening on your network."}
+              </p>
+            </div>
+            <button type="button" className={status.enabled ? "m-switch m-switch-on" : "m-switch"}
+              role="switch" aria-checked={status.enabled} aria-label="Remote control"
+              disabled={busy !== null}
+              onClick={() => void toggle(!status.enabled)}>
+              <span />
+            </button>
+          </div>
+          {status.enabled && status.url && (
+            <div className="m-detail-section">
+              <p className="m-setting-label">Dashboard link</p>
+              <p className="m-note">
+                Read-only status page. The link includes its access
+                token — keep it private.
+              </p>
+              <QrCode value={status.url} label="QR code for the remote dashboard link" />
+              <p className="m-hash mono">{status.url}</p>
+              <button type="button" className="m-btn m-btn-small"
+                onClick={() => void copyText(status.url as string, "Dashboard link")}>
+                <CopyIcon width={14} height={14} /> Copy link
+              </button>
+            </div>
+          )}
+          {status.enabled && (
+            <div className="m-detail-section">
+              <p className="m-setting-label">Pair a device</p>
+              <p className="m-note">
+                Scan the QR code with the other device, or open the
+                pairing link there. Codes are single-use and expire in
+                10 minutes.
+              </p>
+              {pairing && pairingLive ? (
+                <>
+                  <QrCode value={pairing.url} label="QR code to pair a device" />
+                  {pairing.code && (
+                    <p className="m-pair-code mono" aria-label={`Pairing code ${pairing.code}`}>
+                      {pairing.code}
+                    </p>
+                  )}
+                  <p className="m-hash mono">{pairing.url}</p>
+                  <p className="m-note" role="status">
+                    Expires in {Math.floor(pairingSecsLeft / 60)}:
+                    {String(pairingSecsLeft % 60).padStart(2, "0")}
+                    {status.pairing_open ? " · waiting for the device…" : ""}
+                  </p>
+                  <div className="m-btn-row">
+                    <button type="button" className="m-btn"
+                      onClick={() => void copyText(pairing.url, "Pairing link")}>
+                      <CopyIcon width={14} height={14} /> Copy pairing link
+                    </button>
+                    <button type="button" className="m-btn" disabled={busy !== null}
+                      onClick={() => void pair()}>
+                      New code
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  {pairing && (
+                    <p className="m-note" role="status">
+                      That pairing code expired or was used. Generate a fresh one to pair another device.
+                    </p>
+                  )}
+                  <button type="button" className="m-btn m-btn-primary m-btn-block"
+                    disabled={busy !== null} onClick={() => void pair()}>
+                    {busy === "pair" ? "Creating code…" : "Pair device"}
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+          {status.enabled && (
+            <div className="m-detail-section">
+              <p className="m-setting-label">Paired devices ({status.devices.length})</p>
+              {status.devices.length === 0 && (
+                <p className="m-note">No devices paired yet.</p>
+              )}
+              {status.devices.map((device) => (
+                <div key={device.id} className="m-device-row">
+                  <div className="m-device-main">
+                    <p>{device.name}</p>
+                    <p className="m-note">
+                      Last seen {agoLabel(device.last_seen_secs_ago)} ·
+                      access expires in {untilLabel(device.expires_in_secs)}
+                    </p>
+                  </div>
+                  <button type="button" className="m-btn m-btn-small m-btn-danger"
+                    disabled={busy !== null}
+                    aria-label={`Revoke ${device.name}`}
+                    onClick={() => revoke(device)}>
+                    Revoke
+                  </button>
+                </div>
+              ))}
+              {status.devices.length > 1 && (
+                <button type="button" className="m-btn m-btn-block" disabled={busy !== null}
+                  onClick={() => revoke(null)}>
+                  Revoke all devices
+                </button>
+              )}
+            </div>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
 function SettingsTab({ quick, onQuick }: { quick: QuickSettings | null; onQuick: (q: QuickSettings) => void }) {
   const settings = useStore((s) => s.settings);
   const settingsStatus = useStore((s) => s.settingsStatus);
@@ -1783,6 +2661,8 @@ function SettingsTab({ quick, onQuick }: { quick: QuickSettings | null; onQuick:
   // Wi-Fi-only lives in the ui_wifi_only UI setting (backend gate reads it
   // before starting downloads); null = not loaded / unavailable.
   const [wifiOnly, setWifiOnly] = useState<boolean | null>(null);
+  // Private-mode default for new downloads (ui_private_mode UI setting).
+  const [privateDefault, setPrivateDefault] = useState<boolean | null>(null);
   const [sysStatus, setSysStatus] = useState<AndroidSystemStatus | null>(null);
   const [category, setCategory] = useState<
     "all" | "downloads" | "quick" | "network" | "media" | "appearance" | "organize" | "updates" | "about"
@@ -1794,8 +2674,12 @@ function SettingsTab({ quick, onQuick }: { quick: QuickSettings | null; onQuick:
     if (!isTauriRuntime()) return;
     let live = true;
     getTransport().getUiSettings()
-      .then((ui) => { if (live) setWifiOnly(ui["ui_wifi_only"] === "1"); })
-      .catch(() => { if (live) setWifiOnly(null); });
+      .then((ui) => {
+        if (!live) return;
+        setWifiOnly(ui["ui_wifi_only"] === "1");
+        setPrivateDefault(ui["ui_private_mode"] === "1");
+      })
+      .catch(() => { if (live) { setWifiOnly(null); setPrivateDefault(null); } });
     invoke<AndroidSystemStatus>("android_system_status")
       .then((st) => { if (live && st && typeof st === "object") setSysStatus(st); })
       .catch(() => { if (live) setSysStatus(null); });
@@ -1888,6 +2772,13 @@ function SettingsTab({ quick, onQuick }: { quick: QuickSettings | null; onQuick:
       .catch((e: unknown) => { setWifiOnly(!next); toast.error(errText(e)); });
   };
 
+  const togglePrivateDefault = () => {
+    if (privateDefault === null) return;
+    const next = !privateDefault;
+    setPrivateDefault(next);
+    void getTransport().setUiSetting("ui_private_mode", next ? "1" : "0")
+      .catch((e: unknown) => { setPrivateDefault(!next); toast.error(errText(e)); });
+  };
   const saveQuick = (patch: Partial<QuickSettings>) => {
     if (!quick) return;
     const next = { ...quick, ...patch };
@@ -2072,9 +2963,16 @@ function SettingsTab({ quick, onQuick }: { quick: QuickSettings | null; onQuick:
           wifiOnly, toggleWifiOnly,
         )}
         <p className="m-setting-label">Speed limit</p>
-        <p className="m-note">Shared limit for direct and torrent downloads; media downloads aren't covered.</p>
+        <p className="m-note">Shared limit for direct and torrent downloads; media downloads have their own limit below.</p>
         {chipGroup("Global speed limit", settings?.global_speed_limit_bps, speedPresets,
           (bps) => save({ global_speed_limit_bps: bps }))}
+        <p className="m-setting-label">Media speed limit</p>
+        <p className="m-note">Cap for video/audio (media) downloads only, separate from the limit above.</p>
+        {chipGroup("Media speed limit",
+          (settings as { media_speed_limit_bps?: number } | null)?.media_speed_limit_bps,
+          [["Unlimited", 0], ["512 KB/s", 512 * 1024], ["1 MB/s", 1024 * 1024],
+           ["2 MB/s", 2 * 1024 * 1024], ["5 MB/s", 5 * 1024 * 1024], ["10 MB/s", 10 * 1024 * 1024]],
+          (bps) => save({ media_speed_limit_bps: bps }))}
         <p className="m-setting-label">Max parallel downloads</p>
         {chipGroup("Max parallel downloads", settings?.max_parallel,
           [["1", 1], ["2", 2], ["3", 3], ["4", 4], ["6", 6], ["8", 8], ["Unlimited", 0]],
@@ -2091,6 +2989,19 @@ function SettingsTab({ quick, onQuick }: { quick: QuickSettings | null; onQuick:
           () => save({ auto_resume: !settings?.auto_resume }),
         )}
       </section>
+
+      <section className="m-panel" data-category="downloads">
+        <h2 className="m-panel-title">Privacy</h2>
+        {switchRow(
+          "Private mode by default",
+          privateDefault === null
+            ? "Unavailable right now — the setting could not be loaded."
+            : "New downloads start marked private. You can still change it per download in the Add sheet.",
+          privateDefault, togglePrivateDefault,
+        )}
+      </section>
+
+      <RemoteControlPanel />
 
       <section className="m-panel" data-category="network">
         <h2 className="m-panel-title">Proxy</h2>
@@ -2252,6 +3163,24 @@ function SettingsTab({ quick, onQuick }: { quick: QuickSettings | null; onQuick:
           {IS_PLAY_SAFE ? "Google Play version" : "Full version"} · flavor: {GETRIX_FLAVOR}
         </p>
         <p className="m-note">Copyright 2026 Developed and Designed by Orin Developers</p>
+        <div className="m-licenses">
+          <p className="m-setting-label">Open-source licenses</p>
+          <p className="m-note">
+            This app uses libraries from the FFmpeg project under the
+            GNU Lesser General Public License (LGPL) version 2.1 or
+            later. FFmpeg is used as a separate component to merge
+            media streams. The corresponding FFmpeg source code is
+            available from the FFmpeg project (ffmpeg.org); on request,
+            Orin Developers will also provide the source for the exact
+            FFmpeg version bundled with this app, as the LGPL requires.
+          </p>
+          <p className="m-note">
+            Media extraction uses yt-dlp, dedicated to the public
+            domain under the Unlicense. Its JavaScript challenge solver
+            runs on QuickJS, © Fabrice Bellard and Charlie Gordon,
+            under the MIT License.
+          </p>
+        </div>
       </section>
     </div>
   );

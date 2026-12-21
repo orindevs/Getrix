@@ -249,6 +249,8 @@ impl ApiServer {
                             .list_downloads(&ListFilter::default())
                             .unwrap_or_default()
                     };
+                    // Private-mode downloads never reach extension hosts.
+                    let rows: Vec<_> = rows.into_iter().filter(|r| !r.private).collect();
                     let now: Vec<(String, String)> = rows
                         .iter()
                         .map(|r| (r.id.clone(), r.state.as_str().to_owned()))
@@ -946,8 +948,7 @@ fn rest_route(
                                     return Err(err(400, "bad_request", "invalid query value"));
                                 }
                                 // list handler names the filter "state".
-                                payload[if key == "status" { "state" } else { key }] =
-                                    json!(value);
+                                payload[if key == "status" { "state" } else { key }] = json!(value);
                             }
                             _ => return Err(err(400, "bad_request", "unknown query parameter")),
                         }
@@ -1038,12 +1039,16 @@ fn query_param(query: &str, key: &str) -> Option<String> {
 
 fn snapshot_payload(manager: &DownloadManager, selected_id: Option<&str>, caller: Caller) -> Value {
     let store = manager.store().lock().unwrap_or_else(|e| e.into_inner());
-    let rows = store
+    let rows: Vec<_> = store
         .list_downloads(&ListFilter {
             limit: 1000,
             ..Default::default()
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .into_iter()
+        // Private-mode rows are desktop-only.
+        .filter(|r| caller == Caller::Desktop || !r.private)
+        .collect();
     let downloads = manager.snapshot_downloads(&rows);
     let mut payload = json!({
         "downloads": downloads,
@@ -1206,13 +1211,34 @@ fn dispatch_inner(
         // dispatch_media; extension callers cannot set those fields
         // (authorize allowlist) but their probes/downloads do use
         // the user's own proxy/login, which is the point of both.
-        let proxy = {
+        let (proxy, media_speed_limit_bps, ui_private_mode) = {
             let store = manager.store().lock().unwrap_or_else(|e| e.into_inner());
-            crate::configured_proxy(&store)
-                .map_err(|e| DmError::new("invalid_proxy", format!("invalid proxy setting: {e}")))?
+            let proxy = crate::configured_proxy(&store).map_err(|e| {
+                DmError::new("invalid_proxy", format!("invalid proxy setting: {e}"))
+            })?;
+            let limit = store
+                .get_setting("media_speed_limit_bps")
+                .ok()
+                .flatten()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|n| *n <= 1_000_000_000_000)
+                .unwrap_or(0);
+            let private_mode = matches!(
+                store
+                    .get_setting("ui_private_mode")
+                    .ok()
+                    .flatten()
+                    .as_deref(),
+                Some("1")
+            );
+            (proxy, limit, private_mode)
         };
         let defaults = crate::media::MediaDefaults {
             proxy,
+            speed_limit_bps: media_speed_limit_bps,
+            // Extension-triggered media never inherits private mode;
+            // only the desktop UI's own adds do.
+            private_mode: ui_private_mode && caller == Caller::Desktop,
             #[cfg(target_os = "android")]
             cookies_file: crate::login_cookies_file(),
             #[cfg(not(target_os = "android"))]
@@ -1264,7 +1290,8 @@ fn dispatch_inner(
             let magnet = req_str(p, "magnet")?;
             let mut payload = p.clone();
             payload["url"] = json!(magnet);
-            let params = parse_add_params(&payload)?;
+            let mut params = parse_add_params(&payload)?;
+            apply_private_default(manager, caller, p, &mut params);
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             return Ok(json!(manager.add_torrent(
                 dm_torrent::TorrentSource::Magnet(params.url.clone()),
@@ -1289,7 +1316,8 @@ fn dispatch_inner(
             }
             let mut payload = p.clone();
             payload["url"] = json!("torrent:file");
-            let params = parse_add_params(&payload)?;
+            let mut params = parse_add_params(&payload)?;
+            apply_private_default(manager, caller, p, &mut params);
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             return Ok(json!(
                 manager.add_torrent(dm_torrent::TorrentSource::Metainfo(raw), &params)?
@@ -1337,7 +1365,8 @@ fn dispatch_inner(
             }
             let mut payload = p.clone();
             payload["url"] = json!(url);
-            let params = parse_add_params(&payload)?;
+            let mut params = parse_add_params(&payload)?;
+            apply_private_default(manager, caller, p, &mut params);
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             return Ok(json!(
                 manager.add_torrent(dm_torrent::TorrentSource::Metainfo(raw), &params)?
@@ -1349,7 +1378,8 @@ fn dispatch_inner(
             ));
         }
         "add_download" => {
-            let params = parse_add_params(p)?;
+            let mut params = parse_add_params(p)?;
+            apply_private_default(manager, caller, p, &mut params);
             let row = manager.add_download(&params)?;
             Ok(json!(row))
         }
@@ -1371,6 +1401,7 @@ fn dispatch_inner(
                     _ => return Err(invalid("every url must be a non-empty string")),
                 };
                 let mut params = parse_add_params(p)?;
+                apply_private_default(manager, caller, p, &mut params);
                 params.url = url.clone();
                 match manager.add_download(&params) {
                     Ok(row) => added.push(json!(row)),
@@ -1389,6 +1420,20 @@ fn dispatch_inner(
             }
             Ok(json!({"added": added, "failed": failed}))
         }
+        // Desktop-only by allowlist construction (extension/CLI deny
+        // unnamed commands): refresh-address, checksum and site-grab
+        // touch local files / fetch arbitrary pages.
+        "download_refresh_address" => {
+            let id = req_str(p, "id")?;
+            let url = req_str(p, "url")?;
+            if url.len() > 16_384 {
+                return Err(invalid("url is too long"));
+            }
+            Ok(json!(manager.refresh_address(&id, &url)?))
+        }
+        "checksum_verify" => checksum_verify(manager, p),
+        "download_set_checksum" => download_set_checksum(manager, p),
+        "site_grab" => site_grab(manager, p),
         "torrent_metadata"
         | "torrent_peers"
         | "torrent_trackers"
@@ -1521,6 +1566,15 @@ fn dispatch_inner(
                 .count_downloads(&filter)
                 .map_err(|e| e.to_dm_error())?;
             let rows = store.list_downloads(&filter).map_err(|e| e.to_dm_error())?;
+            let rows: Vec<_> = rows
+                .into_iter()
+                .filter(|r| caller == Caller::Desktop || !r.private)
+                .collect();
+            let total = if caller == Caller::Desktop {
+                total
+            } else {
+                rows.len() as i64
+            };
             let items = manager.snapshot_downloads(&rows);
             Ok(
                 json!({"items": items, "total": total, "offset": filter.offset, "limit": filter.limit}),
@@ -2051,6 +2105,447 @@ fn dispatch_inner(
     }
 }
 
+/// When the request carries no explicit `private` field, desktop
+/// adds inherit the `ui_private_mode` setting. Extension/CLI adds
+/// never inherit it (their allowlists also reject the field).
+fn apply_private_default(
+    manager: &DownloadManager,
+    caller: Caller,
+    p: &Value,
+    params: &mut AddParams,
+) {
+    if caller == Caller::Desktop && p.get("private").is_none() {
+        let store = manager.store().lock().unwrap_or_else(|e| e.into_inner());
+        params.private = matches!(
+            store
+                .get_setting("ui_private_mode")
+                .ok()
+                .flatten()
+                .as_deref(),
+            Some("1")
+        );
+    }
+}
+
+// ---- checksum -----------------------------------------------------------
+
+/// Normalises an expected checksum to `sha256:<64 lowercase hex>`.
+/// Accepts the prefixed form or a bare 64-char hex digest.
+fn normalize_checksum(raw: &str) -> Result<String, DmError> {
+    let trimmed = raw.trim();
+    let hex = trimmed
+        .strip_prefix("sha256:")
+        .or_else(|| trimmed.strip_prefix("SHA256:"))
+        .unwrap_or(trimmed);
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(invalid(
+            "expected checksum must be sha256:<64 hex> or a bare 64-char hex digest",
+        ));
+    }
+    Ok(format!("sha256:{}", hex.to_ascii_lowercase()))
+}
+
+fn checksum_payload(id: &str, actual: Option<String>, expected: Option<String>) -> Value {
+    let matched = match (&actual, &expected) {
+        (Some(a), Some(e)) => json!(a == e),
+        _ => Value::Null,
+    };
+    json!({
+        "id": id,
+        "algorithm": "sha256",
+        "actual": actual,
+        "expected": expected,
+        "match": matched,
+    })
+}
+
+/// `checksum_verify {id, expected?}`: SHA-256 of the completed file,
+/// stored as `checksum_actual` (`sha256:<hex>`). A provided
+/// `expected` is validated, stored, and compared; without one the
+/// previously stored expectation (if any) is compared.
+fn checksum_verify(manager: &DownloadManager, p: &Value) -> Result<Value, DmError> {
+    use sha2::Digest as _;
+    let id = req_str(p, "id")?;
+    let provided = match p.get("expected") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => Some(normalize_checksum(raw)?),
+        _ => return Err(invalid("expected must be a string")),
+    };
+    let row = manager.get_row(&id)?;
+    if row.state != DownloadState::Completed {
+        return Err(DmError::new(
+            "invalid_transition",
+            format!(
+                "checksum can only be verified for a completed download (state: {})",
+                row.state.as_str()
+            ),
+        ));
+    }
+    let filename = row
+        .filename
+        .clone()
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| invalid("download has no filename"))?;
+    crate::manager::validate_filename_component(&filename)?;
+    let path = Path::new(&row.save_path).join(&filename);
+    let mut file = std::fs::File::open(&path).map_err(|_| {
+        DmError::new(
+            "not_found",
+            format!("downloaded file not found: {filename}"),
+        )
+    })?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| DmError::new("io_error", format!("could not read file: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual = format!(
+        "sha256:{}",
+        hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    let expected = {
+        let store = manager.store().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(expected) = &provided {
+            store
+                .set_checksum_expected(&id, Some(expected))
+                .map_err(|e| e.to_dm_error())?;
+        }
+        store
+            .set_checksum_actual(&id, Some(&actual))
+            .map_err(|e| e.to_dm_error())?;
+        provided.or_else(|| row.checksum_expected.clone())
+    };
+    let mut payload = checksum_payload(&id, Some(actual), expected);
+    payload["filename"] = json!(filename);
+    Ok(payload)
+}
+
+/// `download_set_checksum {id, expected|null}`: set/clear the stored
+/// expectation without hashing. Returns the same shape as verify,
+/// with `actual`/`match` reflecting any previously computed hash.
+fn download_set_checksum(manager: &DownloadManager, p: &Value) -> Result<Value, DmError> {
+    let id = req_str(p, "id")?;
+    let expected = match p.get("expected") {
+        Some(Value::Null) => None,
+        Some(Value::String(raw)) => Some(normalize_checksum(raw)?),
+        Some(_) => return Err(invalid("expected must be a string or null")),
+        None => return Err(invalid("missing field: expected (string or null)")),
+    };
+    let store = manager.store().lock().unwrap_or_else(|e| e.into_inner());
+    let row = store
+        .get_download(&id)
+        .map_err(|e| e.to_dm_error())?
+        .ok_or_else(|| DmError::new("not_found", format!("download not found: {id}")))?;
+    store
+        .set_checksum_expected(&id, expected.as_deref())
+        .map_err(|e| e.to_dm_error())?;
+    Ok(checksum_payload(&id, row.checksum_actual, expected))
+}
+
+// ---- site grab ------------------------------------------------------------
+
+static SITE_GRAB_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const SITE_GRAB_MAX_BYTES: usize = 2 * 1024 * 1024;
+const SITE_GRAB_MAX_ITEMS: usize = 200;
+
+/// `site_grab {url}`: fetch one HTML page (configured proxy,
+/// private-host guard on the URL and every redirect target the
+/// client lands on, 2 MiB read cap, probe-client 30 s timeout),
+/// extract href/src links, absolutize + dedupe + classify.
+/// No JavaScript execution; a `<base href>` is honoured.
+fn site_grab(manager: &DownloadManager, p: &Value) -> Result<Value, DmError> {
+    let _guard = acquire_concurrency(&SITE_GRAB_IN_FLIGHT, 2, "site grab")?;
+    let url = req_str(p, "url")?;
+    if url.len() > 16_384 {
+        return Err(invalid("url is too long"));
+    }
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return Err(DmError::new(
+            "unsupported_scheme",
+            "site_grab supports http/https only",
+        ));
+    }
+    check_not_private_host(&url)?;
+    let proxy = {
+        let store = manager.store().lock().unwrap_or_else(|e| e.into_inner());
+        crate::configured_proxy(&store)
+            .map_err(|e| DmError::new("invalid_proxy", format!("invalid proxy setting: {e}")))?
+    };
+    let client = probe_client_with_proxy(proxy.as_deref()).map_err(|e| e.to_dm_error())?;
+    let mut resp = client
+        .get(&url)
+        .header("Accept", "text/html,application/xhtml+xml")
+        .send()
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| {
+            DmError::new(
+                "fetch_failed",
+                format!("could not fetch page: {}", e.without_url()),
+            )
+        })?;
+    let final_url = resp.url().as_str().to_owned();
+    check_not_private_host(&final_url)?;
+    if let Some(ct) = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+    {
+        let ct = ct.to_ascii_lowercase();
+        if !(ct.starts_with("text/") || ct.contains("html") || ct.contains("xml")) {
+            return Err(invalid(format!("not an HTML page (content-type: {ct})")));
+        }
+    }
+    let mut body = Vec::new();
+    resp.by_ref()
+        .take(SITE_GRAB_MAX_BYTES as u64)
+        .read_to_end(&mut body)
+        .map_err(|e| DmError::new("fetch_failed", format!("could not read page: {e}")))?;
+    let html = String::from_utf8_lossy(&body);
+    let items = parse_site_links(&html, &final_url);
+    Ok(json!({
+        "url": final_url,
+        "count": items.len(),
+        "items": items
+            .into_iter()
+            .map(|(url, kind, ext, name)| json!({
+                "url": url, "kind": kind, "ext": ext, "name": name,
+            }))
+            .collect::<Vec<_>>(),
+    }))
+}
+
+fn classify_ext(ext: &str) -> &'static str {
+    match ext {
+        "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "wmv" | "flv" | "ts" | "m3u8" | "mpd" => {
+            "media"
+        }
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "svg" | "avif" | "bmp" | "ico" | "tiff" => {
+            "image"
+        }
+        "mp3" | "flac" | "wav" | "ogg" | "oga" | "m4a" | "opus" | "aac" | "wma" => "audio",
+        "zip" | "rar" | "7z" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "iso" => "archive",
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "csv" | "epub"
+        | "exe" | "msi" | "dmg" | "pkg" | "apk" | "deb" | "rpm" | "bin" | "torrent" => "file",
+        _ => "other",
+    }
+}
+
+fn decode_entities(raw: &str) -> String {
+    if !raw.contains('&') {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(idx) = rest.find('&') {
+        out.push_str(&rest[..idx]);
+        let tail = &rest[idx..];
+        let Some(semi) = tail.find(';').filter(|n| *n <= 10) else {
+            out.push('&');
+            rest = &tail[1..];
+            continue;
+        };
+        let entity = &tail[1..semi];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            _ => entity
+                .strip_prefix("#x")
+                .or_else(|| entity.strip_prefix("#X"))
+                .and_then(|h| u32::from_str_radix(h, 16).ok())
+                .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse::<u32>().ok()))
+                .and_then(char::from_u32),
+        };
+        match decoded {
+            Some(c) => {
+                out.push(c);
+                rest = &tail[semi + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(n) = u8::from_str_radix(&raw[i + 1..i + 3], 16) {
+                out.push(n);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Extracts raw href/src attribute values (simple scanner, no DOM):
+/// quoted, single-quoted and unquoted forms, case-insensitive.
+fn extract_link_attrs(html: &str) -> Vec<String> {
+    let lower = html.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let attr_len = if lower[i..].starts_with("href") {
+            4
+        } else if lower[i..].starts_with("src") {
+            3
+        } else {
+            i += 1;
+            continue;
+        };
+        // Attribute name must follow whitespace (not e.g. data-href,
+        // xlink:href is preceded by ':' and skipped by this rule).
+        if i == 0 || !bytes[i - 1].is_ascii_whitespace() {
+            i += attr_len;
+            continue;
+        }
+        let mut j = i + attr_len;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j >= bytes.len() || bytes[j] != b'=' {
+            i += attr_len;
+            continue;
+        }
+        j += 1;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j >= bytes.len() {
+            break;
+        }
+        let (value, next) = match bytes[j] {
+            b'"' | b'\'' => {
+                let quote = bytes[j];
+                let start = j + 1;
+                let mut end = start;
+                while end < bytes.len() && bytes[end] != quote {
+                    end += 1;
+                }
+                (&html[start..end], (end + 1).min(bytes.len()))
+            }
+            _ => {
+                let start = j;
+                let mut end = start;
+                while end < bytes.len() && !bytes[end].is_ascii_whitespace() && bytes[end] != b'>' {
+                    end += 1;
+                }
+                (&html[start..end], end)
+            }
+        };
+        if !value.is_empty() && value.len() <= 8192 {
+            out.push(decode_entities(value.trim()));
+        }
+        i = next.max(i + attr_len);
+    }
+    out
+}
+
+/// Pure link extraction/classification for `site_grab`:
+/// (url, kind, ext, name), absolutized against `page_url`
+/// (honouring `<base href>`), deduped, capped at 200.
+fn parse_site_links(html: &str, page_url: &str) -> Vec<(String, &'static str, String, String)> {
+    let Ok(page) = url::Url::parse(page_url) else {
+        return Vec::new();
+    };
+    // <base href> applies document-wide (first one wins).
+    let lower = html.to_ascii_lowercase();
+    let base = lower
+        .find("<base")
+        .and_then(|start| {
+            let tag_end = lower[start..].find('>').map(|n| start + n)?;
+            extract_link_attrs(&html[start..tag_end]).into_iter().next()
+        })
+        .and_then(|href| page.join(&href).ok())
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+        .unwrap_or_else(|| page.clone());
+    // The <base> href itself is not a downloadable link.
+    let html_owned;
+    let html = match lower.find("<base") {
+        Some(start) => match lower[start..].find('>') {
+            Some(end) => {
+                html_owned = format!("{}{}", &html[..start], &html[start + end + 1..]);
+                &html_owned
+            }
+            None => html,
+        },
+        None => html,
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut items = Vec::new();
+    for raw in extract_link_attrs(html) {
+        let raw_lower = raw.to_ascii_lowercase();
+        if raw.starts_with('#')
+            || ["javascript:", "data:", "mailto:", "tel:", "blob:", "about:"]
+                .iter()
+                .any(|scheme| raw_lower.starts_with(scheme))
+        {
+            continue;
+        }
+        let Ok(mut target) = base.join(&raw) else {
+            continue;
+        };
+        if !matches!(target.scheme(), "http" | "https") || target.host().is_none() {
+            continue;
+        }
+        target.set_fragment(None);
+        if !seen.insert(target.as_str().to_owned()) {
+            continue;
+        }
+        let segment = target
+            .path_segments()
+            .and_then(|mut seg| seg.next_back())
+            .unwrap_or("")
+            .to_owned();
+        let name = if segment.is_empty() {
+            target.host_str().unwrap_or("").to_owned()
+        } else {
+            percent_decode(&segment)
+        };
+        let ext = segment
+            .rsplit_once('.')
+            .filter(|(stem, ext)| {
+                !stem.is_empty()
+                    && !ext.is_empty()
+                    && ext.len() <= 10
+                    && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+            .map(|(_, ext)| ext.to_ascii_lowercase())
+            .unwrap_or_default();
+        let kind = classify_ext(&ext);
+        items.push((target.to_string(), kind, ext, name));
+        if items.len() >= SITE_GRAB_MAX_ITEMS {
+            break;
+        }
+    }
+    items
+}
+
 fn parse_add_params(p: &Value) -> Result<AddParams, DmError> {
     if !p.is_object() {
         return Err(invalid("payload must be an object"));
@@ -2133,6 +2628,7 @@ fn parse_add_params(p: &Value) -> Result<AddParams, DmError> {
         torrent_start_paused: strict_opt_bool(p, "torrent_start_paused")?.unwrap_or(false),
         referer,
         headers: parse_headers(p)?,
+        private: strict_opt_bool(p, "private")?.unwrap_or(false),
     })
 }
 
@@ -2260,6 +2756,8 @@ fn settings_payload(manager: &DownloadManager) -> Result<Value, DmError> {
         "torrent_listen_port": nonnegative("torrent_listen_port", 0, u16::MAX as u64),
         "torrent_dht_enabled": dht,
         "global_speed_limit_bps": nonnegative("global_speed_limit_bps", 0, 1_000_000_000_000),
+        "media_speed_limit_bps": nonnegative("media_speed_limit_bps", 0, 1_000_000_000_000),
+        "ui_private_mode": matches!(read("ui_private_mode").as_deref(), Some("1")),
         "default_save_path": crate::normalize_save_path(read("default_save_path"))
             .unwrap_or_else(crate::default_download_dir),
         "on_complete": on_complete,
@@ -2311,6 +2809,21 @@ fn apply_settings(
                         invalid("global_speed_limit_bps must be an integer in 0..=1000000000000")
                     })?;
                 writes.push(("global_speed_limit_bps", n.to_string()));
+            }
+            "media_speed_limit_bps" => {
+                let n = value
+                    .as_u64()
+                    .filter(|n| *n <= 1_000_000_000_000)
+                    .ok_or_else(|| {
+                        invalid("media_speed_limit_bps must be an integer in 0..=1000000000000")
+                    })?;
+                writes.push(("media_speed_limit_bps", n.to_string()));
+            }
+            "ui_private_mode" => {
+                let b = value
+                    .as_bool()
+                    .ok_or_else(|| invalid("ui_private_mode must be a boolean"))?;
+                writes.push(("ui_private_mode", if b { "1".into() } else { "0".into() }));
             }
             "torrent_listen_port" => {
                 let n = value
@@ -2395,7 +2908,7 @@ fn apply_settings(
             }
             other => {
                 return Err(invalid(format!("unknown setting: {other}"))
-                    .with_hint("supported: auto_resume, max_parallel, global_speed_limit_bps, default_connections, default_save_path, on_complete, auto_extract, history_retention_days, torrent_listen_port, torrent_dht_enabled, ui_language, proxy_url"));
+                    .with_hint("supported: auto_resume, max_parallel, global_speed_limit_bps, media_speed_limit_bps, ui_private_mode, default_connections, default_save_path, on_complete, auto_extract, history_retention_days, torrent_listen_port, torrent_dht_enabled, ui_language, proxy_url"));
             }
         }
     }
@@ -2648,8 +3161,8 @@ fn authorize(caller: Caller, cmd: &str, p: &Value) -> Result<(), DmError> {
                     if let Some(browser) = p.get("browser_cookies") {
                         match browser.as_str() {
                             Some(
-                                "brave" | "chrome" | "chromium" | "edge" | "firefox"
-                                | "opera" | "vivaldi",
+                                "brave" | "chrome" | "chromium" | "edge" | "firefox" | "opera"
+                                | "vivaldi",
                             ) => {}
                             _ => return Err(invalid("unknown browser_cookies")),
                         }
@@ -3090,6 +3603,191 @@ mod tests {
     }
 
     #[test]
+    fn site_grab_parse_classifies_dedupes_and_absolutizes() {
+        let html = r##"<html><head><base href="/files/"></head><body>
+            <a href="movie.MP4?dl=1">m</a>
+            <a href='movie.MP4?dl=1'>dup</a>
+            <img src="../img/pic%20one.png">
+            <a href="https://cdn.example.com/song.flac">s</a>
+            <a href="pack.zip">z</a>
+            <a href="doc.pdf">d</a>
+            <a href="/about">a</a>
+            <a href="javascript:void(0)">j</a>
+            <a href="#frag">f</a>
+            <script src=app.js></script>
+            <a href="a&amp;b.txt">t</a>
+            </body></html>"##;
+        let items = parse_site_links(html, "https://example.com/page/index.html");
+        let by_name: std::collections::HashMap<_, _> =
+            items.iter().map(|i| (i.3.as_str(), i)).collect();
+        assert_eq!(items.len(), 8, "{items:?}");
+        assert_eq!(by_name["movie.MP4"].1, "media");
+        assert_eq!(by_name["movie.MP4"].2, "mp4");
+        assert_eq!(
+            by_name["movie.MP4"].0,
+            "https://example.com/files/movie.MP4?dl=1"
+        );
+        assert_eq!(by_name["pic one.png"].1, "image");
+        assert_eq!(by_name["song.flac"].1, "audio");
+        assert_eq!(by_name["pack.zip"].1, "archive");
+        assert_eq!(by_name["doc.pdf"].1, "file");
+        assert_eq!(by_name["about"].1, "other");
+        assert_eq!(by_name["about"].2, "");
+        assert_eq!(by_name["a&b.txt"].1, "file");
+    }
+
+    #[test]
+    fn checksum_and_refresh_and_private_via_dispatch() {
+        let mgr = manager();
+        // Settings round-trip for the new keys.
+        let settings = dispatch_command(
+            &mgr,
+            "set_settings",
+            &json!({"values": {"media_speed_limit_bps": 12345, "ui_private_mode": true}}),
+        )
+        .unwrap();
+        assert_eq!(settings["media_speed_limit_bps"], 12345);
+        assert_eq!(settings["ui_private_mode"], true);
+        // Desktop adds inherit private mode; explicit false wins;
+        // extension adds never inherit.
+        let mut params = parse_add_params(&json!({"url": "https://example.com/f.bin"})).unwrap();
+        apply_private_default(&mgr, Caller::Desktop, &json!({}), &mut params);
+        assert!(params.private);
+        let mut params =
+            parse_add_params(&json!({"url": "https://example.com/f.bin", "private": false}))
+                .unwrap();
+        apply_private_default(
+            &mgr,
+            Caller::Desktop,
+            &json!({"private": false}),
+            &mut params,
+        );
+        assert!(!params.private);
+        let mut params = parse_add_params(&json!({"url": "https://example.com/f.bin"})).unwrap();
+        apply_private_default(&mgr, Caller::Extension, &json!({}), &mut params);
+        assert!(!params.private);
+
+        // Insert a private completed row directly (no live download).
+        let dir = std::env::temp_dir().join(format!("getrix-checksum-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("f.bin"), b"hello").unwrap();
+        let id = {
+            let store = mgr.store().lock().unwrap();
+            let mut nd = dm_store::NewDownload::direct(
+                "https://example.com/f.bin",
+                dir.to_string_lossy().into_owned(),
+            );
+            nd.filename = Some("f.bin".into());
+            nd.private = true;
+            let row = store.insert_download(&nd).unwrap();
+            let begun = store
+                .begin_download_run(&row.id, row.generation)
+                .unwrap()
+                .unwrap();
+            let run_id = begun.run_id.clone().unwrap();
+            store
+                .commit_published_completion(&row.id, begun.generation, &run_id, 5)
+                .unwrap()
+                .unwrap();
+            row.id
+        };
+        // Private completion wrote no history; extension list hides it.
+        let history = dispatch_command(&mgr, "history_search", &json!({"q": "f.bin"})).unwrap();
+        assert_eq!(history["items"].as_array().unwrap().len(), 0);
+        let listed =
+            dispatch_command_for_caller(&mgr, Caller::Extension, "list", &json!({})).unwrap();
+        assert_eq!(listed["total"], 0);
+        let listed = dispatch_command(&mgr, "list", &json!({})).unwrap();
+        assert_eq!(listed["items"][0]["private"], true);
+        // Completed rows refuse refresh-address.
+        assert!(dispatch_command(
+            &mgr,
+            "download_refresh_address",
+            &json!({"id": id, "url": "https://example.com/f.bin?sig=2"}),
+        )
+        .is_err());
+        // sha256("hello") with bare-hex expected, normalised + stored.
+        let verified = dispatch_command(
+            &mgr,
+            "checksum_verify",
+            &json!({"id": id, "expected": "2CF24DBA5FB0A30E26E83B2AC5B9E29E1B161E5C1FA7425E73043362938B9824"}),
+        )
+        .unwrap();
+        assert_eq!(verified["algorithm"], "sha256");
+        assert_eq!(
+            verified["actual"],
+            "sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        );
+        assert_eq!(verified["match"], true);
+        // Mismatch reports match:false; bad expected is invalid.
+        let mismatch = dispatch_command(
+            &mgr,
+            "checksum_verify",
+            &json!({"id": id, "expected": format!("sha256:{}", "0".repeat(64))}),
+        )
+        .unwrap();
+        assert_eq!(mismatch["match"], false);
+        assert!(dispatch_command(
+            &mgr,
+            "download_set_checksum",
+            &json!({"id": id, "expected": "nope"}),
+        )
+        .is_err());
+        let cleared = dispatch_command(
+            &mgr,
+            "download_set_checksum",
+            &json!({"id": id, "expected": null}),
+        )
+        .unwrap();
+        assert_eq!(cleared["expected"], Value::Null);
+        assert_eq!(cleared["match"], Value::Null);
+        // Refresh a queued direct row: URL swaps (state may advance
+        // once pumped, so only the URL/validators are asserted).
+        let queued_id = {
+            let store = mgr.store().lock().unwrap();
+            store
+                .insert_download(&dm_store::NewDownload::direct(
+                    "https://example.com/g.bin?sig=1",
+                    dir.to_string_lossy().into_owned(),
+                ))
+                .unwrap()
+                .id
+        };
+        let refreshed = dispatch_command(
+            &mgr,
+            "download_refresh_address",
+            &json!({"id": queued_id, "url": "https://example.com/g.bin?sig=2"}),
+        )
+        .unwrap();
+        assert_eq!(refreshed["url"], "https://example.com/g.bin?sig=2");
+        assert_eq!(refreshed["final_url"], Value::Null);
+        assert!(dispatch_command(
+            &mgr,
+            "download_refresh_address",
+            &json!({"id": queued_id, "url": "magnet:?xt=urn:btih:abc"}),
+        )
+        .is_err());
+        // New commands are desktop-only.
+        for cmd in [
+            "download_refresh_address",
+            "checksum_verify",
+            "download_set_checksum",
+            "site_grab",
+        ] {
+            let err =
+                dispatch_command_for_caller(&mgr, Caller::Extension, cmd, &json!({})).unwrap_err();
+            assert_eq!(err.code, "forbidden", "{cmd}");
+            let err = dispatch_command_for_caller(&mgr, Caller::Cli, cmd, &json!({})).unwrap_err();
+            assert_eq!(err.code, "forbidden", "{cmd}");
+        }
+        // Remote status carries host/port/devices even when off.
+        let remote = dispatch_command(&mgr, "remote_status", &json!({})).unwrap();
+        assert!(remote.get("host").is_some() && remote.get("port").is_some());
+        assert!(remote["devices"].is_array());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn header_validation_rejects_crlf_host_and_duplicates() {
         for headers in [
             json!({"Cookie": "a=b\r\nInjected: x"}),
@@ -3186,12 +3884,8 @@ mod tests {
             );
         }
         // Empty turns it off.
-        let cleared = dispatch_command(
-            &mgr,
-            "set_settings",
-            &json!({"values": {"proxy_url": ""}}),
-        )
-        .unwrap();
+        let cleared =
+            dispatch_command(&mgr, "set_settings", &json!({"values": {"proxy_url": ""}})).unwrap();
         assert_eq!(cleared["proxy_url"], "");
     }
 

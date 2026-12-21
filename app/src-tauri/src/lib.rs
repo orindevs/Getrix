@@ -155,6 +155,10 @@ fn boot(#[cfg_attr(mobile, allow(unused_variables))] app: &tauri::AppHandle, sta
     #[cfg(desktop)]
     manager.enable_when_done();
     *state.manager.lock().unwrap() = Some(manager.clone());
+    // Remote control (LAN dashboard + QR pairing): register for the
+    // listener and restart it if the user left it enabled.
+    dm_api::remote_listener::register_manager(&manager);
+    dm_api::remote_listener::autostart(&manager);
 
     let interrupted = {
         let store = manager.store().lock().unwrap();

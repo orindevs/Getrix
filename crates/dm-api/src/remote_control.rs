@@ -133,6 +133,14 @@ impl RemoteControl {
             .is_some_and(|w| now < w.expires && w.attempts_left > 0)
     }
 
+    /// Seconds until the open pairing window expires, when open.
+    pub fn pairing_expires_in_secs(&self, now: Instant) -> Option<u64> {
+        self.pairing
+            .as_ref()
+            .filter(|w| now < w.expires && w.attempts_left > 0)
+            .map(|w| w.expires.saturating_duration_since(now).as_secs())
+    }
+
     /// Exchanges a pairing code for a per-device token. The code is
     /// consumed on success and burned after too many wrong guesses.
     /// Returns `(device_id, device_token)`.
@@ -194,7 +202,8 @@ impl RemoteControl {
     /// Revokes one device by id. Returns whether it existed.
     pub fn revoke(&mut self, device_id: &str) -> bool {
         let before = self.devices.len();
-        self.devices.retain(|d| d.id != device_id);
+        // Empty id = revoke all (Settings "revoke all" action).
+        self.devices.retain(|d| !device_id.is_empty() && d.id != device_id);
         self.devices.len() != before
     }
 
