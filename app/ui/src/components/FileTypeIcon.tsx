@@ -4,7 +4,7 @@
 // the kind is told by glyph + extension caption, never by a glow or a
 // saturated field. No real thumbnail bytes exist for a row (no poster
 // asset is fetched), so this tile is the honest stand-in.
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { FileIcon, FilmIcon, MagnetIcon } from "./icons";
 
 export type FileKind =
@@ -85,6 +85,24 @@ export function FileTypeIcon({ name, source, kind: kindProp }: {
     <span className="file-tile" data-kind={kind} aria-hidden="true" title={KIND_LABEL[kind]}>
       <span className="file-tile-glyph">{kindGlyph(kind)}</span>
       <span className="file-tile-ext">{caption}</span>
+    </span>
+  );
+}
+
+/** Real thumbnail where available (saved media probe thumb, or the
+ *  image download itself), honest type tile fallback on absence/error. */
+export function RowThumb({ name, source, url }: { name?: string | null; source?: string | null; url?: string | null }) {
+  const [failed, setFailed] = useState(false);
+  let src: string | null = null;
+  try {
+    const m = JSON.parse(localStorage.getItem("getrix-thumbs") ?? "{}");
+    if (url && m[url]) src = m[url];
+  } catch { /* ignore */ }
+  if (!src && url && /\.(png|jpe?g|gif|webp|avif|bmp|ico)(\?|#|$)/i.test(url)) src = url;
+  if (!src || failed) return <FileTypeIcon name={name} source={source} />;
+  return (
+    <span className="row-thumb" aria-hidden="true">
+      <img src={src} alt="" loading="lazy" onError={() => setFailed(true)} />
     </span>
   );
 }

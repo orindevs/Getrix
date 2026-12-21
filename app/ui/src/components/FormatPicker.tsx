@@ -95,6 +95,7 @@ export function FormatPicker({
   const [subLangs, setSubLangs] = useState<string[]>([]);
   const [mode, setMode] = useState<"delegate" | "accelerated">("delegate");
 
+  try { if (probe.thumbnail) { const m = JSON.parse(localStorage.getItem("getrix-thumbs") ?? "{}"); m[url] = probe.thumbnail; localStorage.setItem("getrix-thumbs", JSON.stringify(m)); } } catch { /* ignore */ }
   const subtitleLangs = useMemo(
     () => Array.from(new Set([...Object.keys(probe.subtitles), ...Object.keys(probe.automatic_captions)])),
     [probe],

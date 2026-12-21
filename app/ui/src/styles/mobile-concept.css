@@ -1,0 +1,268 @@
+/* Getrix Android concept (2026-12-21 board, phone panel): charcoal
+   #121216, surface #1C1B19, ember #F5A524, text #F5F1EA, ember glass.
+   Loaded after mobile.css + mobile-density.css; mobile only.
+   Dark gets the concept tokens; light keeps its paper colourway and
+   the same layout. A user-picked accent preset still wins over ember.
+   Bottom nav stays Qasim's approved Home · center + · Settings — the
+   concept's 4-item bar is deliberately not used. No fake profile,
+   Pro, account or AI chrome. */
+
+html:not([data-theme="light"]) .m-app {
+  --color-paper: #121216;
+  --color-paper-2: #1c1b19;
+  --color-paper-3: #0c0c0f;
+  --color-ink: #f5f1ea;
+  --color-ink-2: #ddd6cb;
+  --color-muted: #a79e91;
+  --color-muted-2: #7e776c;
+  --color-rule: rgba(245, 241, 234, 0.10);
+  --color-rule-2: rgba(245, 241, 234, 0.06);
+  --m-bg: #121216;
+  --m-surface: #1c1b19;
+  --m-raised: #262320;
+  --m-surface-2: #262320;
+  --m-line: rgba(245, 241, 234, 0.10);
+  --m-line-2: rgba(245, 241, 234, 0.06);
+  --m-line-strong: rgba(245, 241, 234, 0.30);
+  --m-text: #f5f1ea;
+  --m-text-2: #ddd6cb;
+  --m-muted: #a79e91;
+  --m-muted-2: #7e776c;
+  --m-glass: rgba(28, 27, 25, 0.78);
+  --m-glass-strong: rgba(31, 29, 26, 0.88);
+  --m-glass-line: color-mix(in oklab, var(--m-amber) 24%, rgba(245, 241, 234, 0.10));
+  --m-scrim: rgba(5, 5, 8, 0.62);
+  --m-skel-base: #262320;
+}
+html:not([data-theme="light"]):not([data-accent]) .m-app {
+  --color-accent: #f5a524;
+  --color-accent-ink: #201503;
+  --color-accent-2: #ffc35c;
+  --color-focus: #ffc35c;
+  --m-amber: #f5a524;
+  --m-amber-ink: #201503;
+  --m-accent-2: #ffc35c;
+}
+
+/* Charcoal ground with a muted ember wash the glass can refract. */
+.m-app {
+  background:
+    radial-gradient(120% 42% at 92% -6%, color-mix(in oklab, var(--m-amber) 13%, transparent), transparent 62%),
+    radial-gradient(90% 34% at -10% 0%, color-mix(in oklab, var(--m-amber) 5%, transparent), transparent 60%),
+    var(--m-bg);
+}
+
+/* ── Header: brand row, then greeting + active count ───────────── */
+.m-header {
+  flex-direction: column; align-items: stretch; gap: 14px;
+  padding-top: calc(14px + env(safe-area-inset-top)); padding-bottom: 8px;
+  background: none;
+}
+.m-brand-row { display: flex; align-items: center; gap: 8px; }
+.m-brand-logo { display: grid; place-items: center; }
+.m-brand-name { font-size: 19px; font-weight: 650; letter-spacing: -0.02em; color: var(--m-text); }
+.m-header-text { position: relative; }
+.m-header-text h1, .m-header-sub { position: relative; z-index: 1; }
+.m-header h1 { font-size: 30px; font-weight: 650; letter-spacing: -0.03em; line-height: 1.08; }
+.m-header-sub { font-size: 13.5px; color: var(--m-muted); margin-top: 5px; }
+.m-header-wave {
+  position: absolute; right: 0; bottom: -4px; width: 132px; height: 46px;
+  pointer-events: none;
+}
+.m-header-wave path {
+  fill: none; stroke: var(--m-amber); stroke-width: 1.6;
+  stroke-linecap: round; opacity: 0.55;
+}
+.m-header-wave .m-header-wave-2 { opacity: 0.22; }
+
+/* ── Search pill + round filter button ─────────────────────────── */
+.m-search-wrap { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
+.m-search-row {
+  flex: 1; min-width: 0; margin-top: 0; gap: 8px;
+  border-radius: 999px; padding: 3px 8px 3px 16px;
+  background: linear-gradient(180deg, color-mix(in oklab, #fff 4%, transparent), transparent 55%),
+    color-mix(in oklab, var(--m-surface) 86%, transparent);
+  border-color: var(--m-line);
+  box-shadow: inset 0 1px 0 var(--m-edge-hi), inset 0 -1px 0 var(--m-edge-lo);
+}
+.m-search-row > svg { flex: none; color: var(--m-muted); }
+.m-search-row input { min-height: 42px; }
+.m-search-row input::placeholder { color: var(--m-muted-2); }
+.m-filter-btn {
+  position: relative; flex: none; width: 48px; height: 48px; cursor: pointer;
+  display: grid; place-items: center; border-radius: 50%;
+  background: linear-gradient(180deg, color-mix(in oklab, #fff 4%, transparent), transparent 55%),
+    color-mix(in oklab, var(--m-surface) 86%, transparent);
+  border: 1px solid var(--m-line); color: var(--m-muted);
+  box-shadow: inset 0 1px 0 var(--m-edge-hi), inset 0 -1px 0 var(--m-edge-lo);
+}
+
+/* ── Three stat cards: Speed / Storage / Active ────────────────── */
+.m-stat-cards {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px; margin: 14px 0 2px;
+}
+.m-stat-card {
+  display: flex; flex-direction: column; gap: 2px; min-width: 0;
+  padding: 12px; border-radius: 18px;
+  background: linear-gradient(180deg, color-mix(in oklab, #fff 5%, transparent), transparent 48%),
+    color-mix(in oklab, var(--color-accent) 4%, var(--m-surface));
+  border: 1px solid color-mix(in oklab, var(--color-accent) 14%, var(--m-line));
+  box-shadow: var(--m-card-shadow);
+}
+.m-stat-icon {
+  width: 34px; height: 34px; border-radius: 11px; margin-bottom: 6px;
+  display: grid; place-items: center; color: var(--m-amber);
+  background: linear-gradient(180deg, color-mix(in oklab, #fff 7%, transparent), transparent), var(--m-nav-wash);
+  box-shadow: inset 0 1px 0 var(--m-edge-hi), inset 0 0 0 1px color-mix(in oklab, var(--color-accent) 20%, transparent);
+}
+.m-stat-label { font-size: 12px; font-weight: 550; color: var(--m-muted); }
+.m-stat-value {
+  font-size: 21px; font-weight: 650; letter-spacing: -0.02em; line-height: 1.15;
+  color: var(--m-text); white-space: nowrap;
+}
+.m-stat-unit { font-size: 12px; font-weight: 550; color: var(--m-muted); }
+.m-stat-sub {
+  font-size: 11px; color: var(--m-muted-2); line-height: 1.3;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+
+/* ── Section heads ─────────────────────────────────────────────── */
+.m-home-section { font-size: 17px; margin: 20px 2px 10px; }
+.m-home-section-row { align-items: center; }
+.m-home-section-row .m-home-section { margin-bottom: 10px; }
+.m-section-count { color: var(--m-muted); font-size: 12.5px; margin: 20px 2px 10px; }
+.m-see-all {
+  border: 0; background: transparent; cursor: pointer;
+  color: var(--m-amber); font-size: 13px; font-weight: 600;
+  min-height: 40px; padding: 6px 2px; margin: 12px 0 4px;
+}
+
+/* ── Download cards: thumbnail, ring, circular pause ───────────── */
+.m-card { border-radius: 20px; padding: 13px 14px; }
+.m-card-top { align-items: center; gap: 10px; }
+.m-card-thumb, .m-thumb-wrap.m-card-thumb {
+  width: 58px; height: 48px; border-radius: 12px;
+}
+.m-card-kind {
+  width: 58px; height: 48px; border-radius: 12px;
+  flex-direction: column; gap: 1px;
+}
+.m-card-ext { font-size: 8.5px; font-weight: 700; letter-spacing: 0.08em; color: var(--m-muted); }
+.m-card-name {
+  font-size: 14.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  display: block; -webkit-line-clamp: unset;
+}
+.m-card-sub {
+  font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.m-ring { position: relative; flex: none; width: 40px; height: 40px; }
+.m-ring svg { width: 100%; height: 100%; transform: rotate(-90deg); display: block; }
+.m-ring-track {
+  fill: none; stroke-width: 4;
+  stroke: color-mix(in oklab, var(--m-muted) 32%, transparent);
+}
+.m-ring-arc {
+  fill: none; stroke-width: 4; stroke-linecap: round;
+  stroke: var(--m-amber); transition: stroke-dashoffset 0.3s linear;
+}
+.m-ring-done .m-ring-arc { stroke: var(--m-success); }
+.m-ring-label {
+  position: absolute; inset: 0; display: grid; place-items: center;
+  font-size: 10px; font-weight: 650; color: var(--m-text);
+}
+.m-ring-done .m-ring-label { color: var(--m-success); }
+.m-card-toggle {
+  flex: none; width: 40px; height: 40px; border-radius: 50%; cursor: pointer;
+  display: grid; place-items: center;
+  background: var(--m-raised); color: var(--m-amber);
+  border: 1px solid color-mix(in oklab, var(--color-accent) 26%, var(--m-line));
+  box-shadow: inset 0 1px 0 var(--m-edge-hi);
+}
+.m-card-dots { width: 32px; height: 40px; margin: 0 -4px 0 -6px; }
+.m-progress { height: 5px; border-radius: 3px; margin-top: 11px; }
+.m-progress-done .m-progress-fill { background: var(--m-success); }
+.m-meta-done {
+  display: inline-flex; align-items: center; gap: 4px;
+  color: var(--m-success); font-weight: 600;
+}
+.m-meta-action {
+  margin-left: auto; border: 0; background: transparent; cursor: pointer;
+  color: var(--m-muted); font: inherit; font-size: 12.5px; font-weight: 600;
+  min-height: 36px; padding: 6px 2px;
+}
+
+/* ── Quick Add paste card ──────────────────────────────────────── */
+.m-quick-add {
+  width: 100%; display: flex; align-items: center; gap: 12px; text-align: left;
+  margin-top: 16px; padding: 13px 14px; border-radius: 18px; cursor: pointer;
+  color: var(--m-text);
+  background: linear-gradient(180deg, color-mix(in oklab, #fff 5%, transparent), transparent 48%),
+    color-mix(in oklab, var(--color-accent) 5%, var(--m-surface));
+  border: 1px solid color-mix(in oklab, var(--color-accent) 16%, var(--m-line));
+  box-shadow: var(--m-card-shadow);
+}
+.m-quick-add-icon {
+  flex: none; width: 38px; height: 38px; border-radius: 12px;
+  display: grid; place-items: center; color: var(--m-amber);
+  background: linear-gradient(180deg, color-mix(in oklab, #fff 7%, transparent), transparent), var(--m-nav-wash);
+  box-shadow: inset 0 1px 0 var(--m-edge-hi), inset 0 0 0 1px color-mix(in oklab, var(--color-accent) 20%, transparent);
+}
+.m-quick-add-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.m-quick-add-title { font-size: 15px; font-weight: 650; letter-spacing: -0.01em; }
+.m-quick-add-sub { font-size: 12.5px; color: var(--m-muted); }
+.m-quick-add-arrow {
+  flex: none; width: 34px; height: 34px; border-radius: 50%;
+  display: grid; place-items: center; color: var(--m-amber);
+  border: 1px solid color-mix(in oklab, var(--color-accent) 34%, var(--m-line));
+  background: var(--m-nav-wash);
+}
+
+/* ── Category chips ────────────────────────────────────────────── */
+.m-cat-chips { margin: 14px -4px 2px; }
+.m-cat-chips .m-chip { min-height: 40px; padding: 8px 17px; font-size: 13.5px; }
+
+/* ── Bottom nav: approved Home · + · Settings, concept glass ───── */
+.m-nav { border-radius: 26px; }
+.m-nav-on .m-nav-icon {
+  background: linear-gradient(180deg, color-mix(in oklab, #fff 8%, transparent), transparent), var(--m-nav-wash);
+}
+
+/* ── Small / large widths ──────────────────────────────────────── */
+@media (max-width: 360px) {
+  .m-header h1 { font-size: 26px; }
+  .m-header-wave { width: 104px; }
+  .m-stat-cards { gap: 8px; }
+  .m-stat-card { padding: 10px; border-radius: 16px; }
+  .m-stat-value { font-size: 18px; }
+  .m-card { padding: 12px; }
+  .m-card-top { gap: 8px; }
+  .m-card-thumb, .m-thumb-wrap.m-card-thumb, .m-card-kind { width: 50px; height: 44px; }
+  .m-ring { width: 36px; height: 36px; }
+  .m-card-toggle { width: 38px; height: 38px; }
+  .m-card-dots { width: 28px; }
+}
+@media (min-width: 600px) {
+  .m-header h1 { font-size: 34px; }
+  .m-stat-value { font-size: 24px; }
+  .m-stat-card { padding: 16px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .m-ring-arc { transition: none !important; }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .m-app { background: var(--m-bg); }
+  .m-search-row, .m-filter-btn { background: var(--m-surface); }
+}
+@media (forced-colors: active) {
+  .m-stat-card, .m-quick-add, .m-search-row, .m-filter-btn {
+    border: 1px solid CanvasText; box-shadow: none; background: Canvas;
+  }
+  .m-ring-arc { stroke: Highlight; forced-color-adjust: none; }
+  .m-ring-track { stroke: CanvasText; }
+  .m-header-wave { display: none; }
+  .m-card-toggle, .m-quick-add-arrow { border-color: CanvasText; background: ButtonFace; color: ButtonText; }
+}
+.m-bell{position:relative;display:grid;place-items:center;width:40px;height:40px;border-radius:13px;border:1px solid var(--m-border);background:var(--m-ember);color:var(--m-text)}.m-bell-dot{position:absolute;top:8px;right:9px;width:7px;height:7px;border-radius:50%;background:var(--color-accent,#f5a524)}
+.m-brand-row .spacer{flex:1}.m-bell{margin-left:auto}

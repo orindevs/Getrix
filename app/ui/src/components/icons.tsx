@@ -44,6 +44,10 @@ export const CalendarIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><rec
 export const GlobeIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><circle cx="12" cy="12" r="8.5" /><path d="M3.5 12h17" /><path d="M12 3.5c2.4 2.3 3.6 5.2 3.6 8.5s-1.2 6.2-3.6 8.5c-2.4-2.3-3.6-5.2-3.6-8.5s1.2-6.2 3.6-8.5z" /></svg>);
 export const SlidersIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><path d="M4 7h9M17 7h3M4 12h3M11 12h9M4 17h11M19 17h1" /><circle cx="15" cy="7" r="2" /><circle cx="9" cy="12" r="2" /><circle cx="17" cy="17" r="2" /></svg>);
 export const AlertIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><path d="M12 4l9.5 16h-19z" /><path d="M12 10v4.5M12 17.2h.01" strokeWidth={2.2} /></svg>);
+export const BellIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><path d="M6 16v-5a6 6 0 0 1 12 0v5l1.5 3h-15z" /><path d="M10 21a2.2 2.2 0 0 0 4 0" /></svg>);
+export const GridIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><rect x="4" y="4" width="7" height="7" rx="1.5" /><rect x="13" y="4" width="7" height="7" rx="1.5" /><rect x="4" y="13" width="7" height="7" rx="1.5" /><rect x="13" y="13" width="7" height="7" rx="1.5" /></svg>);
+export const StarIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><path d="M12 4l2.3 4.9 5.4.7-4 3.8 1 5.3L12 16.2 7.3 18.7l1-5.3-4-3.8 5.4-.7z" /></svg>);
+export const CheckCircleIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><circle cx="12" cy="12" r="8.5" /><path d="M8.5 12.5l2.5 2.5 4.5-5" /></svg>);
 export const FileIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><path d="M6 3h8l4 4v14H6z" /><path d="M14 3v4h4" /></svg>);
 
 /** Browser glyphs for Settings → Browsers (P0): simplified stroke marks

@@ -4,7 +4,10 @@ import { toast } from "sonner";
 import { useStore } from "../lib/store";
 import { errText, isTauriRuntime } from "../lib/transport";
 import { Button, IconButton } from "./Button";
-import { CheckIcon, MenuIcon, PlusIcon, SearchIcon } from "./icons";
+import { BellIcon, CheckIcon, DownloadIcon, MenuIcon, SearchIcon } from "./icons";
+import { formatSpeed } from "../lib/format";
+import { useConceptStats } from "./ConceptHome";
+import { useEasedNumber } from "../lib/useEasedNumber";
 import { Wordmark } from "./Logo";
 import { useTranslation } from "react-i18next";
 
@@ -229,6 +232,9 @@ export function TopBar() {
   const clipboardUrl = useStore((s) => s.clipboardUrl);
   const isMac = /Mac/i.test(navigator.platform);
   const view = useStore((s) => s.view);
+  const setPaletteOpen = useStore((s) => s.setPaletteOpen);
+  const conceptStats = useConceptStats();
+  const easedSpeed = useEasedNumber(conceptStats.speed);
   const [searchFocused, setSearchFocused] = useState(false);
 
   const trimmedQuery = searchQuery.trim();
@@ -253,7 +259,7 @@ export function TopBar() {
             id="topbar-search"
             className="input"
             type="search"
-            placeholder={t("toolbar.search_hint")}
+            placeholder={t("toolbar.search_hint_concept", { defaultValue: "Search downloads, links…" })}
             aria-label={t("toolbar.search")}
             title={t("toolbar.search_help")}
             value={searchQuery}
@@ -265,6 +271,10 @@ export function TopBar() {
               }
             }}
           />
+          <button type="button" className="search-kbd" aria-label="Open command palette"
+            title="Command palette" onClick={() => setPaletteOpen(true)}>
+            {isMac ? "⌘ K" : "Ctrl K"}
+          </button>
         </div>
         {chipsOpen ? <SearchFilterChips /> : null}
       </div>
@@ -278,9 +288,13 @@ export function TopBar() {
         </Button>
       ) : null}
       <div className="spacer" data-tauri-drag-region />
-      <Button variant="primary" aria-label={t("toolbar.add_download")} onClick={() => openAdd(clipboardUrl ?? undefined, { deferProbe: Boolean(clipboardUrl) })}>
-        <PlusIcon width={18} height={18} /> <span className="topbar-add-label">{t("toolbar.add_download")}</span><span className="topbar-add-short" aria-hidden="true">{t("toolbar.add")}</span>
-      </Button>
+      <span className="speed-pill" aria-label={`Download speed ${formatSpeed(easedSpeed)}`}>
+        <DownloadIcon /> {formatSpeed(easedSpeed)}
+      </span>
+      <button type="button" className="topbar-bell" aria-label="Notifications" title="Notifications"
+        onClick={() => useStore.getState().setView("settings", "notifications")}>
+        <BellIcon width={18} height={18} /><span className="topbar-bell-dot" aria-hidden="true" />
+      </button>
       {!isMac ? <WindowControls /> : null}
     </header>
   );

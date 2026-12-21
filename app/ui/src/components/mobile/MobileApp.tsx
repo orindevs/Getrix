@@ -5,6 +5,7 @@
 // destination via the android_* Tauri commands).
 import "../../styles/mobile.css";
 import "../../styles/mobile-density.css";
+import "../../styles/mobile-concept.css";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Toaster, toast } from "sonner";
@@ -15,9 +16,9 @@ import { errText, getTransport, isTauriRuntime } from "../../lib/transport";
 import type { MediaFormat, MediaProbeInfo, ThemePref, ViewDownload } from "../../lib/types";
 import { LogoMark } from "../Logo";
 import {
-  AlertIcon, CalendarIcon, CheckIcon, CopyIcon, DownloadIcon,
-  DotsIcon, FilmIcon, FolderIcon, LayersIcon, LinkIcon, ListIcon,
-  HomeIcon, MagnetIcon, PauseIcon, PlayIcon, PlusIcon, SlidersIcon, TrashIcon, XIcon,
+  AlertIcon, BellIcon, CalendarIcon, CheckIcon, ChevronRightIcon, CopyIcon, DownloadIcon,
+  DotsIcon, FilmIcon, FolderIcon, GaugeIcon, LayersIcon, LinkIcon, ListIcon,
+  HomeIcon, MagnetIcon, PauseIcon, PlayIcon, PlusIcon, SearchIcon, SlidersIcon, TrashIcon, XIcon,
 } from "../icons";
 import { OrganizeView } from "./Organize";
 import { MediaToolsPanel } from "./MediaToolsPanel";
@@ -215,9 +216,9 @@ function Sheet({ title, onClose, children }: { title: string; onClose: () => voi
   );
 }
 
-function ProgressBar({ value, label }: { value: number | null; label: string }) {
+function ProgressBar({ value, label, done = false }: { value: number | null; label: string; done?: boolean }) {
   return (
-    <div className="m-progress" role="progressbar" aria-label={label}
+    <div className={done ? "m-progress m-progress-done" : "m-progress"} role="progressbar" aria-label={label}
       aria-valuemin={0} aria-valuemax={100}
       aria-valuenow={value === null ? undefined : Math.round(value * 100)}>
       <div
@@ -226,6 +227,65 @@ function ProgressBar({ value, label }: { value: number | null; label: string }) 
       />
     </div>
   );
+}
+
+/** Concept progress ring (48px class, 4px stroke): real percentage in
+ *  the middle, ember arc; unknown totals show an em dash on a faint
+ *  full track rather than an invented percentage. */
+function ProgressRing({ value, done = false }: { value: number | null; done?: boolean }) {
+  const r = 16;
+  const c = 2 * Math.PI * r;
+  const frac = value === null ? 0 : Math.min(1, Math.max(0, value));
+  return (
+    <span className={done ? "m-ring m-ring-done" : "m-ring"} aria-hidden="true">
+      <svg viewBox="0 0 40 40" width="40" height="40">
+        <circle className="m-ring-track" cx="20" cy="20" r={r} />
+        {value !== null && (
+          <circle className="m-ring-arc" cx="20" cy="20" r={r}
+            strokeDasharray={c} strokeDashoffset={c * (1 - frac)} />
+        )}
+      </svg>
+      <span className="m-ring-label mono">
+        {done ? <CheckIcon width={14} height={14} />
+          : value === null ? "—" : `${Math.round(frac * 100)}%`}
+      </span>
+    </span>
+  );
+}
+
+/** Time-of-day greeting, no name — Getrix has no account/profile. */
+function greeting(): string {
+  const h = new Date().getHours();
+  if (h >= 5 && h < 12) return "Good morning";
+  if (h >= 12 && h < 17) return "Good afternoon";
+  return "Good evening";
+}
+
+/** Concept category chips, classified from the real filename/URL
+ *  extension (media jobs without a filename yet count as Video, or
+ *  Music when the job mode says audio). */
+type CatFilter = "all" | "video" | "music" | "docs" | "images";
+const CAT_EXTS: Record<Exclude<CatFilter, "all">, ReadonlySet<string>> = {
+  video: new Set(["mp4", "mkv", "webm", "mov", "avi", "m4v", "ts", "flv", "wmv", "3gp", "mpg", "mpeg"]),
+  music: new Set(["mp3", "m4a", "aac", "flac", "ogg", "opus", "wav", "wma", "aiff"]),
+  docs: new Set(["pdf", "doc", "docx", "txt", "md", "epub", "xls", "xlsx", "ppt", "pptx", "csv", "odt", "rtf", "mobi"]),
+  images: new Set(["jpg", "jpeg", "png", "gif", "webp", "svg", "bmp", "avif", "heic", "heif", "tiff"]),
+};
+function extOf(...names: (string | null | undefined)[]): string {
+  for (const name of names) {
+    if (!name) continue;
+    const clean = name.split(/[?#]/)[0] ?? "";
+    const base = clean.split(/[\\/]/).pop() ?? "";
+    const dot = base.lastIndexOf(".");
+    if (dot > 0 && dot < base.length - 1) return base.slice(dot + 1).toLowerCase();
+  }
+  return "";
+}
+function catOfExt(ext: string): Exclude<CatFilter, "all"> | null {
+  for (const cat of ["video", "music", "docs", "images"] as const) {
+    if (CAT_EXTS[cat].has(ext)) return cat;
+  }
+  return null;
 }
 
 /** Private downloads: backend row flag (`private` on add params; the
@@ -600,37 +660,47 @@ function DownloadCard({ d, index = 0, onOpen, showThumbs = true }: { d: ViewDown
                 {d.source === "torrent" ? <MagnetIcon width={18} height={18} />
                   : d.source === "media" ? <FilmIcon width={18} height={18} />
                   : <DownloadIcon width={18} height={18} />}
+                {extOf(d.name, d.filename, d.url) && (
+                  <span className="m-card-ext">{extOf(d.name, d.filename, d.url).toUpperCase().slice(0, 4)}</span>
+                )}
               </span>}
           <div className="m-card-main">
             <p className="m-card-name">{d.name}</p>
             <p className="m-card-sub">
               {isPrivateRow(d) ? "Private · " : ""}
-              {d.source === "torrent" ? "Torrent · " : d.source === "media" ? "Media · " : ""}
-              {STATE_LABEL[d.state] ?? d.state}
+              {formatBytes(d.size ?? d.downloaded)}
+              {d.source === "torrent" ? " · Torrent" : d.source === "media" ? " · Media" : ""}
+              {` · ${STATE_LABEL[d.state] ?? d.state}`}
               {d.torrent ? ` · ${d.torrent.peers} peers` : hostOf(d.final_url ?? d.url) ? ` · ${hostOf(d.final_url ?? d.url)}` : ""}
             </p>
           </div>
+          <ProgressRing value={d.state === "completed" ? 1 : d.progress} done={d.state === "completed"} />
           {(isActive || canResume) && (
-            <button type="button" className="m-icon-btn m-card-toggle"
+            <button type="button" className="m-card-toggle"
               aria-label={isActive ? `Pause ${d.name}` : `Resume ${d.name}`}
               onPointerDown={(e) => e.stopPropagation()}
               onClick={(e) => { e.stopPropagation(); toggle(); }}>
-              {isActive ? <PauseIcon width={16} height={16} /> : <PlayIcon width={16} height={16} />}
+              {isActive ? <PauseIcon width={15} height={15} /> : <PlayIcon width={15} height={15} />}
             </button>
           )}
-          <button type="button" className="m-icon-btn" aria-label={`Details for ${d.name}`}
+          <button type="button" className="m-icon-btn m-card-dots" aria-label={`Details for ${d.name}`}
             onPointerDown={(e) => e.stopPropagation()}
             onClick={(e) => { e.stopPropagation(); onOpen(d.id); }}>
             <DotsIcon width={18} height={18} />
           </button>
         </div>
-        {d.state !== "completed" && <ProgressBar value={d.progress} label={`Progress: ${d.name}`} />}
+        <ProgressBar value={d.state === "completed" ? 1 : d.progress}
+          label={`Progress: ${d.name}`} done={d.state === "completed"} />
         <p className="m-card-meta mono">
-          <span>{formatBytes(d.downloaded)}{d.size !== null ? ` / ${formatBytes(d.size)}` : ""}</span>
-          {d.progress !== null && d.state !== "completed" && <span>{Math.round(d.progress * 100)}%</span>}
-          {isActive && <span>{formatSpeed(d.torrent?.down_speed ?? d.speedBps)}</span>}
-          {isActive && d.etaSeconds !== null && <span>ETA {formatEta(d.etaSeconds)}</span>}
-          {d.torrent && <span>↑ {formatSpeed(d.torrent.up_speed)}</span>}
+          {d.state === "completed"
+            ? <span className="m-meta-done"><CheckIcon width={13} height={13} /> Completed</span>
+            : <>
+                <span>{formatBytes(d.downloaded)}{d.size !== null ? ` / ${formatBytes(d.size)}` : ""}</span>
+                {d.progress !== null && <span>{Math.round(d.progress * 100)}%</span>}
+                {isActive && <span>{formatSpeed(d.torrent?.down_speed ?? d.speedBps)}</span>}
+                {isActive && d.etaSeconds !== null && <span>ETA {formatEta(d.etaSeconds)}</span>}
+                {d.torrent && <span>↑ {formatSpeed(d.torrent.up_speed)}</span>}
+              </>}
         </p>
         {d.state === "failed" && d.error && <p className="m-card-error">{d.error.message}</p>}
       </article>
@@ -1840,7 +1910,7 @@ function AddSheet({ initialUrl, initialFile, onClose, quick = QUICK_DEFAULTS, so
           <span className="m-input-row">
             <textarea
               value={text} rows={2} autoCapitalize="off" autoCorrect="off"
-              placeholder="YouTube, magnet, .torrent or https://…/file.zip"
+              placeholder={IS_PLAY_SAFE ? "Social media, magnet, .torrent or https://…/file.zip" : "YouTube, magnet, .torrent or https://…/file.zip"}
               onChange={(e) => { setText(e.target.value); setFile(null); setOverride(null); setError(""); }}
             />
             <button type="button" className="m-btn m-btn-small"
@@ -1987,28 +2057,50 @@ function MediaJobCard({ job, index = 0, showThumbs = true }: { job: MediaJobRow;
       <div className="m-card-top">
         {thumb
           ? <Thumb className="m-card-thumb" src={thumb} />
-          : <span className="m-card-kind" aria-hidden="true"><FilmIcon width={18} height={18} /></span>}
+          : <span className="m-card-kind" aria-hidden="true">
+              <FilmIcon width={18} height={18} />
+              {extOf(p.filename, job.final_path) && (
+                <span className="m-card-ext">{extOf(p.filename, job.final_path).toUpperCase().slice(0, 4)}</span>
+              )}
+            </span>}
         <div className="m-card-main">
           <p className="m-card-name">{title}</p>
-          <p className="m-card-sub">Media · {MEDIA_STAGE[job.state] ?? job.state}
-            {hostOf(job.url) ? ` · ${hostOf(job.url)}` : ""}</p>
+          <p className="m-card-sub">
+            {(p.total_bytes ?? p.downloaded_bytes) !== null
+              ? `${formatBytes(p.total_bytes ?? p.downloaded_bytes)} · ` : ""}
+            Media · {MEDIA_STAGE[job.state] ?? job.state}
+            {hostOf(job.url) ? ` · ${hostOf(job.url)}` : ""}
+          </p>
         </div>
-      </div>
-      {active && <ProgressBar value={pct} label={`Progress: ${title}`} />}
-      <p className="m-card-meta mono">
-        {p.downloaded_bytes !== null && (
-          <span>{formatBytes(p.downloaded_bytes)}{p.total_bytes ? ` / ${formatBytes(p.total_bytes)}` : ""}</span>
+        <ProgressRing value={job.state === "done" ? 1 : pct} done={job.state === "done"} />
+        {(active || job.state === "paused") && (
+          <button type="button" className="m-card-toggle"
+            aria-label={active ? `Pause ${title}` : `Resume ${title}`}
+            onClick={() => act(active ? "media_pause" : "media_resume")}>
+            {active ? <PauseIcon width={15} height={15} /> : <PlayIcon width={15} height={15} />}
+          </button>
         )}
-        {pct !== null && active && <span>{Math.round(pct * 100)}%</span>}
-        {active && p.speed ? <span>{formatSpeed(p.speed)}</span> : null}
-        {active && p.eta_seconds ? <span>ETA {formatEta(p.eta_seconds)}</span> : null}
+      </div>
+      {(active || job.state === "paused" || job.state === "done") && (
+        <ProgressBar value={job.state === "done" ? 1 : pct}
+          label={`Progress: ${title}`} done={job.state === "done"} />
+      )}
+      <p className="m-card-meta mono">
+        {job.state === "done"
+          ? <span className="m-meta-done"><CheckIcon width={13} height={13} /> Completed</span>
+          : <>
+              {p.downloaded_bytes !== null && (
+                <span>{formatBytes(p.downloaded_bytes)}{p.total_bytes ? ` / ${formatBytes(p.total_bytes)}` : ""}</span>
+              )}
+              {pct !== null && active && <span>{Math.round(pct * 100)}%</span>}
+              {active && p.speed ? <span>{formatSpeed(p.speed)}</span> : null}
+              {active && p.eta_seconds ? <span>ETA {formatEta(p.eta_seconds)}</span> : null}
+            </>}
+        {(active || job.state === "paused") && (
+          <button type="button" className="m-meta-action" onClick={() => act("media_cancel")}>Cancel</button>
+        )}
       </p>
       {job.state === "failed" && job.error_message && <p className="m-card-error">{job.error_message}</p>}
-      <div className="m-btn-row">
-        {active && <button type="button" className="m-btn m-btn-small" onClick={() => act("media_pause")}>Pause</button>}
-        {job.state === "paused" && <button type="button" className="m-btn m-btn-small" onClick={() => act("media_resume")}>Resume</button>}
-        {(active || job.state === "paused") && <button type="button" className="m-btn m-btn-small" onClick={() => act("media_cancel")}>Cancel</button>}
-      </div>
     </article>
   );
 }
@@ -2020,7 +2112,9 @@ type ListFilter = "all" | "media" | "torrents" | "direct" | "active" | "done";
  *  Direct files, media jobs and torrents share the list; adding
  *  happens only via the center + smart sheet. */
 function HomeTab({ onOpen, onAdd, showThumbs = true }: {
-  onOpen: (id: string) => void; onAdd: () => void; showThumbs?: boolean;
+  onOpen: (id: string) => void;
+  onAdd: (initial?: string, source?: AddSource) => void;
+  showThumbs?: boolean;
 }) {
   const downloads = useStore((s) => s.downloads);
   const jobs = useStore((s) => s.mediaJobs);
@@ -2029,7 +2123,10 @@ function HomeTab({ onOpen, onAdd, showThumbs = true }: {
   const ready = useStore((s) => s.ready);
   const snapshotUnavailable = useStore((s) => s.snapshotUnavailable || s.snapshotListenerFailed);
   const [filter, setFilter] = useState<ListFilter>("all");
+  const [cat, setCat] = useState<CatFilter>("all");
   const [query, setQuery] = useState("");
+  const diskFree = useStore((s) => s.diskFreeBytes);
+  const refreshDiskFree = useStore((s) => s.refreshDiskFree);
   const [sort, setSort] = useState<"newest" | "name" | "size" | "progress">("newest");
   const queues = useStore((s) => s.queues);
   const categories = useStore((s) => s.categories);
@@ -2043,6 +2140,13 @@ function HomeTab({ onOpen, onAdd, showThumbs = true }: {
     const t = window.setInterval(() => void refreshJobs(), 2000);
     return () => window.clearInterval(t);
   }, [refreshJobs]);
+
+  // Storage stat is the real free space on the download storage.
+  useEffect(() => {
+    void refreshDiskFree();
+    const t = window.setInterval(() => void refreshDiskFree(), 60_000);
+    return () => window.clearInterval(t);
+  }, [refreshDiskFree]);
 
   const kindOf = (d: ViewDownload): "media" | "torrents" | "direct" =>
     d.source === "torrent" ? "torrents" : d.source === "media" ? "media" : "direct";
@@ -2059,9 +2163,17 @@ function HomeTab({ onOpen, onAdd, showThumbs = true }: {
 
   const q = query.trim().toLowerCase();
   const orgFiltered = queueFilter !== "__all__" || categoryFilter !== "__all__";
+  const catOfDownload = (d: ViewDownload): Exclude<CatFilter, "all"> | null =>
+    catOfExt(extOf(d.name, d.filename, d.final_url, d.url))
+    ?? (d.source === "media" ? "video" : null);
+  const catOfJob = (j: (typeof jobs)[number]): Exclude<CatFilter, "all"> =>
+    catOfExt(extOf(j.progress.filename, j.final_path))
+    ?? ((j.mode ?? "").toLowerCase().includes("audio") ? "music" : "video");
+
   const shownDownloads = useMemo(() => {
     const rows = downloads.filter((d) =>
-      (filter === "all" ? true
+      (cat === "all" || catOfDownload(d) === cat)
+      && (filter === "all" ? true
       : filter === "active" ? ACTIVE.has(d.state)
       : filter === "done" ? d.state === "completed"
       : kindOf(d) === filter)
@@ -2078,12 +2190,13 @@ function HomeTab({ onOpen, onAdd, showThumbs = true }: {
     };
     return [...rows].sort(by[sort]);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [downloads, filter, q, sort, queueFilter, categoryFilter]);
+  }, [downloads, filter, cat, q, sort, queueFilter, categoryFilter]);
 
   const shownJobs = useMemo(() => {
     if (orgFiltered) return [];
     const rows = jobs.filter((j) =>
-      (filter === "all" || filter === "media" ? true
+      (cat === "all" || catOfJob(j) === cat)
+      && (filter === "all" || filter === "media" ? true
       : filter === "active" ? MEDIA_ACTIVE.has(j.state)
       : filter === "done" ? j.state === "done"
       : false)
@@ -2100,7 +2213,8 @@ function HomeTab({ onOpen, onAdd, showThumbs = true }: {
         - (a.progress.total_bytes ?? a.progress.downloaded_bytes ?? 0));
     }
     return rows;
-  }, [jobs, filter, q, sort, orgFiltered]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [jobs, filter, cat, q, sort, orgFiltered]);
 
   // Home sections: everything still in flight (incl. paused) first,
   // finished rows under History with their own completed/failed filter.
@@ -2116,54 +2230,87 @@ function HomeTab({ onOpen, onAdd, showThumbs = true }: {
       : historyFilter === "completed" ? j.state === "done" : j.state !== "done"));
   const allFinishedD = downloads.filter(finishedD);
   const allFinishedJ = jobs.filter(finishedJ);
-  const completedCount = allFinishedD.filter((d) => d.state === "completed").length
-    + allFinishedJ.filter((j) => j.state === "done").length;
-  const failedCount = allFinishedD.length + allFinishedJ.length - completedCount;
-  const totalBytes = allFinishedD.reduce((n, d) => n + (d.size ?? d.downloaded), 0)
-    + allFinishedJ.reduce((n, j) => n + (j.progress.total_bytes ?? j.progress.downloaded_bytes ?? 0), 0);
-  const stats: [string, string][] = [
-    ["Completed", String(completedCount)],
-    ["Downloaded", formatBytes(totalBytes)],
-    ["Failed", String(failedCount)],
-    ["In library", String(downloads.length + jobs.length)],
-  ];
   const activeTotal = activeDownloads.length + activeJobs.length;
   const historyTotal = historyDownloads.length + historyJobs.length;
   const hasHistory = allFinishedD.length + allFinishedJ.length > 0;
+
+  // Concept stat cards, all real: live total speed, free space on the
+  // download storage (no device total is exposed, so no invented %),
+  // and the active count against the whole library.
+  const speedParts: (number | null)[] = [
+    ...downloads.filter((d) => ACTIVE.has(d.state)).map((d) => d.torrent?.down_speed ?? d.speedBps),
+    ...jobs.filter((j) => MEDIA_ACTIVE.has(j.state)).map((j) => j.progress.speed),
+  ];
+  const totalSpeed = speedParts.length === 0 ? 0
+    : speedParts.every((v) => v === null) ? null
+    : speedParts.reduce<number>((n, v) => n + (v ?? 0), 0);
+  const loading = !ready && isTauriRuntime() && downloads.length === 0 && jobs.length === 0;
+  const splitUnit = (text: string): [string, string] => {
+    const at = text.lastIndexOf(" ");
+    return at > 0 ? [text.slice(0, at), text.slice(at + 1)] : [text, ""];
+  };
+  const [speedValue, speedUnit] = loading || totalSpeed === null
+    ? ["—", ""] : splitUnit(formatSpeed(totalSpeed));
+  const [storageValue, storageUnit] = diskFree === null
+    ? ["—", ""] : splitUnit(formatBytes(diskFree));
+  const statCards = [
+    { id: "speed", label: "Speed", Icon: GaugeIcon, value: speedValue, unit: speedUnit,
+      sub: counts.active > 0 ? "downloading now" : "nothing downloading" },
+    { id: "storage", label: "Storage", Icon: LayersIcon, value: storageValue, unit: storageUnit,
+      sub: diskFree === null ? "free space unknown" : "free space" },
+    { id: "active", label: "Active", Icon: DownloadIcon,
+      value: loading ? "—" : String(counts.active), unit: "",
+      sub: `of ${downloads.length + jobs.length} total` },
+  ];
 
   const chips: [ListFilter, string][] = [
     ["all", "All"], ["media", "Media"], ["torrents", "Torrents"],
     ["direct", "Direct"], ["active", "Active"], ["done", "Done"],
   ];
+  const catChips: [CatFilter, string][] = [
+    ["all", "All"], ["video", "Video"], ["music", "Music"], ["docs", "Docs"], ["images", "Images"],
+  ];
   const empty = activeTotal === 0 && historyTotal === 0;
   const filtersActive = filter !== "all" || sort !== "newest" || orgFiltered;
+  const anyFilter = filtersActive || cat !== "all" || q !== "";
   const resetFilters = () => {
-    setFilter("all"); setSort("newest");
+    setFilter("all"); setSort("newest"); setCat("all"); setQuery("");
     setQueueFilter("__all__"); setCategoryFilter("__all__");
+  };
+  const quickAdd = async () => {
+    const pasted = await pasteFromClipboard();
+    if (pasted) onAdd(pasted, "clipboard");
+    else onAdd();
   };
   return (
     <>
-      {downloads.length + jobs.length > 0 && (
-        <div className="m-stats-strip" aria-label="Download statistics">
-          {stats.map(([label, value]) => (
-            <div key={label} className="m-stat-mini"><strong>{value}</strong><span>{label}</span></div>
-          ))}
+      <div className="m-search-wrap">
+        <div className="m-search-row">
+          <SearchIcon width={17} height={17} />
+          <input type="search" value={query} placeholder="Search downloads…"
+            aria-label="Search downloads by name or link" autoCapitalize="off" autoCorrect="off"
+            onChange={(e) => setQuery(e.target.value)} />
+          {query && (
+            <button type="button" className="m-icon-btn" aria-label="Clear search"
+              onClick={() => setQuery("")}><XIcon width={16} height={16} /></button>
+          )}
         </div>
-      )}
-      <div className="m-search-row">
-        <input type="search" value={query} placeholder="Search name or link"
-          aria-label="Search downloads by name or link" autoCapitalize="off" autoCorrect="off"
-          onChange={(e) => setQuery(e.target.value)} />
-        {query && (
-          <button type="button" className="m-icon-btn" aria-label="Clear search"
-            onClick={() => setQuery("")}><XIcon width={16} height={16} /></button>
-        )}
-        <button type="button" className="m-icon-btn m-filter-btn"
+        <button type="button" className="m-filter-btn"
           aria-label={filtersActive ? "Filter and sort (active)" : "Filter and sort"}
           aria-haspopup="dialog" onClick={() => setFilterOpen(true)}>
           <SlidersIcon width={19} height={19} />
           {filtersActive && <span className="m-filter-dot" aria-hidden="true" />}
         </button>
+      </div>
+      <div className="m-stat-cards" aria-label="Download statistics">
+        {statCards.map(({ id, label, Icon, value, unit, sub }) => (
+          <div key={id} className="m-stat-card">
+            <span className="m-stat-icon" aria-hidden="true"><Icon width={17} height={17} /></span>
+            <span className="m-stat-label">{label}</span>
+            <strong className="m-stat-value">{value}{unit && <span className="m-stat-unit"> {unit}</span>}</strong>
+            <span className="m-stat-sub">{sub}</span>
+          </div>
+        ))}
       </div>
       {filterOpen && (
         <Sheet title="Filter & sort" onClose={() => setFilterOpen(false)}>
@@ -2226,55 +2373,75 @@ function HomeTab({ onOpen, onAdd, showThumbs = true }: {
       {jobsStatus === "unavailable" && (filter === "all" || filter === "media") && (
         <p className="m-banner" role="status">Media status is unavailable right now.</p>
       )}
-      {!ready && isTauriRuntime() && downloads.length === 0 && jobs.length === 0 ? (
+      {loading ? (
         <HomeSkeleton />
-      ) : empty ? (
+      ) : activeTotal > 0 ? (
+        <section aria-label="Active downloads">
+          <div className="m-home-section-row">
+            <h2 className="m-home-section">Active Now</h2>
+            {anyFilter
+              ? <button type="button" className="m-see-all" onClick={resetFilters}>See all</button>
+              : <span className="m-section-count mono">{activeTotal}</span>}
+          </div>
+          <div className="m-card-list">
+            {activeJobs.map((job, i) => <MediaJobCard key={job.id} job={job} index={i} showThumbs={showThumbs} />)}
+            {activeDownloads.map((d, i) => <DownloadCard key={d.id} d={d} index={i} onOpen={onOpen} showThumbs={showThumbs} />)}
+          </div>
+        </section>
+      ) : null}
+      <button type="button" className="m-quick-add" onClick={() => void quickAdd()}>
+        <span className="m-quick-add-icon" aria-hidden="true"><LinkIcon width={17} height={17} /></span>
+        <span className="m-quick-add-main">
+          <span className="m-quick-add-title">Quick Add</span>
+          <span className="m-quick-add-sub">Paste a link to download</span>
+        </span>
+        <span className="m-quick-add-arrow" aria-hidden="true"><ChevronRightIcon width={17} height={17} /></span>
+      </button>
+      <div className="m-chip-row m-chip-scroll m-cat-chips" role="group" aria-label="Filter by category">
+        {catChips.map(([c, label]) => (
+          <button key={c} type="button" aria-pressed={cat === c}
+            className={cat === c ? "m-chip m-chip-on" : "m-chip"} onClick={() => setCat(c)}>
+            {label}
+          </button>
+        ))}
+      </div>
+      {!loading && empty ? (
         <div className="m-empty">
           <DownloadIcon width={28} height={28} />
           <p>{q ? `No downloads match “${query.trim()}”.`
+            : cat !== "all" ? `No ${catChips.find(([c]) => c === cat)?.[1].toLowerCase() ?? cat} downloads yet.`
             : orgFiltered ? "No downloads in this queue/category selection."
             : filter === "all" ? "No downloads yet." : `No ${filter} downloads.`}</p>
-          <p className="m-note">Tap the + button and paste any link — video, torrent or file — or share one to Getrix from another app.</p>
-          <button type="button" className="m-btn m-btn-primary" onClick={onAdd}>Add download</button>
-        </div>
-      ) : (
-        <>
-          {activeTotal > 0 && (
-            <section aria-label="Active downloads">
-              <h2 className="m-home-section">Active <span className="mono">{activeTotal}</span></h2>
-              <div className="m-card-list">
-                {activeJobs.map((job, i) => <MediaJobCard key={job.id} job={job} index={i} showThumbs={showThumbs} />)}
-                {activeDownloads.map((d, i) => <DownloadCard key={d.id} d={d} index={i} onOpen={onOpen} showThumbs={showThumbs} />)}
-              </div>
-            </section>
+          <p className="m-note">Tap Quick Add or the + button and paste any link — video, torrent or file — or share one to Getrix from another app.</p>
+          {anyFilter && (
+            <button type="button" className="m-btn" onClick={resetFilters}>Clear filters</button>
           )}
-          {(historyTotal > 0 || (hasHistory && filter !== "active")) && (
-            <section aria-label="History">
-              <div className="m-home-section-row">
-                <h2 className="m-home-section">History <span className="mono">{historyTotal}</span></h2>
-                <div className="m-chip-row" role="tablist" aria-label="Filter history">
-                  {([["all", "All"], ["completed", "Completed"], ["failed", "Failed"]] as const).map(([f, label]) => (
-                    <button key={f} type="button" role="tab" aria-selected={historyFilter === f}
-                      className={historyFilter === f ? "m-chip m-chip-small m-chip-on" : "m-chip m-chip-small"}
-                      onClick={() => setHistoryFilter(f)}>
-                      {label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-              {historyTotal === 0 ? (
-                <p className="m-note">Nothing {historyFilter} here yet.</p>
-              ) : (
-                <div className="m-card-list">
-                  {historyJobs.map((job, i) => <MediaJobCard key={job.id} job={job} index={i} showThumbs={showThumbs} />)}
-                  {historyDownloads.map((d, i) => <DownloadCard key={d.id} d={d} index={i} onOpen={onOpen} showThumbs={showThumbs} />)}
-                </div>
-              )}
-            </section>
+        </div>
+      ) : !loading && (historyTotal > 0 || (hasHistory && filter !== "active")) ? (
+        <section aria-label="History">
+          <div className="m-home-section-row">
+            <h2 className="m-home-section">History <span className="mono">{historyTotal}</span></h2>
+            <div className="m-chip-row" role="tablist" aria-label="Filter history">
+              {([["all", "All"], ["completed", "Completed"], ["failed", "Failed"]] as const).map(([f, label]) => (
+                <button key={f} type="button" role="tab" aria-selected={historyFilter === f}
+                  className={historyFilter === f ? "m-chip m-chip-small m-chip-on" : "m-chip m-chip-small"}
+                  onClick={() => setHistoryFilter(f)}>
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+          {historyTotal === 0 ? (
+            <p className="m-note">Nothing {historyFilter} here yet.</p>
+          ) : (
+            <div className="m-card-list">
+              {historyJobs.map((job, i) => <MediaJobCard key={job.id} job={job} index={i} showThumbs={showThumbs} />)}
+              {historyDownloads.map((d, i) => <DownloadCard key={d.id} d={d} index={i} onOpen={onOpen} showThumbs={showThumbs} />)}
+            </div>
           )}
           <p className="m-note m-gesture-hint">Swipe a card for quick actions · long-press for details</p>
-        </>
-      )}
+        </section>
+      ) : null}
     </>
   );
 }
@@ -3162,7 +3329,7 @@ function SettingsTab({ quick, onQuick }: { quick: QuickSettings | null; onQuick:
         <p className="m-note">
           {IS_PLAY_SAFE ? "Google Play version" : "Full version"} · flavor: {GETRIX_FLAVOR}
         </p>
-        <p className="m-note">Copyright 2026 Developed and Designed by Orin Developers</p>
+        <p className="m-note">© 2026 Orin Developers</p>
         <div className="m-licenses">
           <p className="m-setting-label">Open-source licenses</p>
           <p className="m-note">
@@ -3356,7 +3523,9 @@ export default function MobileApp() {
   const clipDismissedRef = useRef<string | null>(
     (() => { try { return localStorage.getItem("getrix-clip-dismissed"); } catch { return null; } })(),
   );
-  const activeCount = useStore((s) => s.downloads.filter((d) => ACTIVE.has(d.state)).length);
+  const activeCount = useStore((s) =>
+    s.downloads.filter((d) => ACTIVE.has(d.state)).length
+    + s.mediaJobs.filter((j) => MEDIA_ACTIVE.has(j.state)).length);
 
   const [tab, setTab] = useState<Tab>("home");
   const [addOpen, setAddOpen] = useState(false);
@@ -3442,7 +3611,7 @@ export default function MobileApp() {
   // meta theme-color. (No native status-bar command exists yet; the
   // Kotlin layer still owns light-status-bar icon flags on Android.)
   useEffect(() => {
-    const color = resolveThemePref(theme) === "light" ? "#f7f4ee" : "#171410";
+    const color = resolveThemePref(theme) === "light" ? "#f7f4ee" : "#121216";
     let meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]:not([media])');
     if (!meta) {
       meta = document.createElement("meta");
@@ -3502,13 +3671,29 @@ export default function MobileApp() {
         </div>
       )}
       <header className="m-header">
-        <div className="m-header-text">
-          <p className="m-eyebrow">Getrix{IS_PLAY_SAFE ? " · Play" : ""}</p>
-          <h1>{TITLES[tab]}</h1>
-          <p className="m-header-sub">{tab === "home" && activeCount > 0
-            ? `${activeCount} downloading now` : SUBTITLES[tab]}</p>
+        <div className="m-brand-row">
+          <span className="m-brand-logo" aria-hidden="true"><LogoMark size={26} /></span>
+          <span className="m-brand-name">Getrix</span>
+          {IS_PLAY_SAFE && <span className="m-flavor-badge">Play</span>}
+          <span className="spacer" />
+          <button type="button" className="m-bell" aria-label="Notifications" onClick={() => setTab("settings")}>
+            <BellIcon width={20} height={20} /><span className="m-bell-dot" aria-hidden="true" />
+          </button>
         </div>
-        <div className="m-header-logo" aria-hidden="true"><LogoMark size={30} /></div>
+        <div className="m-header-text">
+          <h1>{tab === "home" ? greeting() : TITLES[tab]}</h1>
+          <p className="m-header-sub">{tab === "home"
+            ? activeCount === 1 ? "1 download in progress"
+              : activeCount > 1 ? `${activeCount} downloads in progress`
+              : "No downloads in progress"
+            : SUBTITLES[tab]}</p>
+          {tab === "home" && (
+            <svg className="m-header-wave" viewBox="0 0 160 56" aria-hidden="true" focusable="false">
+              <path d="M2 44 C 34 44, 44 12, 74 12 C 104 12, 112 38, 158 30" />
+              <path className="m-header-wave-2" d="M2 52 C 40 52, 54 24, 86 24 C 116 24, 126 46, 158 42" />
+            </svg>
+          )}
+        </div>
       </header>
 
       <main className="m-main">
@@ -3540,7 +3725,9 @@ export default function MobileApp() {
           </div>
         )}
         {tab === "home" && (
-          <HomeTab onOpen={setDetailId} onAdd={() => openAdd()} showThumbs={quick?.showThumbnail !== false} />
+          <HomeTab onOpen={setDetailId}
+            onAdd={(initial = "", source = "manual") => openAdd(initial, source)}
+            showThumbs={quick?.showThumbnail !== false} />
         )}
         {tab === "settings" && <SettingsTab quick={quick} onQuick={setQuick} />}
       </main>

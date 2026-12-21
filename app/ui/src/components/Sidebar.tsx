@@ -5,8 +5,10 @@ import { useStore } from "../lib/store";
 import { errText, getTransport } from "../lib/transport";
 import type { SidebarFilter } from "../lib/types";
 import { useTranslation } from "react-i18next";
+import { formatBytes } from "../lib/format";
+import { ProgressRing, useConceptStats } from "./ConceptHome";
 import {
-  CalendarIcon, CheckIcon, ChevronDownIcon, CircleDashedIcon, ClockIcon, DownloadIcon, GaugeIcon,
+  CalendarIcon, CheckCircleIcon, ChevronDownIcon, CircleDashedIcon, ClockIcon, DownloadIcon, GaugeIcon, GridIcon, HomeIcon,
   HistoryIcon, LayersIcon, ListIcon, MagnetIcon, RetryIcon, SearchIcon, SlidersIcon,
   TrashIcon, XIcon,
 } from "./icons";
@@ -99,6 +101,29 @@ function SectionHeader({ label, open, onToggle, children }: {
       </button>
       <span className="spacer" />
       {children}
+    </div>
+  );
+}
+
+/** Concept sidebar storage card: real downloaded bytes vs known total
+ *  size, ringed; Manage opens Settings → Downloads. */
+function StorageCard() {
+  const stats = useConceptStats();
+  const setView = useStore((s) => s.setView);
+  return (
+    <div className="concept-storage-card" aria-label="Storage used by downloads">
+      <ProgressRing pct={stats.storedPct} size={54}
+        label={stats.storedPct === null ? "Storage share unknown" : `${Math.round(stats.storedPct * 100)}% of download size on disk`} />
+      <span className="concept-storage-label">Storage</span>
+      <span className="concept-storage-value">{formatBytes(stats.stored)}</span>
+      <span className="concept-storage-sub">
+        {stats.storedTotal !== null ? `of ${formatBytes(stats.storedTotal)} download size` : "downloaded so far"}
+        {stats.storedPct !== null ? ` · ${Math.round(stats.storedPct * 100)}%` : ""}
+        {stats.diskFree !== null ? ` · ${formatBytes(stats.diskFree)} free` : ""}
+      </span>
+      <button type="button" className="concept-storage-manage" onClick={() => setView("settings", "downloads")}>
+        Manage
+      </button>
     </div>
   );
 }
@@ -263,11 +288,11 @@ export function Sidebar() {
   return (
     <nav className="sidebar" aria-label={t("nav.downloads")}>
       <div className="side-scroll">
-      <SideItem icon={<DownloadIcon />} label={t("nav.all")} count={counts.all} motionOn={motionOn} selected={isFilter({ kind: "all" })} onClick={() => goFilter({ kind: "all" })} />
-      <SideItem icon={<GaugeIcon />} label={t("nav.downloading")} count={listComplete ? counts.downloading : undefined} motionOn={motionOn} selected={isFilter({ kind: "state", state: "downloading" })} onClick={() => goFilter({ kind: "state", state: "downloading" })} />
+      <SideItem icon={<HomeIcon />} label="Home" count={counts.all} motionOn={motionOn} selected={isFilter({ kind: "all" })} onClick={() => goFilter({ kind: "all" })} />
+      <SideItem icon={<DownloadIcon />} label="Downloads" count={listComplete ? counts.downloading : undefined} motionOn={motionOn} selected={isFilter({ kind: "state", state: "downloading" })} onClick={() => goFilter({ kind: "state", state: "downloading" })} />
       <SideItem icon={<ClockIcon />} label={t("nav.queued")} count={listComplete ? counts.queued : undefined} motionOn={motionOn} selected={isFilter({ kind: "state", state: "queued" })} onClick={() => goFilter({ kind: "state", state: "queued" })} />
       <SideItem icon={<CircleDashedIcon />} label={t("nav.unfinished")} count={listComplete ? counts.unfinished : undefined} motionOn={motionOn} selected={isFilter({ kind: "unfinished" })} onClick={() => goFilter({ kind: "unfinished" })} />
-      <SideItem icon={<CheckIcon />} label={t("nav.completed")} count={listComplete ? counts.completed : undefined} motionOn={motionOn} selected={isFilter({ kind: "state", state: "completed" })} onClick={() => goFilter({ kind: "state", state: "completed" })} />
+      <SideItem icon={<CheckCircleIcon />} label="Finished" count={listComplete ? counts.completed : undefined} motionOn={motionOn} selected={isFilter({ kind: "state", state: "completed" })} onClick={() => goFilter({ kind: "state", state: "completed" })} />
       <SideItem icon={<XIcon />} label={t("nav.failed")} count={listComplete ? counts.failed : undefined} motionOn={motionOn} selected={isFilter({ kind: "state", state: "failed" })} onClick={() => goFilter({ kind: "state", state: "failed" })} />
       {counts.failed > 0 ? (
         <button type="button" className="side-retry press" onClick={() => void retryAllFailed()}>
@@ -383,7 +408,7 @@ export function Sidebar() {
           {visibleCategories.map((c) => (
             <SideItem
               key={c.id}
-              icon={<ListIcon />}
+              icon={<GridIcon />}
               label={c.name}
               count={listComplete ? count((d) => d.category_id === c.id) : undefined}
               motionOn={motionOn}
@@ -403,6 +428,7 @@ export function Sidebar() {
 
       </div>
       <div className="side-footer">
+        <StorageCard />
         <SideItem
           icon={<SlidersIcon />}
           label={t("nav.settings")}

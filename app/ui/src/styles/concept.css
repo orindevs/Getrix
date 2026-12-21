@@ -1,0 +1,394 @@
+/* Getrix desktop concept (2026-12-21): charcoal #121216, surface #1C1B19,
+   ember amber #F5A524, text #F5F1EA. Glass cards: 16px radius, 1px
+   border, backdrop blur 20. Scoped to html.getrix-desktop-concept,
+   which only the desktop App mounts — mobile styles are untouched.
+   Light theme and accent presets keep working with warm equivalents. */
+
+html.getrix-desktop-concept {
+  --sidebar-w: 232px;
+  --topbar-h: 58px;
+  --row-h: 78px;
+  --radius-card: 16px;
+  --concept-glass: color-mix(in srgb, var(--color-paper-2) 72%, transparent);
+  --concept-glass-strong: color-mix(in srgb, var(--color-paper-2) 88%, transparent);
+  --concept-border: color-mix(in srgb, var(--color-ink) 13%, transparent);
+  --concept-ember-soft: color-mix(in srgb, var(--color-accent) 16%, transparent);
+}
+html.getrix-desktop-concept[data-sidebar="rail"] { --sidebar-w: 58px; }
+html.getrix-desktop-concept[data-density="compact"] { --row-h: 64px; }
+
+/* Dark concept tokens (accent presets still win via [data-accent]). */
+html.getrix-desktop-concept:not([data-theme="light"]) {
+  --color-paper: #121216;
+  --color-paper-2: #1c1b19;
+  --color-paper-3: #0d0d10;
+  --color-ink: #f5f1ea;
+  --color-ink-2: #ddd5c8;
+  --color-muted: #aaa093;
+  --color-muted-2: #7e766a;
+  --color-rule: rgb(245 241 234 / 0.16);
+  --color-rule-2: rgb(245 241 234 / 0.09);
+}
+html.getrix-desktop-concept:not([data-theme="light"]):not([data-accent]) {
+  --color-accent: #f5a524;
+  --color-accent-ink: #241503;
+  --color-accent-2: #e07f2e;
+  --color-focus: #ffb63e;
+}
+/* Warm light equivalent so the theme setting stays meaningful. */
+html.getrix-desktop-concept[data-theme="light"] {
+  --color-paper: #f6f1e8;
+  --color-paper-2: #fffaf1;
+  --color-paper-3: #ede4d5;
+  --color-ink: #221a10;
+  --color-ink-2: #423626;
+  --color-muted: #6f6152;
+  --color-muted-2: #8a7a67;
+  --color-rule: rgb(60 42 18 / 0.2);
+  --color-rule-2: rgb(60 42 18 / 0.11);
+}
+html.getrix-desktop-concept[data-theme="light"]:not([data-accent]) {
+  --color-accent: #c77400;
+  --color-accent-ink: #fff8ec;
+  --color-accent-2: #a85a14;
+  --color-focus: #b96a00;
+}
+
+html.getrix-desktop-concept body { background: var(--color-paper); }
+html.getrix-desktop-concept .shell {
+  background:
+    radial-gradient(720px 420px at 78% -10%, color-mix(in srgb, var(--color-accent) 9%, transparent), transparent 65%),
+    radial-gradient(560px 380px at -8% 108%, color-mix(in srgb, var(--color-accent) 6%, transparent), transparent 65%),
+    var(--color-paper);
+}
+html.getrix-desktop-concept .maincol { background: transparent; }
+
+/* ---------- Top bar: search pill, speed pill, Add Link ---------- */
+html.getrix-desktop-concept .topbar {
+  gap: 14px; padding-left: 18px;
+  background: color-mix(in srgb, var(--color-paper) 78%, transparent);
+  backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
+  border-bottom: 1px solid var(--concept-border);
+}
+html.getrix-desktop-concept .topbar--mac { padding-left: 84px; }
+html.getrix-desktop-concept .wordmark { font-size: 17px; font-weight: 600; }
+html.getrix-desktop-concept .wordmark img { width: 26px !important; height: 26px !important; }
+html.getrix-desktop-concept .topbar-search { flex: 0 1 440px; }
+html.getrix-desktop-concept .search-wrap .input {
+  height: 38px; border-radius: 999px; padding-left: 38px; padding-right: 64px;
+  background: var(--concept-glass); border: 1px solid var(--concept-border);
+  backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
+}
+html.getrix-desktop-concept .search-wrap svg { left: 14px; }
+html.getrix-desktop-concept .search-kbd {
+  position: absolute; right: 8px; top: 50%; transform: translateY(-50%);
+  display: inline-flex; align-items: center; gap: 3px;
+  padding: 3px 8px; border-radius: 999px; cursor: pointer;
+  border: 1px solid var(--concept-border); background: transparent;
+  color: var(--color-muted); font-size: 11px; font-family: var(--font-outlier);
+}
+html.getrix-desktop-concept .search-kbd:hover { color: var(--color-ink); border-color: var(--color-accent); }
+html.getrix-desktop-concept .speed-pill {
+  display: inline-flex; align-items: center; gap: 7px; height: 36px;
+  padding: 0 14px; border-radius: 999px; white-space: nowrap;
+  border: 1px solid color-mix(in srgb, var(--color-accent) 45%, transparent);
+  background: var(--concept-ember-soft); color: var(--color-accent);
+  font-family: var(--font-outlier); font-size: 13px; font-variant-numeric: tabular-nums;
+}
+html.getrix-desktop-concept .speed-pill svg { width: 15px; height: 15px; }
+html.getrix-desktop-concept .search-chips {
+  border-radius: 16px; border: 1px solid var(--concept-border);
+  background: var(--concept-glass-strong);
+  backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
+}
+html.getrix-desktop-concept .search-chip { border-radius: 999px; }
+
+/* ---------- Buttons / inputs / menus / dialogs: glass + radius ---------- */
+html.getrix-desktop-concept .btn {
+  height: 38px; padding: 0 16px; border-radius: 12px;
+  border: 1px solid var(--concept-border); background: var(--concept-glass);
+  backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
+}
+html.getrix-desktop-concept .btn-sm { height: 32px; padding: 0 12px; border-radius: 10px; }
+html.getrix-desktop-concept .btn-primary {
+  background: linear-gradient(180deg, color-mix(in srgb, var(--color-accent) 88%, white), var(--color-accent));
+  border-color: color-mix(in srgb, var(--color-accent) 70%, black);
+  color: var(--color-accent-ink); font-weight: 600;
+  box-shadow: 0 6px 22px color-mix(in srgb, var(--color-accent) 28%, transparent);
+}
+html.getrix-desktop-concept .btn-ghost { background: transparent; border-color: transparent; backdrop-filter: none; }
+html.getrix-desktop-concept .btn-icon, html.getrix-desktop-concept .btn-row {
+  border-radius: 999px; border: 1px solid var(--concept-border);
+  background: var(--concept-glass); width: 38px; height: 38px;
+}
+html.getrix-desktop-concept .input, html.getrix-desktop-concept .select-trigger {
+  height: 38px; border-radius: 12px; border: 1px solid var(--concept-border);
+  background: var(--concept-glass);
+}
+html.getrix-desktop-concept .menu-content, html.getrix-desktop-concept .select-content,
+html.getrix-desktop-concept .popover-content, html.getrix-desktop-concept .dialog-content,
+html.getrix-desktop-concept .palette-box, html.getrix-desktop-concept .tooltip-content {
+  border-radius: 16px; border: 1px solid var(--concept-border);
+  background: var(--concept-glass-strong);
+  backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
+  box-shadow: 0 18px 48px rgb(0 0 0 / 0.42);
+}
+html.getrix-desktop-concept .menu-item, html.getrix-desktop-concept .select-item { border-radius: 9px; }
+html.getrix-desktop-concept .seg { border-radius: 12px; overflow: hidden; border-color: var(--concept-border); }
+html.getrix-desktop-concept .switch-root { border-radius: 999px; }
+html.getrix-desktop-concept .switch-thumb { border-radius: 999px; }
+html.getrix-desktop-concept .slider-thumb { border-radius: 999px; }
+html.getrix-desktop-concept .banner {
+  margin: 10px 20px 0; border-radius: 16px; border: 1px solid var(--concept-border);
+  background: var(--concept-glass); backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
+}
+
+/* ---------- Sidebar ---------- */
+html.getrix-desktop-concept .sidebar {
+  background: color-mix(in srgb, var(--color-paper-3) 72%, transparent);
+  backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
+  border-right: 1px solid var(--concept-border);
+}
+html.getrix-desktop-concept .side-scroll { padding: 14px 10px; gap: 3px; }
+html.getrix-desktop-concept .side-item {
+  height: 36px; margin: 0; padding: 0 12px; border-radius: 12px;
+  font-size: 13.5px; border: 1px solid transparent;
+}
+html.getrix-desktop-concept .side-item:hover { background: var(--concept-glass); }
+html.getrix-desktop-concept .side-item.is-selected {
+  background: linear-gradient(90deg, var(--concept-ember-soft), color-mix(in srgb, var(--color-accent) 6%, transparent));
+  border-color: color-mix(in srgb, var(--color-accent) 38%, transparent);
+  color: var(--color-ink);
+}
+html.getrix-desktop-concept .side-item .side-square {
+  left: auto; right: 12px; top: calc(50% - 3.5px); width: 7px; height: 7px; border-radius: 999px;
+}
+html.getrix-desktop-concept .side-item.is-selected .side-count { margin-right: 14px; }
+html.getrix-desktop-concept .side-count {
+  border-radius: 999px; border: 1px solid var(--concept-border);
+  background: var(--concept-glass); line-height: 18px; padding: 0 7px;
+}
+html.getrix-desktop-concept .side-section { margin: 12px 12px 4px; letter-spacing: 0.09em; }
+html.getrix-desktop-concept .side-footer { border-top: 0; padding: 8px 10px 12px; gap: 3px; }
+html.getrix-desktop-concept .side-retry { border-radius: 12px; height: 34px; margin: 4px 0; }
+html.getrix-desktop-concept .side-saved { border-radius: 12px; }
+html.getrix-desktop-concept[data-sidebar="rail"] .concept-storage-card { display: none; }
+
+/* Sidebar storage ring card */
+html.getrix-desktop-concept .concept-storage-card {
+  margin: 2px 0 8px; padding: 14px 16px; border-radius: 16px;
+  border: 1px solid var(--concept-border); background: var(--concept-glass);
+  backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
+  display: flex; flex-direction: column; gap: 5px;
+}
+html.getrix-desktop-concept .concept-storage-label { color: var(--color-muted); font-size: 12px; margin-top: 6px; }
+html.getrix-desktop-concept .concept-storage-value { font-size: 21px; font-weight: 600; letter-spacing: -0.02em; }
+html.getrix-desktop-concept .concept-storage-sub { color: var(--color-muted); font-size: 11.5px; line-height: 1.45; }
+html.getrix-desktop-concept .concept-storage-manage {
+  margin-top: 10px; height: 34px; border-radius: 10px; cursor: pointer;
+  border: 1px solid color-mix(in srgb, var(--color-accent) 45%, transparent);
+  background: transparent; color: var(--color-accent); font-size: 13px; font-weight: 500;
+}
+html.getrix-desktop-concept .concept-storage-manage:hover { background: var(--concept-ember-soft); }
+
+/* Progress ring */
+html.getrix-desktop-concept .concept-ring { position: relative; flex: none; display: inline-grid; place-items: center; }
+html.getrix-desktop-concept .concept-ring svg { transform: rotate(-90deg); }
+html.getrix-desktop-concept .concept-ring-track { fill: none; stroke: var(--color-rule); stroke-width: 4; }
+html.getrix-desktop-concept .concept-ring-fill {
+  fill: none; stroke: var(--color-accent); stroke-width: 4; stroke-linecap: round;
+  transition: stroke-dashoffset 300ms var(--ease-out);
+}
+html.getrix-desktop-concept .concept-ring-text {
+  position: absolute; inset: 0; display: grid; place-items: center;
+  font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--color-ink);
+}
+
+/* ---------- Concept home: greeting + stat cards ---------- */
+html.getrix-desktop-concept .concept-home { padding: 22px 24px 0; flex: none; }
+html.getrix-desktop-concept .concept-greet-row {
+  display: flex; align-items: flex-start; gap: 16px; flex-wrap: wrap;
+}
+html.getrix-desktop-concept .concept-greet { flex: 1; min-width: 220px; }
+html.getrix-desktop-concept .concept-greet h1 { font-size: 30px; font-weight: 650; letter-spacing: -0.03em; }
+html.getrix-desktop-concept .concept-greet p { color: var(--color-muted); font-size: 13.5px; margin-top: 5px; }
+html.getrix-desktop-concept .concept-greet-actions { display: flex; gap: 10px; padding-top: 4px; }
+html.getrix-desktop-concept .concept-stats {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin-top: 18px;
+}
+html.getrix-desktop-concept .concept-card {
+  position: relative; display: flex; flex-direction: column; gap: 3px;
+  min-height: 132px; padding: 16px 18px 14px; border-radius: 16px; overflow: hidden;
+  border: 1px solid var(--concept-border); background: var(--concept-glass);
+  backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
+}
+html.getrix-desktop-concept .concept-card::before {
+  content: ""; position: absolute; inset: 0 0 auto; height: 56px; pointer-events: none;
+  background: radial-gradient(240px 70px at 18% 0%, color-mix(in srgb, var(--color-accent) 14%, transparent), transparent 70%);
+}
+html.getrix-desktop-concept .concept-card-icon {
+  width: 38px; height: 38px; border-radius: 11px; display: grid; place-items: center;
+  border: 1px solid color-mix(in srgb, var(--color-accent) 35%, transparent);
+  background: var(--concept-ember-soft); color: var(--color-accent); margin-bottom: 7px;
+}
+html.getrix-desktop-concept .concept-card-label { color: var(--color-ink-2); font-size: 13px; }
+html.getrix-desktop-concept .concept-card-value {
+  font-size: 30px; font-weight: 650; letter-spacing: -0.03em; line-height: 1.12;
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+html.getrix-desktop-concept .concept-card-unit { font-size: 14px; font-weight: 500; color: var(--color-muted); margin-left: 5px; }
+html.getrix-desktop-concept .concept-card-sub { color: var(--color-muted); font-size: 12px; }
+html.getrix-desktop-concept .concept-spark { width: 100%; height: 26px; margin-top: auto; }
+html.getrix-desktop-concept .concept-spark polyline { stroke: var(--color-accent); }
+html.getrix-desktop-concept .concept-meter {
+  position: relative; height: 5px; border-radius: 999px; overflow: hidden;
+  background: var(--color-rule-2); margin-top: auto;
+}
+html.getrix-desktop-concept .concept-meter > span {
+  position: absolute; inset: 0; border-radius: inherit; transform-origin: left;
+  background: linear-gradient(90deg, var(--color-accent-2), var(--color-accent));
+  transition: transform 300ms var(--ease-out);
+}
+html.getrix-desktop-concept .concept-meter-pct {
+  position: absolute; right: 18px; bottom: 24px; color: var(--color-muted);
+  font-size: 11px; font-variant-numeric: tabular-nums;
+}
+html.getrix-desktop-concept .concept-kind-dots { display: flex; margin-top: auto; padding-top: 8px; }
+html.getrix-desktop-concept .concept-kind-dot {
+  width: 22px; height: 22px; border-radius: 999px; margin-right: -7px;
+  border: 2px solid var(--color-paper-2); background: var(--color-accent);
+}
+html.getrix-desktop-concept .concept-kind-dot[data-kind="video"] { background: #7d9cc4; }
+html.getrix-desktop-concept .concept-kind-dot[data-kind="audio"] { background: #e07f2e; }
+html.getrix-desktop-concept .concept-kind-dot[data-kind="image"] { background: #9a8fc7; }
+html.getrix-desktop-concept .concept-kind-dot[data-kind="archive"] { background: #c46a4a; }
+html.getrix-desktop-concept .concept-kind-dot[data-kind="document"] { background: #b5503f; }
+html.getrix-desktop-concept .concept-kind-dot.is-idle { background: var(--color-rule); }
+html.getrix-desktop-concept .concept-recent-head {
+  display: flex; align-items: center; gap: 12px; margin-top: 20px;
+}
+html.getrix-desktop-concept .concept-recent-head h2 { font-size: 17px; font-weight: 600; letter-spacing: -0.02em; flex: 1; }
+html.getrix-desktop-concept .concept-view-all {
+  border: 0; background: none; cursor: pointer; color: var(--color-accent);
+  font-size: 13px; font-weight: 500; padding: 4px 2px;
+}
+html.getrix-desktop-concept .concept-view-all:hover { text-decoration: underline; }
+
+/* Bulk/sort toolbar under the heading: quiet, no band. Stat chips are
+   superseded by the stat cards on this view. */
+html.getrix-desktop-concept .toolbar {
+  border-bottom: 0; padding: 8px 24px 2px; gap: 8px;
+}
+html.getrix-desktop-concept .toolbar .stat-chips,
+html.getrix-desktop-concept .toolbar-divider { display: none; }
+
+/* ---------- Recent Downloads cards ---------- */
+html.getrix-desktop-concept .table-head { display: none; }
+html.getrix-desktop-concept .table-scroll { padding: 8px 24px 18px; }
+html.getrix-desktop-concept .drow {
+  grid-template-columns: minmax(0, 1fr) 84px 96px 64px 52px 92px;
+  height: var(--row-h); margin-bottom: 10px; padding: 0 16px 0 12px;
+  border-radius: 16px; border: 1px solid var(--concept-border);
+  background: var(--concept-glass);
+  backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
+}
+html.getrix-desktop-concept .drow:hover {
+  background: var(--concept-glass-strong);
+  border-color: color-mix(in srgb, var(--color-accent) 32%, transparent);
+}
+html.getrix-desktop-concept .drow.is-selected {
+  background: var(--concept-glass-strong);
+  border-color: color-mix(in srgb, var(--color-accent) 55%, transparent);
+}
+html.getrix-desktop-concept .drow.is-checked { box-shadow: inset 3px 0 0 var(--color-accent); }
+html.getrix-desktop-concept .drow .name-cell { gap: 14px; padding-right: 18px; }
+html.getrix-desktop-concept .drow .name { font-size: 14px; font-weight: 600; }
+html.getrix-desktop-concept .drow .name-stack { gap: 4px; }
+html.getrix-desktop-concept .drow .badge { display: none; } /* queue/category/connections live in details; name wins the card */
+html.getrix-desktop-concept .drow .row-progress { height: 5px; border-radius: 999px; margin-top: 3px; }
+html.getrix-desktop-concept .progress { background: var(--color-rule-2); border-radius: 999px; }
+html.getrix-desktop-concept .progress-fill {
+  background: linear-gradient(90deg, var(--color-accent-2), var(--color-accent));
+  border-radius: 999px;
+}
+html.getrix-desktop-concept .progress-fill.is-completed { background: var(--color-success); }
+html.getrix-desktop-concept .progress-fill.is-failed { background: var(--color-error); }
+html.getrix-desktop-concept .progress-fill.is-paused { background: var(--color-muted-2); }
+html.getrix-desktop-concept .drow .row-actions { opacity: 1; gap: 8px; align-items: center; }
+html.getrix-desktop-concept .drow .cell-num { font-family: var(--font-body); font-size: 13px; }
+html.getrix-desktop-concept .drow .cell-ring { display: grid; place-items: center; }
+
+/* Landscape file-type thumbnail tile (honest stand-in, kind-tinted). */
+html.getrix-desktop-concept .drow .file-tile {
+  width: 104px; height: 58px; border-radius: 12px; position: relative;
+  border: 1px solid var(--concept-border); color: #f5f1ea;
+  background: linear-gradient(135deg, #3a2c1c, #191512 70%);
+}
+html.getrix-desktop-concept .drow .file-tile[data-kind="video"] { background: linear-gradient(135deg, #54402a, #1a1c26 72%); }
+html.getrix-desktop-concept .drow .file-tile[data-kind="audio"] { background: linear-gradient(135deg, #8a4a16, #241407 75%); }
+html.getrix-desktop-concept .drow .file-tile[data-kind="image"] { background: linear-gradient(135deg, #5d5138, #1d1a24 75%); }
+html.getrix-desktop-concept .drow .file-tile[data-kind="archive"] { background: linear-gradient(135deg, #6e3a1e, #1e130c 75%); }
+html.getrix-desktop-concept .drow .file-tile[data-kind="document"] { background: linear-gradient(135deg, #7a2e22, #22100d 75%); }
+html.getrix-desktop-concept .drow .file-tile[data-kind="app"] { background: linear-gradient(135deg, #3d4a2a, #141a10 75%); }
+html.getrix-desktop-concept .drow .file-tile[data-kind="torrent"] { background: linear-gradient(135deg, #274b4a, #0f1c1b 75%); }
+html.getrix-desktop-concept .drow .file-tile-glyph svg { width: 22px; height: 22px; }
+html.getrix-desktop-concept .drow .file-tile-ext {
+  position: absolute; left: 8px; bottom: 6px; color: rgb(245 241 234 / 0.82);
+  font-size: 9px; max-width: 88px;
+}
+html.getrix-desktop-concept[data-density="compact"] .drow .file-tile { width: 76px; height: 44px; }
+html.getrix-desktop-concept[data-density="compact"] .drow .file-tile-ext { display: block; }
+
+/* ---------- Details / settings / other views inherit glass ---------- */
+html.getrix-desktop-concept .details {
+  background: color-mix(in srgb, var(--color-paper-3) 66%, transparent);
+  backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
+  border-left: 1px solid var(--concept-border);
+}
+html.getrix-desktop-concept .statusbar {
+  background: color-mix(in srgb, var(--color-paper) 78%, transparent);
+  backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
+  border-top: 1px solid var(--concept-border);
+}
+html.getrix-desktop-concept .settings-nav-item, html.getrix-desktop-concept .set-row,
+html.getrix-desktop-concept .setup-card, html.getrix-desktop-concept .job-card,
+html.getrix-desktop-concept .queue-row, html.getrix-desktop-concept .rule-row,
+html.getrix-desktop-concept .well, html.getrix-desktop-concept .empty-state .drop-zone,
+html.getrix-desktop-concept .ob-card, html.getrix-desktop-concept .onboard-card {
+  border-radius: 16px;
+}
+html.getrix-desktop-concept .setup-card, html.getrix-desktop-concept .well {
+  border: 1px solid var(--concept-border); background: var(--concept-glass);
+  backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
+}
+html.getrix-desktop-concept .tabs-trigger[data-state="active"] { box-shadow: inset 0 -2px 0 var(--color-accent); }
+html.getrix-desktop-concept .go-hint {
+  border-radius: 16px; border: 1px solid var(--concept-border);
+  background: var(--concept-glass-strong); backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
+}
+html.getrix-desktop-concept .drop-overlay {
+  background: color-mix(in srgb, var(--color-paper) 72%, transparent);
+  backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+}
+html.getrix-desktop-concept .drop-label {
+  border-radius: 16px; border: 1px dashed var(--color-accent);
+  background: var(--concept-glass-strong); padding: 22px 30px;
+}
+
+/* Narrow windows: stats stack, numeric columns yield to the card. */
+@media (max-width: 980px) {
+  html.getrix-desktop-concept .concept-stats { grid-template-columns: 1fr; }
+  html.getrix-desktop-concept .concept-card { min-height: 0; }
+  html.getrix-desktop-concept .speed-pill { display: none; }
+  html.getrix-desktop-concept .drow { grid-template-columns: minmax(0, 1fr) 52px 92px; }
+  html.getrix-desktop-concept .drow .cell-num { display: none; }
+  html.getrix-desktop-concept .drow .file-tile { width: 72px; height: 48px; }
+}
+@media (max-width: 720px) {
+  html.getrix-desktop-concept .concept-home { padding: 16px 14px 0; }
+  html.getrix-desktop-concept .table-scroll { padding: 8px 14px 14px; }
+  html.getrix-desktop-concept .toolbar { padding: 8px 14px 2px; }
+  html.getrix-desktop-concept .concept-greet h1 { font-size: 24px; }
+}
+.topbar-bell{position:relative;display:grid;place-items:center;width:38px;height:38px;border-radius:12px;border:1px solid var(--border);background:color-mix(in oklab,var(--color-accent) 8%,transparent);color:var(--text);cursor:pointer}.topbar-bell-dot{position:absolute;top:8px;right:9px;width:7px;height:7px;border-radius:50%;background:var(--color-accent)}
+.row-thumb{display:block;width:64px;height:44px;border-radius:10px;overflow:hidden;flex:none;border:1px solid var(--border)}.row-thumb img{width:100%;height:100%;object-fit:cover;display:block}

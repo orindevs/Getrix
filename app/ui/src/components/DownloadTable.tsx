@@ -10,8 +10,9 @@ import { getTransport } from "../lib/transport";
 import { useEasedNumber } from "../lib/useEasedNumber";
 import type { ViewDownload } from "../lib/types";
 import { IconButton } from "./Button";
-import { FileTypeIcon } from "./FileTypeIcon";
-import { DotsIcon, FolderIcon, OpenIcon, PauseIcon, PlayIcon, RetryIcon, TrashIcon } from "./icons";
+import { RowThumb } from "./FileTypeIcon";
+import { DotsIcon, OpenIcon, PauseIcon, PlayIcon, RetryIcon } from "./icons";
+import { ProgressRing } from "./ConceptHome";
 import { DownloadMenuItems, stateLabel } from "./RowMenu";
 import { useTranslation } from "react-i18next";
 
@@ -56,7 +57,6 @@ const RowView = memo(function RowView({ d, selected, checked, advanced, queueNam
   const { t } = useTranslation();
   const pause = useStore((s) => s.pause);
   const resume = useStore((s) => s.resume);
-  const remove = useStore((s) => s.remove);
   const tp = getTransport();
   const act = (fn: () => Promise<unknown>) => (e: MouseEvent) => {
     e.stopPropagation();
@@ -118,7 +118,7 @@ const RowView = memo(function RowView({ d, selected, checked, advanced, queueNam
           onDoubleClick={() => onDoubleClick(d)}
         >
           <div className="name-cell" role="gridcell">
-            <FileTypeIcon name={d.filename ?? d.name} source={d.source} />
+            <RowThumb name={d.filename ?? d.name} source={d.source} url={d.url} />
             <div className="name-stack">
             <div className="name-line">
               <span className="name"><Highlighted text={d.name} terms={terms} /></span>
@@ -139,6 +139,9 @@ const RowView = memo(function RowView({ d, selected, checked, advanced, queueNam
           <div className="cell-num r" role="gridcell">{formatBytes(d.size)}</div>
           <div className="cell-num r" role="gridcell">{isActive ? formatSpeed(easedSpeed) : "—"}</div>
           <div className="cell-num r" role="gridcell">{d.state === "completed" ? "—" : formatEta(d.etaSeconds)}</div>
+          <div className="cell-ring" role="gridcell">
+            <ProgressRing pct={d.progress} size={48} label={t("table.progress", { name: d.name })} />
+          </div>
           <div className="row-actions" role="gridcell" onClick={(e) => e.stopPropagation()}>
             {isActive ? (
               <IconButton row label={t("common.pause")} onClick={act(() => pause(d.id))}><PauseIcon /></IconButton>
@@ -149,8 +152,6 @@ const RowView = memo(function RowView({ d, selected, checked, advanced, queueNam
             ) : d.state === "completed" ? (
               <IconButton row label={t("table.open_file")} onClick={act(() => tp.openFile(d.id))}><OpenIcon /></IconButton>
             ) : null}
-            <IconButton row label={t("table.reveal")} onClick={act(() => tp.revealInFolder(d.id))}><FolderIcon /></IconButton>
-            <IconButton row label="Remove from list" onClick={act(() => remove([d.id], false))}><TrashIcon /></IconButton>
             <DropdownMenu.Root>
               <DropdownMenu.Trigger asChild>
                 <IconButton row label={t("table.more_actions")}><DotsIcon /></IconButton>
@@ -201,7 +202,7 @@ export function DownloadTable({ items, terms, onPlainSelect, onToggleDetails, so
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const seenRef = useRef<Set<string>>(new Set());
-  const rowH = density === "compact" ? 40 : 56;
+  const rowH = density === "compact" ? 74 : 88; // concept card + 10px gap
 
   const virt = useVirtualizer({
     count: items.length,
@@ -304,6 +305,7 @@ export function DownloadTable({ items, terms, onPlainSelect, onToggleDetails, so
         <span role="columnheader" className="r" aria-sort={ariaSort("size")}>{t("table.size")}</span>
         <span role="columnheader" className="r" aria-sort={ariaSort("speed")}>{t("table.speed")}</span>
         <span role="columnheader" className="r">{t("table.left")}</span>
+        <span role="columnheader" aria-label={t("table.progress", { name: "" })} />
         <span role="columnheader" aria-label={t("table.actions")} />
       </div>
       <div
