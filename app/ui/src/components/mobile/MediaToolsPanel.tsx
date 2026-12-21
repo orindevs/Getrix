@@ -12,6 +12,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { toast } from "sonner";
 import { IS_PLAY_SAFE } from "../../lib/platform";
 import { errText, isTauriRuntime } from "../../lib/transport";
+import { SettingsSkeleton } from "./Skeleton";
 
 export type YtDlpStatus = {
   available?: boolean;
@@ -128,7 +129,9 @@ export function MediaToolsPanel() {
   return (
     <section className="m-panel" data-category="updates">
       <h2 className="m-panel-title">Media tools</h2>
-      <p className="m-note">{versionLine}</p>
+      {status === null && isTauriRuntime()
+        ? <SettingsSkeleton label="Loading media tools status" rows={2} />
+        : <p className="m-note">{versionLine}</p>}
       {!pinned && status?.available !== false && isTauriRuntime() && (
         <>
           <div className="m-setting-row">

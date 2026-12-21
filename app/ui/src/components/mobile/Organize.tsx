@@ -11,6 +11,7 @@ import { useStore } from "../../lib/store";
 import { errText, getTransport, isTauriRuntime } from "../../lib/transport";
 import type { CategoryRow, PatternType, QueueRow, RuleRow, ScheduleWindow } from "../../lib/types";
 import { CalendarIcon, FolderIcon, LayersIcon, ListIcon, TrashIcon } from "../icons";
+import { CardListSkeleton } from "./Skeleton";
 
 export type OrganizeSection = "queues" | "schedule" | "categories" | "rules";
 
@@ -341,7 +342,7 @@ function ScheduleSection() {
 
       <h3 className="m-section-title">Saved windows</h3>
       {status === "loading" ? (
-        <p className="m-empty" role="status">Loading schedule…</p>
+        <CardListSkeleton label="Loading schedule" count={2} />
       ) : status === "unavailable" ? (
         <div className="m-empty" role="status">
           <p>Schedule is unavailable right now.</p>
@@ -727,7 +728,7 @@ export function OrganizeView({ initialSection }: { initialSection: OrganizeSecti
         </div>
       )}
       {listsStatus === "loading" && section !== "schedule" && (
-        <p className="m-note" role="status">Loading…</p>
+        <CardListSkeleton label="Loading queues, categories and rules" count={2} />
       )}
       {section === "queues" && <QueuesSection />}
       {section === "schedule" && <ScheduleSection />}

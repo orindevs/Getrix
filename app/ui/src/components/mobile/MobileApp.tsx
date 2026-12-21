@@ -21,6 +21,7 @@ import {
 } from "../icons";
 import { OrganizeView } from "./Organize";
 import { MediaToolsPanel } from "./MediaToolsPanel";
+import { CardListSkeleton, FileListSkeleton, HomeSkeleton, ProbeSkeleton, SettingsSkeleton, Skel, Thumb } from "./Skeleton";
 
 type Tab = "home" | "settings";
 
@@ -268,7 +269,7 @@ function DownloadCard({ d, index = 0, onOpen }: { d: ViewDownload; index?: numbe
       >
         <div className="m-card-top">
           {thumbFor(d.url)
-            ? <img className="m-card-thumb" src={thumbFor(d.url) ?? undefined} alt="" loading="lazy" />
+            ? <Thumb className="m-card-thumb" src={thumbFor(d.url) as string} />
             : <span className="m-card-kind" aria-hidden="true">
                 {d.source === "torrent" ? <MagnetIcon width={18} height={18} />
                   : d.source === "media" ? <FilmIcon width={18} height={18} />
@@ -324,12 +325,15 @@ function DetailSheet({ id, onClose }: { id: string; onClose: () => void }) {
   const segments = useStore((s) => s.segments.filter((x) => x.download_id === id));
   const setSelected = useStore((s) => s.setSelected);
   const [tfiles, setTfiles] = useState<{index:number;path:string[];length:number;downloaded:number;priority:string}[]>([]);
+  const [tfilesLoading, setTfilesLoading] = useState(false);
   useEffect(() => { setSelected(id); }, [id, setSelected]);
   useEffect(() => {
     if (!d?.torrent || !isTauriRuntime()) return;
     let live = true;
+    setTfilesLoading(true);
     getTransport().command<{files:typeof tfiles}|null>("torrent_metadata",{id})
-      .then((m)=>{ if(live) setTfiles(m?.files ?? []); }).catch(()=>{ if(live) setTfiles([]); });
+      .then((m)=>{ if(live) setTfiles(m?.files ?? []); }).catch(()=>{ if(live) setTfiles([]); })
+      .finally(()=>{ if(live) setTfilesLoading(false); });
     return ()=>{live=false;};
   },[id, d?.torrent?.state]);
 
@@ -401,6 +405,7 @@ function DetailSheet({ id, onClose }: { id: string; onClose: () => void }) {
           ))}
         </div>
       )}
+      {tfilesLoading && tfiles.length === 0 && <FileListSkeleton label="Loading torrent files" />}
       {tfiles.length > 0 && (
         <div aria-label="Torrent files">
           <p className="m-setting-label">Files ({tfiles.length})</p>
@@ -684,10 +689,11 @@ function MediaForm({ initialUrl, onDone, embedded = false }: { initialUrl: strin
         onClick={() => void fetchFormats()}>
         {busy === "probe" ? "Fetching formats…" : "Fetch exact formats"}
       </button>
+      {busy === "probe" && <ProbeSkeleton />}
       {probe && (
         <div className="m-format-list" role="radiogroup" aria-label="Available formats">
           <div className="m-probe-hero">
-            {probe.thumbnail && <img className="m-thumb" src={probe.thumbnail} alt="" loading="lazy" />}
+            {probe.thumbnail && <Thumb className="m-thumb" src={probe.thumbnail} />}
             <p className="m-format-title">{probe.title ?? "Choose a format"}</p>
           </div>
           <p className="m-label">Exact format</p>
@@ -872,7 +878,9 @@ function TorrentForm({ text, file, assignParams, onDone }: {
   return (
     <div className="m-form">
       <p className="m-note">Peers and trackers can see your IP address. Inspecting a magnet doesn't connect; fetching its file list or starting it does.</p>
-      {busy === "inspect" && <p className="m-note" role="status">Inspecting torrent…</p>}
+      {(busy === "inspect" || busy === "resolve") && (
+        <FileListSkeleton label={busy === "resolve" ? "Fetching file list from peers" : "Inspecting torrent"} />
+      )}
       {preview && (
         <div className="m-format-list">
           <p className="m-format-title">{preview.name ?? "Torrent"}</p>
@@ -1024,12 +1032,12 @@ function DirectPreview({ urls }: { urls: string[] }) {
       <div className="m-file-row m-file-static">
         <span className="m-card-kind" aria-hidden="true"><DownloadIcon width={18} height={18} /></span>
         <span className="m-file-name">{name}</span>
-        <span className="mono m-note">
-          {state === "loading" ? "Checking size…"
-            : probe?.total ? formatBytes(probe.total)
-            : state === "error" ? "Size unavailable"
-            : "Size unknown"}
-        </span>
+        {state === "loading"
+          ? <span role="status" aria-label="Checking file size"><Skel w={64} h={13} className="m-skel-inline" /></span>
+          : <span className="mono m-note">
+              {probe?.total ? formatBytes(probe.total)
+                : state === "error" ? "Size unavailable" : "Size unknown"}
+            </span>}
       </div>
       {probe && (
         <p className="m-note">
@@ -1251,7 +1259,7 @@ function MediaJobCard({ job, index = 0 }: { job: MediaJobRow; index?: number }) 
     <article className="m-card m-card-static" style={{ "--m-delay": `${Math.min(index, 5) * 0.04}s` } as CSSProperties}>
       <div className="m-card-top">
         {thumb
-          ? <img className="m-card-thumb" src={thumb} alt="" loading="lazy" />
+          ? <Thumb className="m-card-thumb" src={thumb} />
           : <span className="m-card-kind" aria-hidden="true"><FilmIcon width={18} height={18} /></span>}
         <div className="m-card-main">
           <p className="m-card-name">{title}</p>
@@ -1492,7 +1500,7 @@ function HomeTab({ onOpen, onAdd }: {
         <p className="m-banner" role="status">Media status is unavailable right now.</p>
       )}
       {!ready && isTauriRuntime() && downloads.length === 0 && jobs.length === 0 ? (
-        <p className="m-empty" role="status">Opening your downloads…</p>
+        <HomeSkeleton />
       ) : empty ? (
         <div className="m-empty">
           <DownloadIcon width={28} height={28} />
@@ -1586,6 +1594,7 @@ function AppUpdatePanel() {
   return (
     <div className="m-update-panel">
       <p className="m-setting-label">App updates</p>
+      {st === null && isTauriRuntime() ? <SettingsSkeleton label="Loading app update status" rows={2} /> : (<>
       <p className="m-note">
         {st?.currentVersion ? `Version ${st.currentVersion}` : "Version —"}
         {st?.latestVersion ? ` · latest ${st.latestVersion}` : ""}
@@ -1624,6 +1633,7 @@ function AppUpdatePanel() {
       {st?.playFlavor && st.updateAvailable && (
         <p className="m-note">This Play version updates through Google Play.</p>
       )}
+      </>)}
     </div>
   );
 }
@@ -1830,6 +1840,11 @@ function SettingsTab() {
   ] as const;
   return (
     <div className={`m-settings-grid m-settings-show-${category}`}>
+      {settingsStatus === "loading" && (
+        <section className="m-panel" aria-label="Loading settings">
+          <SettingsSkeleton rows={4} />
+        </section>
+      )}
       <nav className="m-settings-cats" aria-label="Settings categories">
         {categories.map(([id, label]) => (
           <button key={id} type="button" aria-pressed={category === id}
