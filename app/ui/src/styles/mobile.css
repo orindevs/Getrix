@@ -456,3 +456,46 @@
 .m-seg-lane{display:flex;align-items:center;gap:10px;padding:4px 0;font-size:12px}.m-seg-lane .m-progress{flex:1}.m-file-name{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
 .m-thumb{width:100%;aspect-ratio:16/9;object-fit:cover;border-radius:14px;margin-bottom:8px;background:var(--color-rule)}
+
+/* ── Seal/FDM rework (Qasim: footer fine, header/media not) ──
+   Seal: M3 large-title top bar (no logo bar/rule), link-first media,
+   configure step with quality choices, thumbnail hero + format list.
+   FDM: dense rows, status/speed/ETA first, coloured progress, sort/filter
+   chips. Footer/nav/FAB deliberately unchanged. */
+.m-header{border-bottom:0;padding-top:calc(20px + env(safe-area-inset-top));padding-bottom:6px;align-items:flex-start;background:radial-gradient(120% 160% at 85% -40%,color-mix(in oklab,var(--m-amber) 16%,transparent),transparent 60%)}
+.m-eyebrow{font-size:11px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;color:var(--m-amber);margin:0 0 2px}
+.m-header h1{font-size:34px;font-weight:650;letter-spacing:-.035em;line-height:1.05}
+.m-header-sub{color:var(--m-muted);font-size:13.5px;margin:4px 0 0}
+.m-header-logo{flex:none;width:48px;height:48px;border-radius:16px;display:grid;place-items:center;background:var(--m-glass);border:1px solid var(--m-glass-line);box-shadow:var(--m-shadow);backdrop-filter:blur(14px) saturate(1.2);-webkit-backdrop-filter:blur(14px) saturate(1.2)}
+.m-main{padding-top:10px}
+.m-label{font-size:12px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--m-muted);margin:4px 0 -2px}
+/* Media: open Seal layout, no beige panel */
+.m-media-hero{display:flex;flex-direction:column;gap:12px;padding:6px 0 2px}
+.m-media-hero .m-input-row,.m-sheet .m-input-row{background:var(--m-surface);border:1px solid var(--m-line-strong);border-radius:20px;padding:6px;align-items:center;box-shadow:inset 0 1px 0 var(--m-glass-hi)}
+.m-media-hero .m-input-row input,.m-sheet .m-input-row input,.m-sheet .m-input-row textarea{border:0;background:transparent;min-height:48px;font-size:15.5px}
+.m-media-hero .m-input-row input:focus,.m-sheet .m-input-row input:focus{border:0;outline:none}
+.m-media-hero .m-input-row:focus-within,.m-sheet .m-input-row:focus-within{border-color:var(--m-amber)}
+.m-input-row .m-btn-small{border-radius:14px;background:var(--m-nav-wash);border-color:transparent;color:var(--m-text);font-weight:650}
+.m-quality-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.m-quality{position:relative;text-align:left;border:1px solid var(--m-line);background:var(--m-surface);color:var(--m-text);border-radius:18px;padding:14px;min-height:76px;display:flex;flex-direction:column;gap:3px;cursor:pointer}
+.m-quality-label{font-size:17px;font-weight:650;letter-spacing:-.01em}
+.m-quality-hint{font-size:12.5px;color:var(--m-muted);line-height:1.35}
+.m-quality svg{position:absolute;top:12px;right:12px;color:var(--m-amber)}
+.m-quality-on{border-color:var(--m-amber);background:var(--m-nav-wash);box-shadow:inset 0 1px 0 var(--m-glass-hi)}
+.m-probe-hero{border-radius:20px;overflow:hidden;border:1px solid var(--m-line);background:var(--m-surface)}
+.m-probe-hero .m-thumb{border-radius:0;margin:0;display:block}
+.m-probe-hero .m-format-title{padding:12px 14px;font-size:15px}
+.m-format-row{border-radius:16px;padding:13px 14px;background:var(--m-surface);border-color:var(--m-line)}
+.m-format-main{flex:1}
+.m-radio{flex:none;width:20px;height:20px;border-radius:50%;border:2px solid var(--m-line-strong)}
+.m-radio-on{border-color:var(--m-amber);background:radial-gradient(circle,var(--m-amber) 0 5px,transparent 6px)}
+/* FDM rows: denser cards, progress/status emphasis */
+.m-card{border-radius:20px;padding:14px}
+.m-card-kind{width:44px;height:44px;border-radius:14px}
+.m-progress{height:6px;border-radius:3px}
+.m-chip{border-color:var(--m-line);background:var(--m-surface);min-height:40px;padding:7px 14px}
+.m-chip-on{background:var(--m-amber);border-color:var(--m-amber);color:var(--m-amber-ink)}
+.m-section-title{font-size:19px;letter-spacing:-.02em;margin:26px 0 10px}
+.m-panel{border-radius:22px}
+.m-empty{padding:52px 24px}
+.m-empty svg{width:44px;height:44px;padding:12px;border-radius:18px;background:var(--m-nav-wash);color:var(--m-amber);box-sizing:content-box}

@@ -488,7 +488,7 @@ function MediaForm({ initialUrl, onDone }: { initialUrl: string; onDone: () => v
   return (
     <div className="m-form">
       <label className="m-field">
-        <span>Video or audio page link</span>
+        <span className="m-label">Video or audio link</span>
         <span className="m-input-row">
           <input
             value={url} inputMode="url" autoCapitalize="off" autoCorrect="off"
@@ -502,30 +502,36 @@ function MediaForm({ initialUrl, onDone }: { initialUrl: string; onDone: () => v
         </span>
       </label>
       {blocked && <p className="m-error" role="alert">{PLAY_YOUTUBE_MESSAGE}</p>}
-      <div className="m-chip-row" role="radiogroup" aria-label="Quality preset">
+      <p className="m-label">Quality</p>
+      <div className="m-quality-grid" role="radiogroup" aria-label="Quality preset">
         {MEDIA_PRESETS.map((p) => (
           <button key={p.id} type="button" role="radio" aria-checked={preset === p.id && !formatId}
-            className={preset === p.id && !formatId ? "m-chip m-chip-on" : "m-chip"}
+            className={preset === p.id && !formatId ? "m-quality m-quality-on" : "m-quality"}
             onClick={() => { setPreset(p.id); setFormatId(null); }}>
-            {p.label}
+            <span className="m-quality-label">{p.label}</span>
+            <span className="m-quality-hint">{p.hint}</span>
+            {preset === p.id && !formatId && <CheckIcon width={16} height={16} />}
           </button>
         ))}
       </div>
-      <p className="m-note">{MEDIA_PRESETS.find((p) => p.id === preset)?.hint}. Or fetch the exact formats this page offers:</p>
       <button type="button" className="m-btn" disabled={!url.trim() || blocked || busy !== null}
         onClick={() => void fetchFormats()}>
-        {busy === "probe" ? "Fetching formats…" : "Fetch formats"}
+        {busy === "probe" ? "Fetching formats…" : "Fetch exact formats"}
       </button>
       {probe && (
         <div className="m-format-list" role="radiogroup" aria-label="Available formats">
-          {probe.thumbnail && <img className="m-thumb" src={probe.thumbnail} alt="" loading="lazy" />}
-          <p className="m-format-title">{probe.title ?? "Choose a format"}</p>
+          <div className="m-probe-hero">
+            {probe.thumbnail && <img className="m-thumb" src={probe.thumbnail} alt="" loading="lazy" />}
+            <p className="m-format-title">{probe.title ?? "Choose a format"}</p>
+          </div>
+          <p className="m-label">Exact format</p>
           {formats.length === 0 && <p className="m-note">No downloadable formats were reported for this page.</p>}
           {formats.map((f) => (
             <button key={f.format_id} type="button" role="radio" aria-checked={formatId === f.format_id}
               className={formatId === f.format_id ? "m-format-row m-format-on" : "m-format-row"}
               onClick={() => setFormatId(f.format_id)}>
-              <span>{formatLabel(f)}</span>
+              <span className={formatId === f.format_id ? "m-radio m-radio-on" : "m-radio"} aria-hidden="true" />
+              <span className="m-format-main">{formatLabel(f)}</span>
               {formatId === f.format_id && <CheckIcon width={16} height={16} />}
             </button>
           ))}
@@ -534,7 +540,7 @@ function MediaForm({ initialUrl, onDone }: { initialUrl: string; onDone: () => v
       {error && !blocked && <p className="m-error" role="alert">{error}</p>}
       <button type="button" className="m-btn m-btn-primary m-btn-block"
         disabled={!url.trim() || blocked || busy !== null} onClick={() => void download()}>
-        {busy === "download" ? "Adding…" : "Download"}
+        {busy === "download" ? "Adding…" : "Download media"}
       </button>
     </div>
   );
@@ -740,13 +746,8 @@ function MediaTab() {
 
   return (
     <>
-      <section className="m-panel">
-        <h2 className="m-panel-title">Save media</h2>
-        <p className="m-note">
-          {IS_PLAY_SAFE
-            ? "Paste a media page link you have rights to. YouTube isn't available in the Play version."
-            : "Paste a video or audio page link, pick a preset or exact format."}
-        </p>
+      <section className="m-media-hero">
+        {IS_PLAY_SAFE && <p className="m-note">Paste a media page link you have rights to. YouTube isn't available in the Play version.</p>}
         <MediaForm initialUrl={initial} onDone={() => setInitial("")} />
       </section>
       <h2 className="m-section-title">Media downloads</h2>
@@ -1253,6 +1254,12 @@ const NAV: { tab: Tab; label: string; Icon: typeof DownloadIcon }[] = [
 const TITLES: Record<Tab, string> = {
   downloads: "Downloads", media: "Media", torrents: "Torrents", settings: "Settings",
 };
+const SUBTITLES: Record<Tab, string> = {
+  downloads: "Fast, resumable, in the background",
+  media: "Video and audio from a page link",
+  torrents: "Magnets and .torrent files",
+  settings: "Make Getrix yours",
+};
 
 export default function MobileApp() {
   const init = useStore((s) => s.init);
@@ -1372,12 +1379,12 @@ export default function MobileApp() {
         </div>
       )}
       <header className="m-header">
-        <LogoMark size={28} />
         <div className="m-header-text">
+          <p className="m-eyebrow">Getrix{IS_PLAY_SAFE ? " · Play" : ""}</p>
           <h1>{TITLES[tab]}</h1>
-          {activeCount > 0 && <p className="m-note">{activeCount} active</p>}
+          <p className="m-header-sub">{activeCount > 0 ? `${activeCount} downloading now` : SUBTITLES[tab]}</p>
         </div>
-        {IS_PLAY_SAFE && <span className="m-flavor-badge">Play</span>}
+        <div className="m-header-logo" aria-hidden="true"><LogoMark size={30} /></div>
       </header>
 
       <main className="m-main">
