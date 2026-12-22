@@ -395,17 +395,32 @@ html[data-theme="light"] .m-platform-icon { background: var(--color-paper); }
 }
 .m-settings-screen-title { font-size: 22px; font-weight: 650; color: var(--m-text); margin: 0; }
 
-/* Safe-area placement (2026-12-22): native side publishes real
-   window insets as --sys-inset-* (dp); env() is 0 in Android
-   WebView and native content padding double-counted, floating
-   the bottom nav a nav-bar height too high in 3-button mode.
-   Single source now: nav sits 10px above the system bar in
-   both gesture and 3-button modes, header 8px below status. */
-.m-nav { bottom: calc(10px + var(--sys-inset-bottom, env(safe-area-inset-bottom, 0px)));
-  left: max(12px, var(--sys-inset-left, 0px)); right: max(12px, var(--sys-inset-right, 0px)); }
-.m-header { padding-top: calc(8px + var(--sys-inset-top, env(safe-area-inset-top, 0px))); }
-.m-main { padding-bottom: calc(88px + var(--sys-inset-bottom, env(safe-area-inset-bottom, 0px))); }
-.m-sheet { padding-bottom: calc(16px + var(--sys-inset-bottom, env(safe-area-inset-bottom, 0px))); }
-.m-notif-panel { padding-bottom: calc(18px + var(--sys-inset-bottom, env(safe-area-inset-bottom, 0px))); }
-.m-onboard { padding-top: calc(14px + var(--sys-inset-top, env(safe-area-inset-top, 0px)));
-  padding-bottom: calc(16px + var(--sys-inset-bottom, env(safe-area-inset-bottom, 0px))); }
+/* Safe-area placement (2026-12-22, Qasim phone): native
+   MainActivity pads the content view by the real window insets,
+   so the WebView viewport already starts below the status panel
+   and ends above the navigation bar. CSS uses plain margins
+   only — adding --sys-inset-* here double-counted and floated
+   the bottom nav too high; relying on the vars alone let
+   scrolling content slide under the status panel. */
+.m-nav { bottom: 10px; left: 12px; right: 12px; }
+.m-header { padding-top: 14px; }
+.m-main { padding-bottom: 88px; }
+.m-sheet { padding-bottom: 16px; }
+.m-notif-panel { padding-bottom: 18px; }
+.m-onboard { padding-top: 14px; padding-bottom: 16px; }
+
+/* Onboarding must never clip or scroll sideways (Skip cut off,
+   text clipped, scrollbar visible on Qasim's phone). */
+.m-app { width: 100%; max-width: 100vw; overflow-x: hidden; }
+.m-onboard {
+  box-sizing: border-box; width: auto; max-width: 100%;
+  overflow-x: hidden; overflow-y: auto;
+  overscroll-behavior: contain; scrollbar-width: none;
+  background: var(--m-bg);
+}
+.m-onboard::-webkit-scrollbar { display: none; width: 0; height: 0; }
+.m-onboard-top, .m-onboard-card, .m-onboard-foot {
+  box-sizing: border-box; width: 100%; min-width: 0;
+}
+.m-onboard-progress { min-width: 0; }
+.m-onboard p { overflow-wrap: break-word; }

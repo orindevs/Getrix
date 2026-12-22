@@ -25,21 +25,34 @@ class MainActivity : TauriActivity() {
     AppUpdater.onAppOpen(this)
     StorageFolder.attachPicker(treePicker)
     super.onCreate(savedInstanceState)
-    // Safe areas: edge-to-edge draws under the status bar and the
-    // system navigation (gesture bar or 3-button nav). Do NOT pad
-    // the content view: the WebView viewport then shrinks but CSS
-    // position:fixed still anchors to the full window, so the
-    // bottom nav floated a whole nav-bar height too high (Qasim
-    // 2026-12-22, 3-button screenshot). Instead publish the real
-    // insets as CSS variables (dp) and let the stylesheet place
-    // header/nav/sheets exactly inset + a small margin. CSS
-    // env(safe-area-inset-*) is 0 in Android WebView, hence this.
+    // Safe areas (Qasim phone, Android 17 OriginOS, 2026-12-22):
+    // CSS-variable insets alone were NOT enough — scrolling content
+    // slid under the transparent status panel and the header sat
+    // inside it. Robust fix: pad the content view by the real
+    // window insets so the WebView viewport itself starts below
+    // the status bar and ends above the navigation bar (gesture
+    // or 3-button). CSS must then NOT add the insets again (that
+    // double-count floated the bottom nav a nav-bar height too
+    // high); the stylesheet now uses plain small margins only.
+    // Insets are still published as CSS vars for diagnostics.
     val content = findViewById<android.view.View>(android.R.id.content)
-    ViewCompat.setOnApplyWindowInsetsListener(content) { _, insets ->
+    val night = (resources.configuration.uiMode and
+      android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+      android.content.res.Configuration.UI_MODE_NIGHT_YES
+    content.setBackgroundColor(
+      if (night) android.graphics.Color.rgb(0x12, 0x12, 0x16)
+      else android.graphics.Color.rgb(0xF6, 0xF1, 0xE8),
+    )
+    ViewCompat.setOnApplyWindowInsetsListener(content) { view, insets ->
       val bars = insets.getInsets(
         WindowInsetsCompat.Type.statusBars()
           or WindowInsetsCompat.Type.navigationBars()
           or WindowInsetsCompat.Type.displayCutout(),
+      )
+      view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+      android.util.Log.i(
+        "GetrixInsets",
+        "applied padding l=${bars.left} t=${bars.top} r=${bars.right} b=${bars.bottom}",
       )
       publishInsets(content, bars)
       insets
@@ -79,6 +92,14 @@ class MainActivity : TauriActivity() {
       }
     }
     return null
+  }
+
+  override fun onResume() {
+    super.onResume()
+    // Re-apply insets after resume (nav mode / rotation changes).
+    findViewById<android.view.View>(android.R.id.content)?.let {
+      ViewCompat.requestApplyInsets(it)
+    }
   }
 
   override fun onDestroy() {
