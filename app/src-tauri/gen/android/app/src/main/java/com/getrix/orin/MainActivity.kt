@@ -58,6 +58,7 @@ class MainActivity : TauriActivity() {
       insets
     }
     ViewCompat.requestApplyInsets(content)
+    hideWebViewScrollbars(content)
     // Software rendering for this activity (AndroidManifest
     // hardwareAccelerated=false): GPU tile rasterisation in the
     // WebView duplicated/ghosted Home tiles on scroll (Revyl
@@ -66,6 +67,23 @@ class MainActivity : TauriActivity() {
     // Cold-start share/view intent; queued in GetrixBridge until the
     // Rust side registers its listener.
     GetrixBridge.handleIntent(this, intent)
+  }
+
+  // No visible scrollbar anywhere (Qasim, 2026-12-22): the native
+  // WebView scrollbar overlays the CSS one, so disable it (and the
+  // overscroll glow) on the WebView itself. CSS hides the rest.
+  // WebView may not exist yet at onCreate; retry like publishInsets.
+  private fun hideWebViewScrollbars(root: android.view.View) {
+    for (delay in longArrayOf(0, 400, 1200, 3000)) {
+      root.postDelayed({
+        findWebView(root)?.let { web ->
+          web.isVerticalScrollBarEnabled = false
+          web.isHorizontalScrollBarEnabled = false
+          web.scrollBarStyle = android.view.View.SCROLLBARS_INSIDE_OVERLAY
+          web.overScrollMode = android.view.View.OVER_SCROLL_NEVER
+        }
+      }, delay)
+    }
   }
 
   private fun publishInsets(root: android.view.View, bars: androidx.core.graphics.Insets) {

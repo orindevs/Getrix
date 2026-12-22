@@ -26,10 +26,13 @@ import { NotificationPanel } from "../NotificationPanel";
 import { fileKind } from "../FileTypeIcon";
 import { ArchiveIcon, CodeIcon, FileIcon, FileTextIcon, ImageIcon, MusicIcon, PackageIcon } from "../icons";
 import { pushNotification, useNotifications } from "../../lib/notifications";
+import { lockScroll } from "../../lib/scrollLock";
 import { MediaToolsPanel } from "./MediaToolsPanel";
 import { CardListSkeleton, FileListSkeleton, HomeSkeleton, ProbeSkeleton, SettingsSkeleton, Skel, Thumb } from "./Skeleton";
 
 type Tab = "home" | "settings";
+type SettingsCategory = "all" | "downloads" | "quick" | "network" | "media"
+  | "torrents" | "appearance" | "organize" | "updates" | "notifications" | "about";
 
 type QuickSettings = {
   enabled: boolean; defaultQuality: string; autoStart: boolean;
@@ -223,6 +226,7 @@ function useModalLayer<T extends HTMLElement>(onClose: () => void) {
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
   useEffect(() => {
+    const unlock = lockScroll();
     const id = Symbol("modal");
     modalStack.push(id);
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -245,6 +249,7 @@ function useModalLayer<T extends HTMLElement>(onClose: () => void) {
     };
     window.addEventListener("keydown", onKey, true);
     return () => {
+      unlock();
       window.removeEventListener("keydown", onKey, true);
       const i = modalStack.indexOf(id);
       if (i >= 0) modalStack.splice(i, 1);
@@ -3001,7 +3006,7 @@ function RemoteControlPanel() {
   );
 }
 
-function SettingsTab({ quick, onQuick, onOpenPlatforms }: { quick: QuickSettings | null; onQuick: (q: QuickSettings) => void; onOpenPlatforms: () => void }) {
+function SettingsTab({ quick, onQuick, onOpenPlatforms, category, onCategoryChange }: { quick: QuickSettings | null; onQuick: (q: QuickSettings) => void; onOpenPlatforms: () => void; category: SettingsCategory; onCategoryChange: (c: SettingsCategory) => void }) {
   const settings = useStore((s) => s.settings);
   const settingsStatus = useStore((s) => s.settingsStatus);
   const diskFree = useStore((s) => s.diskFreeBytes);
@@ -3027,12 +3032,9 @@ function SettingsTab({ quick, onQuick, onOpenPlatforms }: { quick: QuickSettings
   // Private-mode default for new downloads (ui_private_mode UI setting).
   const [privateDefault, setPrivateDefault] = useState<boolean | null>(null);
   const [sysStatus, setSysStatus] = useState<AndroidSystemStatus | null>(null);
-  type SettingsCategory = "all" | "downloads" | "quick" | "network" | "media"
-    | "torrents" | "appearance" | "organize" | "updates" | "notifications" | "about";
-  const [category, setCategory] = useState<SettingsCategory>("all");
   const [settingsQuery, setSettingsQuery] = useState("");
   const openCategory = (c: SettingsCategory) => {
-    setCategory(c);
+    onCategoryChange(c);
     window.scrollTo({ top: 0 });
   };
   const [storage, setStorage] = useState<AndroidStorageStatus | null>(null);
@@ -3795,6 +3797,8 @@ export default function MobileApp() {
 
   const online = useOnline();
   const [tab, setTab] = useState<Tab>("home");
+  const [settingsCategory, setSettingsCategory] = useState<SettingsCategory>("all");
+  const settingsSubOpen = tab === "settings" && settingsCategory !== "all";
   const [notifOpen, setNotifOpen] = useState(false);
   const { unread: notifUnread } = useNotifications();
   const [addOpen, setAddOpen] = useState(false);
@@ -3939,7 +3943,8 @@ export default function MobileApp() {
   // entry per open layer (onboarding > confirm > add/detail). Closing via
   // UI consumes its entry silently; Back (popstate) closes topmost-first.
   const layerDepth = (onboardingOpen ? 1 : 0) + (confirm ? 1 : 0)
-    + (platformsOpen ? 1 : 0) + (addOpen ? 1 : 0) + (detailId ? 1 : 0);
+    + (platformsOpen ? 1 : 0) + (addOpen ? 1 : 0) + (detailId ? 1 : 0)
+    + (notifOpen ? 1 : 0) + (settingsSubOpen ? 1 : 0);
   const depthRef = useRef(0);
   const suppressPopRef = useRef(0);
   const closeTopRef = useRef<() => void>(() => undefined);
@@ -3949,6 +3954,8 @@ export default function MobileApp() {
     else if (platformsOpen) setPlatformsOpen(false);
     else if (addOpen) { setAddOpen(false); closeAdd(); }
     else if (detailId) setDetailId(null);
+    else if (notifOpen) setNotifOpen(false);
+    else if (settingsSubOpen) setSettingsCategory("all");
   };
   useEffect(() => {
     const prev = depthRef.current;
@@ -3976,7 +3983,7 @@ export default function MobileApp() {
   }, []);
 
   return (
-    <div className="m-app">
+    <div className={settingsSubOpen ? "m-app m-app-subscreen" : "m-app"}>
       {splash && (
         <div className="m-splash" aria-hidden="true">
           <div className="m-splash-glass">
@@ -3986,7 +3993,7 @@ export default function MobileApp() {
           </div>
         </div>
       )}
-      <header className="m-header">
+      {!settingsSubOpen && !onboardingOpen && (<header className="m-header">
         <div className="m-brand-row">
           <span className="m-brand-logo" aria-hidden="true"><LogoMark size={26} /></span>
           <span className="m-brand-name">Getrix</span>
@@ -4015,7 +4022,7 @@ export default function MobileApp() {
             </svg>
           )}
         </div>
-      </header>
+      </header>)}
 
       <main className="m-main">
         {!isTauriRuntime() && (
@@ -4057,13 +4064,13 @@ export default function MobileApp() {
             onAdd={(initial = "", source = "manual") => openAdd(initial, source)}
             showThumbs={quick?.showThumbnail !== false} />
         )}
-        {tab === "settings" && <SettingsTab quick={quick} onQuick={setQuick} onOpenPlatforms={() => setPlatformsOpen(true)} />}
+        {tab === "settings" && <SettingsTab quick={quick} onQuick={setQuick} onOpenPlatforms={() => setPlatformsOpen(true)} category={settingsCategory} onCategoryChange={setSettingsCategory} />}
       </main>
 
-      <nav className="m-nav" aria-label="Main">
+      {!settingsSubOpen && (<nav className="m-nav" aria-label="Main">
         {NAV_LEFT.map(({ tab: t, label, Icon }) => (
           <button key={t} type="button" aria-current={tab === t ? "page" : undefined}
-            className={tab === t ? "m-nav-btn m-nav-on" : "m-nav-btn"} onClick={() => setTab(t)}>
+            className={tab === t ? "m-nav-btn m-nav-on" : "m-nav-btn"} onClick={() => { setTab(t); if (t !== "settings") setSettingsCategory("all"); }}>
             <span className="m-nav-icon"><Icon width={20} height={20} /></span><span>{label}</span>
           </button>
         ))}
@@ -4075,11 +4082,11 @@ export default function MobileApp() {
         </span>
         {NAV_RIGHT.map(({ tab: t, label, Icon }) => (
           <button key={t} type="button" aria-current={tab === t ? "page" : undefined}
-            className={tab === t ? "m-nav-btn m-nav-on" : "m-nav-btn"} onClick={() => setTab(t)}>
+            className={tab === t ? "m-nav-btn m-nav-on" : "m-nav-btn"} onClick={() => { setTab(t); if (t !== "settings") setSettingsCategory("all"); }}>
             <span className="m-nav-icon"><Icon width={20} height={20} /></span><span>{label}</span>
           </button>
         ))}
-      </nav>
+      </nav>)}
 
       {notifOpen && <NotificationPanel mobile onClose={() => setNotifOpen(false)} />}
       {addOpen && (

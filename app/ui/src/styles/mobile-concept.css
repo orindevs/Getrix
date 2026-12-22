@@ -424,3 +424,36 @@ html[data-theme="light"] .m-platform-icon { background: var(--color-paper); }
 }
 .m-onboard-progress { min-width: 0; }
 .m-onboard p { overflow-wrap: break-word; }
+
+/* No visible scrollbar anywhere in the mobile shell (Qasim,
+   2026-12-22) — scrolling still works, the bar never shows.
+   Covers root, sheets, panels, onboarding, lists, chip rows. */
+html.getrix-mobile, html.getrix-mobile body,
+html.getrix-mobile *, .m-app, .m-app * {
+  scrollbar-width: none !important;
+  -ms-overflow-style: none !important;
+}
+html.getrix-mobile::-webkit-scrollbar,
+html.getrix-mobile body::-webkit-scrollbar,
+html.getrix-mobile *::-webkit-scrollbar,
+.m-app::-webkit-scrollbar, .m-app *::-webkit-scrollbar {
+  display: none !important; width: 0 !important; height: 0 !important;
+  background: transparent !important;
+}
+/* Modal scroll containment: panel scrolls, background never chains.
+   (JS lock in lib/scrollLock.ts is the enforcement; this stops
+   overscroll glow/chaining at the panel edges.) */
+.m-sheet-backdrop, .m-notif-backdrop { overscroll-behavior: contain; }
+.m-sheet, .m-notif-panel, .m-onboard, .m-grab-list, .m-changelog {
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+}
+html.getrix-scroll-locked, html.getrix-scroll-locked body {
+  overflow: hidden !important; overscroll-behavior: none !important;
+}
+/* Settings sub-screen is its own screen: no main header, no bottom
+   nav (rendered conditionally in MobileApp); reclaim nav padding
+   and give the back+title bar top breathing room. */
+.m-app-subscreen .m-main { padding-top: 14px; padding-bottom: 28px; }
+.m-app-subscreen .m-settings-back { margin-bottom: 16px; }

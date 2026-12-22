@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 import { clearNotifications, markAllRead, relativeTime, useNotifications } from "../lib/notifications";
+import { lockScroll } from "../lib/scrollLock";
 import { AlertIcon, BellIcon, CheckIcon, DownloadIcon, TrashIcon } from "./icons";
 
 const KIND_ICON = {
@@ -13,6 +14,7 @@ export function NotificationPanel({ onClose, mobile = false }: {
   onClose: () => void; mobile?: boolean;
 }) {
   const { items, unread } = useNotifications();
+  useEffect(() => lockScroll(), []);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
     window.addEventListener("keydown", onKey);
