@@ -39,7 +39,7 @@ object AppUpdater {
 
     private fun prefs(c: Context) = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     fun autoEnabled(c: Context): Boolean = prefs(c).getBoolean("auto", true)
-    private fun isPlay(c: Context): Boolean = c.packageName.endsWith(".play")
+    private fun isPlay(c: Context): Boolean = !c.packageName.endsWith(".full") // Play=com.getrix.orin, Full=com.getrix.orin.full
 
     fun currentVersion(c: Context): String = try {
         c.packageManager.getPackageInfo(c.packageName, 0).versionName ?: "0.0.0"

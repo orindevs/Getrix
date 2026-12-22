@@ -522,6 +522,7 @@ fn download_format(
                 g.progress = Progress {
                     downloaded_bytes: Some(completed_bytes.saturating_add(progress.downloaded)),
                     total_bytes,
+                    total_bytes_estimate: None,
                     speed: Some(progress.speed_bps),
                     eta_seconds: progress.eta_secs,
                     fragment_index: None,

@@ -5,7 +5,7 @@
 // saturated field. No real thumbnail bytes exist for a row (no poster
 // asset is fetched), so this tile is the honest stand-in.
 import { useState, type ReactNode } from "react";
-import { FileIcon, FilmIcon, MagnetIcon } from "./icons";
+import { ArchiveIcon, CodeIcon, FileIcon, FileTextIcon, FilmIcon, ImageIcon, MagnetIcon, MusicIcon, PackageIcon } from "./icons";
 
 export type FileKind =
   | "video" | "audio" | "image" | "archive" | "document"
@@ -45,27 +45,16 @@ const KIND_LABEL: Record<FileKind, string> = {
   document: "Document", code: "Code", app: "Installer", torrent: "Torrent", file: "File",
 };
 
-// Local glyphs in the same 24-viewBox square-cap stroke language as
-// icons.tsx, for kinds that set does not cover yet.
-function Glyph({ children }: { children: ReactNode }) {
-  return (
-    <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-      width={18} height={18} strokeWidth={1.9} strokeLinecap="square" strokeLinejoin="miter">
-      {children}
-    </svg>
-  );
-}
-
 function kindGlyph(kind: FileKind): ReactNode {
   switch (kind) {
     case "video": return <FilmIcon />;
     case "torrent": return <MagnetIcon />;
-    case "audio": return <Glyph><path d="M9 18V5l10-2v13" /><circle cx="6.5" cy="18" r="2.5" /><circle cx="16.5" cy="16" r="2.5" /></Glyph>;
-    case "image": return <Glyph><rect x="3" y="4" width="18" height="16" /><circle cx="8.5" cy="9.5" r="1.8" /><path d="M3 17l5.5-5 4 3.5L17 11l4 4" /></Glyph>;
-    case "archive": return <Glyph><path d="M4 4h16v4H4zM5 8v12h14V8" /><path d="M10 12h4" /></Glyph>;
-    case "document": return <Glyph><path d="M6 3h8l4 4v14H6z" /><path d="M14 3v4h4" /><path d="M9 12h6M9 16h6" /></Glyph>;
-    case "code": return <Glyph><path d="M8 7l-4.5 5L8 17M16 7l4.5 5L16 17" /></Glyph>;
-    case "app": return <Glyph><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z" /><path d="M4 7.5l8 4.5 8-4.5M12 12v9" /></Glyph>;
+    case "audio": return <MusicIcon />;
+    case "image": return <ImageIcon />;
+    case "archive": return <ArchiveIcon />;
+    case "document": return <FileTextIcon />;
+    case "code": return <CodeIcon />;
+    case "app": return <PackageIcon />;
     default: return <FileIcon />;
   }
 }
@@ -97,6 +86,7 @@ export function RowThumb({ name, source, url }: { name?: string | null; source?:
   try {
     const m = JSON.parse(localStorage.getItem("getrix-thumbs") ?? "{}");
     if (url && m[url]) src = m[url];
+    else if (name && m[`name:${name}`]) src = m[`name:${name}`];
   } catch { /* ignore */ }
   if (!src && url && /\.(png|jpe?g|gif|webp|avif|bmp|ico)(\?|#|$)/i.test(url)) src = url;
   if (!src || failed) return <FileTypeIcon name={name} source={source} />;

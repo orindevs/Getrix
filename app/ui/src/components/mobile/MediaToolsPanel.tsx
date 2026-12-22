@@ -9,6 +9,7 @@
 // panel only explains that it updates with the app.
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { pushNotification } from "../../lib/notifications";
 import { toast } from "sonner";
 import { IS_PLAY_SAFE } from "../../lib/platform";
 import { errText, isTauriRuntime } from "../../lib/transport";
@@ -45,7 +46,18 @@ export function MediaToolsPanel() {
     if (!isTauriRuntime()) return;
     try {
       const st = await invoke<YtDlpStatus>("android_ytdlp_status");
-      if (st && typeof st === "object") setStatus(st);
+      if (st && typeof st === "object") {
+        setStatus(st);
+        // Auto-update on open lands here: surface it in the bell panel.
+        if (st.activeVersion) {
+          const seen = localStorage.getItem("getrix-ytdlp-seen");
+          if (seen && seen !== st.activeVersion) {
+            pushNotification("ytdlp", `yt-dlp updated to ${st.activeVersion}`,
+              "Media tools updated automatically.", `ytdlp:${st.activeVersion}`);
+          }
+          localStorage.setItem("getrix-ytdlp-seen", st.activeVersion);
+        }
+      }
     } catch {
       setStatus(null);
     }

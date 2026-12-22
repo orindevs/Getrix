@@ -10,6 +10,8 @@ import { useConceptStats } from "./ConceptHome";
 import { useEasedNumber } from "../lib/useEasedNumber";
 import { Wordmark } from "./Logo";
 import { useTranslation } from "react-i18next";
+import { NotificationPanel } from "./NotificationPanel";
+import { useNotifications } from "../lib/notifications";
 
 /**
  * In-app main menu (Windows/Linux). The native menu bar rendered white
@@ -236,6 +238,8 @@ export function TopBar() {
   const conceptStats = useConceptStats();
   const easedSpeed = useEasedNumber(conceptStats.speed);
   const [searchFocused, setSearchFocused] = useState(false);
+  const [notifOpen, setNotifOpen] = useState(false);
+  const { unread: notifUnread } = useNotifications();
 
   const trimmedQuery = searchQuery.trim();
   const querySaved = trimmedQuery !== "" && savedFilters.some((f) => f.query === trimmedQuery);
@@ -291,10 +295,13 @@ export function TopBar() {
       <span className="speed-pill" aria-label={`Download speed ${formatSpeed(easedSpeed)}`}>
         <DownloadIcon /> {formatSpeed(easedSpeed)}
       </span>
-      <button type="button" className="topbar-bell" aria-label="Notifications" title="Notifications"
-        onClick={() => useStore.getState().setView("settings", "notifications")}>
-        <BellIcon width={18} height={18} /><span className="topbar-bell-dot" aria-hidden="true" />
+      <button type="button" className="topbar-bell" title="Notifications"
+        aria-label={notifUnread > 0 ? `Notifications, ${notifUnread} unread` : "Notifications"}
+        onClick={() => setNotifOpen(true)}>
+        <BellIcon width={18} height={18} />
+        {notifUnread > 0 && <span className="topbar-bell-badge" aria-hidden="true">{notifUnread > 9 ? "9+" : notifUnread}</span>}
       </button>
+      {notifOpen && <NotificationPanel onClose={() => setNotifOpen(false)} />}
       {!isMac ? <WindowControls /> : null}
     </header>
   );

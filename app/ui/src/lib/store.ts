@@ -5,6 +5,7 @@ import { listen } from "@tauri-apps/api/event";
 import { toast } from "sonner";
 import { create } from "zustand";
 import { clockTime, nameFromUrl } from "./format";
+import { pushNotification } from "./notifications";
 import { errText, getTransport, setDeveloperDetail } from "./transport";
 import type {
   BackendSettings, CategoryRow, DensityPref, DownloadRow, LogEntry, ModePref,
@@ -676,6 +677,10 @@ export const useStore = create<State>()((set, get) => ({
         toast.info("Only links and .torrent files can be dropped here.");
         break;
       case "download_completed": {
+        pushNotification("completed",
+          e.count === 1 ? "Download complete" : `${e.count} downloads completed`,
+          e.names.slice(0, 3).join(", "),
+          `completed:${e.ids.join(",")}`);
         // The Notifications toggle covers native notices and in-app toasts
         // alike (settings copy); errors always surface regardless.
         if (get().notifications === false) break;
@@ -715,6 +720,10 @@ export const useStore = create<State>()((set, get) => ({
         break;
       }
       case "download_failed":
+        pushNotification("failed",
+          e.count === 1 ? "Download failed" : `${e.count} downloads failed`,
+          e.names.slice(0, 3).join(", "),
+          `failed:${e.names.join(",")}:${Date.now()}`);
         toast.error(e.count === 1 ? "Download failed" : `${e.count} downloads failed`, {
           description: e.names.slice(0, 3).join(", "),
         });

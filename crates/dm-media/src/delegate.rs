@@ -57,7 +57,7 @@ pub(crate) fn lock_arc<T>(mutex: &Arc<Mutex<T>>) -> std::sync::MutexGuard<'_, T>
 /// JSON progress template. The `download:` prefix lets the parser
 /// distinguish progress from banners; bare `NA` values are rewritten
 /// to `:null` by `parse_progress_line` (Spike D finding).
-pub const DOWNLOAD_TEMPLATE: &str = "download:{\"downloaded_bytes\":%(progress.downloaded_bytes)s,\"total_bytes\":%(progress.total_bytes)s,\"speed\":%(progress.speed)s,\"eta_seconds\":%(progress.eta)s,\"fragment_index\":%(progress.fragment_index)s,\"fragment_count\":%(progress.fragment_count)s,\"status\":\"%(progress.status)s\"}";
+pub const DOWNLOAD_TEMPLATE: &str = "download:{\"downloaded_bytes\":%(progress.downloaded_bytes)s,\"total_bytes\":%(progress.total_bytes)s,\"total_bytes_estimate\":%(progress.total_bytes_estimate)s,\"speed\":%(progress.speed)s,\"eta_seconds\":%(progress.eta)s,\"fragment_index\":%(progress.fragment_index)s,\"fragment_count\":%(progress.fragment_count)s,\"status\":\"%(progress.status)s\"}";
 
 /// Default output template (docs/06 section 6).
 pub const DEFAULT_OUTPUT_TEMPLATE: &str = "%(title)s [%(id)s].%(ext)s";

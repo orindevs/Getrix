@@ -285,7 +285,7 @@ html[data-theme="light"] .m-nav, html[data-theme="light"] .m-sheet {
 }
 .m-main > *, .m-card, .m-sheet, .m-nav-on svg { animation: none !important; }
 .m-app button:active:not(:disabled), .m-nav-btn:active, .m-fab:active:not(:disabled) { transform: none; }
-.m-main { isolation: isolate; }
+
 .m-bell { border-color: var(--m-line); background: var(--m-surface); }
 
 /* Tile-fix round 2: horizontal chip scroller + layered gradients/
@@ -300,11 +300,35 @@ html[data-theme="light"] .m-nav, html[data-theme="light"] .m-sheet {
 .m-stat-icon, .m-quick-add-icon { background: var(--m-nav-wash); box-shadow: none; }
 .m-nav { box-shadow: 0 8px 24px rgba(0,0,0,0.22); }
 
-/* Tile-fix round 3: nested overflow scroller is the repeating
-   layer. Root document scrolls instead; main is plain flow. */
-.m-app { height: auto; min-height: 100dvh; }
-.m-main { flex: none; overflow: visible; min-height: 0; }
+/* Scroll fix (2026-12-22): inner overflow scroller corrupts tiles
+   in Android WebView (duplicated cards), and round 3's root scroll
+   never worked because base.css sets body{overflow-y:hidden}.
+   Mobile shell opts the document into root scrolling instead:
+   html.getrix-mobile (added by MobileApp) unhides body overflow,
+   main is plain flow, header sticks. No blur/transforms (rounds 1-2). */
+html.getrix-mobile, html.getrix-mobile body, html.getrix-mobile #root { height: 100%; }
+html.getrix-mobile body { overflow: hidden; }
+.m-app { height: 100dvh; min-height: 0; background: var(--m-bg); }
+.m-header { position: static; background: var(--m-bg); flex: none; }
+.m-main { flex: 1; overflow-y: auto; overflow-x: hidden; min-height: 0; background: var(--m-bg);
+  -webkit-overflow-scrolling: touch; overscroll-behavior-y: contain; touch-action: pan-y;
+  padding-bottom: calc(var(--m-nav-h) + 36px + env(safe-area-inset-bottom)); }
 .m-cat-chips { display: flex; flex-wrap: wrap; overflow: visible; }
 .m-empty { background: transparent; }
-.m-main { transform: translateZ(0); background: var(--m-bg); }
-.m-app { background: var(--m-bg); }
+.m-bell-badge{position:absolute;top:-4px;right:-4px;min-width:18px;height:18px;padding:0 5px;border-radius:999px;background:var(--color-accent,#f5a524);color:#1c1408;font-size:11px;font-weight:700;display:grid;place-items:center}
+
+.m-card{transition:none;box-shadow:none}
+.m-progress-fill{transition:none}
+
+.m-app *{box-shadow:none !important}
+.m-nav{box-shadow:none}
+.m-app *, .m-app *::before, .m-app *::after { animation: none !important; transition: none !important; }
+.m-ring svg { transform: none; }
+.m-sheet, .m-notif-panel { background: var(--m-surface); }
+.m-card-wrap{overflow:visible;border-radius:0}
+.m-card{border-radius:12px}
+.m-card-thumb,.m-thumb-wrap,.m-card-kind{background:var(--m-nav-wash) !important}
+.m-progress{overflow:visible}
+.m-ring{border-radius:50%;display:grid;place-items:center}.m-ring-label{position:static;width:32px;height:32px;border-radius:50%;background:var(--m-surface);display:grid;place-items:center}
+.m-card{border-radius:18px}
+.m-settings-cats{position:static;background:transparent}

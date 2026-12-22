@@ -1,4 +1,5 @@
-// Minimal stroke icon set (24 viewBox, square caps). Default 18px (--icon-md); pass width/height for --icon-sm/xs contexts. No emoji, no dots-as-status.
+// Lucide icon set (24 viewBox, stroke 2, round caps/joins — lucide.dev
+// geometry). Default 18px (--icon-md). No emoji, no filled glyphs.
 import type { ReactNode, SVGProps } from "react";
 
 type P = SVGProps<SVGSVGElement>;
@@ -8,9 +9,9 @@ const base = (p: P) => ({
   stroke: "currentColor",
   width: 18,
   height: 18,
-  strokeWidth: 1.9,
-  strokeLinecap: "square" as const,
-  strokeLinejoin: "miter" as const,
+  strokeWidth: 2,
+  strokeLinecap: "round" as const,
+  strokeLinejoin: "round" as const,
   ...p,
 });
 
@@ -18,8 +19,8 @@ export const PlusIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><path d=
 export const MenuIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><path d="M4 6h16M4 12h16M4 18h16" /></svg>);
 export const SearchIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><circle cx="11" cy="11" r="7" /><path d="M21 21l-4.5-4.5" /></svg>);
 export const PauseIcon = (p: P) => (<svg aria-hidden="true" {...base(p)} strokeWidth={2.8}><path d="M9 5v14M15 5v14" /></svg>);
-export const PlayIcon = (p: P) => (<svg aria-hidden="true" {...base(p)} fill="currentColor" stroke="none"><path d="M8 5l11 7-11 7z" /></svg>);
-export const DotsIcon = (p: P) => (<svg aria-hidden="true" {...base(p)} fill="currentColor" stroke="none"><circle cx="5" cy="12" r="2.1" /><circle cx="12" cy="12" r="2.1" /><circle cx="19" cy="12" r="2.1" /></svg>);
+export const PlayIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><path d="M6 4l14 8-14 8V4z" /></svg>);
+export const DotsIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><circle cx="5" cy="12" r="1" /><circle cx="12" cy="12" r="1" /><circle cx="19" cy="12" r="1" /></svg>);
 export const FolderIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></svg>);
 export const OpenIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><path d="M14 4h6v6" /><path d="M20 4L11 13" /><path d="M19 13v6a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h6" /></svg>);
 export const XIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><path d="M6 6l12 12M18 6L6 18" /></svg>);
@@ -48,6 +49,12 @@ export const BellIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><path d=
 export const GridIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><rect x="4" y="4" width="7" height="7" rx="1.5" /><rect x="13" y="4" width="7" height="7" rx="1.5" /><rect x="4" y="13" width="7" height="7" rx="1.5" /><rect x="13" y="13" width="7" height="7" rx="1.5" /></svg>);
 export const StarIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><path d="M12 4l2.3 4.9 5.4.7-4 3.8 1 5.3L12 16.2 7.3 18.7l1-5.3-4-3.8 5.4-.7z" /></svg>);
 export const CheckCircleIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><circle cx="12" cy="12" r="8.5" /><path d="M8.5 12.5l2.5 2.5 4.5-5" /></svg>);
+export const MusicIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><path d="M9 18V5l12-2v13" /><circle cx="6" cy="18" r="3" /><circle cx="18" cy="16" r="3" /></svg>);
+export const ImageIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><rect x="3" y="3" width="18" height="18" rx="2" /><circle cx="9" cy="9" r="2" /><path d="M21 15l-5-5L5 21" /></svg>);
+export const ArchiveIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><rect x="2" y="3" width="20" height="5" /><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8" /><path d="M10 12h4" /></svg>);
+export const FileTextIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><path d="M14 2v6h6M16 13H8M16 17H8M10 9H8" /></svg>);
+export const CodeIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><path d="M16 18l6-6-6-6M8 6l-6 6 6 6" /></svg>);
+export const PackageIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><path d="M21 8l-9-5-9 5v8l9 5 9-5V8z" /><path d="M3 8l9 5 9-5M12 13v9" /></svg>);
 export const FileIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><path d="M6 3h8l4 4v14H6z" /><path d="M14 3v4h4" /></svg>);
 
 /** Browser glyphs for Settings → Browsers (P0): simplified stroke marks
@@ -75,3 +82,4 @@ export function BrowserIcon({ browser, ...p }: { browser: string } & P) {
     </span>
   );
 }
+export const MicIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" /><path d="M19 10v2a7 7 0 0 1-14 0v-2" /><path d="M12 19v3" /></svg>);

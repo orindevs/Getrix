@@ -277,6 +277,9 @@ pub struct Progress {
     /// Total bytes (or estimate), when reported.
     #[serde(default)]
     pub total_bytes: Option<u64>,
+    /// Estimated total (Facebook/social often report only this).
+    #[serde(default)]
+    pub total_bytes_estimate: Option<u64>,
     /// Current speed in bytes/sec, when reported.
     #[serde(default)]
     pub speed: Option<f64>,
@@ -371,13 +374,48 @@ pub struct PresetLabel {
 pub fn preset_labels(ffmpeg_available: bool) -> Vec<PresetLabel> {
     if ffmpeg_available {
         return vec![
-            PresetLabel { id: "best", label: "Best", hint: "Highest quality video with audio, merged", warning: None },
-            PresetLabel { id: "1080p", label: "1080p", hint: "Up to 1080p video with audio, merged", warning: None },
-            PresetLabel { id: "720p", label: "720p", hint: "Up to 720p video with audio, merged", warning: None },
-            PresetLabel { id: "audio", label: "Audio", hint: "Best audio track, original container", warning: None },
-            PresetLabel { id: "mp3", label: "MP3", hint: "Audio converted to MP3", warning: None },
-            PresetLabel { id: "m4a", label: "M4A", hint: "Audio converted to M4A", warning: None },
-            PresetLabel { id: "opus", label: "Opus", hint: "Audio converted to Opus", warning: None },
+            PresetLabel {
+                id: "best",
+                label: "Best",
+                hint: "Highest quality video with audio, merged",
+                warning: None,
+            },
+            PresetLabel {
+                id: "1080p",
+                label: "1080p",
+                hint: "Up to 1080p video with audio, merged",
+                warning: None,
+            },
+            PresetLabel {
+                id: "720p",
+                label: "720p",
+                hint: "Up to 720p video with audio, merged",
+                warning: None,
+            },
+            PresetLabel {
+                id: "audio",
+                label: "Audio",
+                hint: "Best audio track, original container",
+                warning: None,
+            },
+            PresetLabel {
+                id: "mp3",
+                label: "MP3",
+                hint: "Audio converted to MP3",
+                warning: None,
+            },
+            PresetLabel {
+                id: "m4a",
+                label: "M4A",
+                hint: "Audio converted to M4A",
+                warning: None,
+            },
+            PresetLabel {
+                id: "opus",
+                label: "Opus",
+                hint: "Audio converted to Opus",
+                warning: None,
+            },
         ];
     }
     const COMBINED_WARNING: Option<&str> = Some(
@@ -389,13 +427,48 @@ pub fn preset_labels(ffmpeg_available: bool) -> Vec<PresetLabel> {
          audio format, whatever the preset name says.",
     );
     vec![
-        PresetLabel { id: "best", label: "Best combined", hint: "Best single file with video and audio together", warning: COMBINED_WARNING },
-        PresetLabel { id: "1080p", label: "Up to 1080p combined", hint: "Best single file with audio, at most 1080p", warning: COMBINED_WARNING },
-        PresetLabel { id: "720p", label: "Up to 720p combined", hint: "Best single file with audio, at most 720p", warning: COMBINED_WARNING },
-        PresetLabel { id: "audio", label: "Audio (as-is)", hint: "Best audio track, original container", warning: None },
-        PresetLabel { id: "mp3", label: "MP3 (as-is audio)", hint: "Best audio track, original container — not converted to MP3", warning: AS_IS_WARNING },
-        PresetLabel { id: "m4a", label: "M4A (as-is audio)", hint: "Best audio track, original container — not converted to M4A", warning: AS_IS_WARNING },
-        PresetLabel { id: "opus", label: "Opus (as-is audio)", hint: "Best audio track, original container — not converted to Opus", warning: AS_IS_WARNING },
+        PresetLabel {
+            id: "best",
+            label: "Best combined",
+            hint: "Best single file with video and audio together",
+            warning: COMBINED_WARNING,
+        },
+        PresetLabel {
+            id: "1080p",
+            label: "Up to 1080p combined",
+            hint: "Best single file with audio, at most 1080p",
+            warning: COMBINED_WARNING,
+        },
+        PresetLabel {
+            id: "720p",
+            label: "Up to 720p combined",
+            hint: "Best single file with audio, at most 720p",
+            warning: COMBINED_WARNING,
+        },
+        PresetLabel {
+            id: "audio",
+            label: "Audio (as-is)",
+            hint: "Best audio track, original container",
+            warning: None,
+        },
+        PresetLabel {
+            id: "mp3",
+            label: "MP3 (as-is audio)",
+            hint: "Best audio track, original container — not converted to MP3",
+            warning: AS_IS_WARNING,
+        },
+        PresetLabel {
+            id: "m4a",
+            label: "M4A (as-is audio)",
+            hint: "Best audio track, original container — not converted to M4A",
+            warning: AS_IS_WARNING,
+        },
+        PresetLabel {
+            id: "opus",
+            label: "Opus (as-is audio)",
+            hint: "Best audio track, original container — not converted to Opus",
+            warning: AS_IS_WARNING,
+        },
     ]
 }
 
@@ -423,7 +496,11 @@ pub fn parse_progress_line(line: &str) -> Option<Progress> {
     if !object.contains_key("downloaded_bytes") && !object.contains_key("status") {
         return None;
     }
-    serde_json::from_value(value).ok()
+    let mut progress: Progress = serde_json::from_value(value).ok()?;
+    if progress.total_bytes.is_none() {
+        progress.total_bytes = progress.total_bytes_estimate;
+    }
+    Some(progress)
 }
 
 /// Rewrite bare `:NA` values to `:null` outside JSON strings only.
@@ -480,6 +557,15 @@ mod tests {
         .expect("progress");
         assert_eq!(p.downloaded_bytes, Some(5));
         assert_eq!(p.total_bytes, None);
+        // Facebook/social often report only an estimate: it must become
+        // the total so %/ETA show instead of indeterminate loading.
+        let p = parse_progress_line(
+            "download:{\"downloaded_bytes\":50,\"total_bytes\":NA,\"total_bytes_estimate\":200,\"speed\":10.0,\"eta_seconds\":15,\"status\":\"downloading\"}",
+        )
+        .expect("progress");
+        assert_eq!(p.total_bytes, Some(200));
+        assert_eq!(p.speed, Some(10.0));
+        assert_eq!(p.eta_seconds, Some(15.0));
     }
 
     #[test]

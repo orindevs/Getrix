@@ -674,6 +674,9 @@ fn snapshot_thread(app: tauri::AppHandle) {
     let mut prev_media_states: HashMap<String, String> = HashMap::new();
     #[cfg(target_os = "android")]
     let mut media_check_at = Instant::now() - Duration::from_secs(2);
+    // Active media (yt-dlp) summary for the FGS notification:
+    // (count, downloaded, total, title, detail).
+    let mut media_fgs: (usize, u64, u64, String, String) = (0, 0, 0, String::new(), String::new());
     #[cfg(desktop)]
     let mut last_failure = Instant::now() - Duration::from_secs(3600);
     #[cfg(desktop)]
@@ -1110,6 +1113,41 @@ fn snapshot_thread(app: tauri::AppHandle) {
                         }
                     }
                     prev_media_states.retain(|id, _| seen_media.contains(id));
+                    // FGS summary: social/media progress must show in
+                    // the notification, not only direct downloads.
+                    let (mut count, mut dl, mut total) = (0usize, 0u64, 0u64);
+                    let mut title = String::new();
+                    let mut detail = String::new();
+                    if let Some(items) = media["items"].as_array() {
+                        for job in items {
+                            let state = job["state"].as_str().unwrap_or("");
+                            if !matches!(state, "queued" | "extracting" | "downloading_video"
+                                | "downloading_audio" | "merging" | "post_processing") { continue; }
+                            count += 1;
+                            let p = &job["progress"];
+                            dl += p["downloaded_bytes"].as_u64().unwrap_or(0);
+                            total += p["total_bytes"].as_u64()
+                                .or_else(|| p["total_bytes_estimate"].as_u64()).unwrap_or(0);
+                            if title.is_empty() {
+                                title = p["filename"].as_str()
+                                    .and_then(|s| s.rsplit(['/', '\\']).next())
+                                    .unwrap_or("Media download").to_owned();
+                                let stage = match state {
+                                    "extracting" => "Extracting info",
+                                    "downloading_audio" => "Downloading audio",
+                                    "merging" => "Merging",
+                                    "post_processing" => "Finishing",
+                                    "queued" => "Queued",
+                                    _ => "Downloading video",
+                                };
+                                detail = match p["speed"].as_f64() {
+                                    Some(s) if s > 0.0 => format!("{stage} · {:.1} MB/s", s / 1_000_000.0),
+                                    _ => stage.to_owned(),
+                                };
+                            }
+                        }
+                    }
+                    media_fgs = (count, dl, total, title, detail);
                 }
             }
             let active_rows: Vec<&Value> = rows.iter()
@@ -1117,14 +1155,14 @@ fn snapshot_thread(app: tauri::AppHandle) {
                 .collect();
             let paused_rows = rows.iter()
                 .filter(|r| r["state"].as_str() == Some("paused")).count();
-            if active_rows.is_empty() && paused_rows == 0 {
+            if active_rows.is_empty() && paused_rows == 0 && media_fgs.0 == 0 {
                 if fgs_last.is_some() {
                     dm_media::android::fgs_stop();
                     fgs_last = None;
                 }
             } else {
-                let paused = active_rows.is_empty();
-                let (mut dl, mut total) = (0u64, 0u64);
+                let paused = active_rows.is_empty() && media_fgs.0 == 0;
+                let (mut dl, mut total) = (media_fgs.1, media_fgs.2);
                 for r in &active_rows {
                     dl += r["downloaded"].as_u64().unwrap_or(0);
                     total += r["size"].as_u64().unwrap_or(0);
@@ -1135,18 +1173,22 @@ fn snapshot_thread(app: tauri::AppHandle) {
                 let title = if paused {
                     format!("{paused_rows} download{} paused",
                         if paused_rows == 1 { "" } else { "s" })
-                } else if active_rows.len() == 1 {
+                } else if active_rows.len() + media_fgs.0 == 1 && media_fgs.0 == 1 {
+                    media_fgs.3.clone()
+                } else if active_rows.len() == 1 && media_fgs.0 == 0 {
                     active_rows[0]["filename"].as_str()
                         .unwrap_or("Downloading").to_owned()
                 } else {
-                    format!("{} downloads", active_rows.len())
+                    format!("{} downloads", active_rows.len() + media_fgs.0)
                 };
                 let key = (title.clone(), percent, paused);
                 if fgs_last.as_ref() != Some(&key)
                     && fgs_at.elapsed() >= Duration::from_secs(1) {
-                    let detail = if percent >= 0 {
+                    let detail = if percent >= 0 && !media_fgs.4.is_empty() {
+                        format!("{percent}% · {}", media_fgs.4)
+                    } else if percent >= 0 {
                         format!("{percent}%")
-                    } else { String::new() };
+                    } else { media_fgs.4.clone() };
                     dm_media::android::fgs_update(&title, percent, paused, &detail);
                     fgs_last = Some(key);
                     fgs_at = Instant::now();
@@ -2708,7 +2750,6 @@ fn android_login_open(
         if !dm_media::is_play_safe_allowed_host(host) {
             return Err(dm_err_value(DmError::new("unsupported", "sign-in is only available for supported social sites in this build")));
         }
-    }
     }
     #[cfg(target_os = "android")]
     {

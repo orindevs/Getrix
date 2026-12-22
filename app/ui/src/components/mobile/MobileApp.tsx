@@ -21,6 +21,10 @@ import {
   HomeIcon, MagnetIcon, PauseIcon, PlayIcon, PlusIcon, SearchIcon, SlidersIcon, TrashIcon, XIcon,
 } from "../icons";
 import { OrganizeView } from "./Organize";
+import { NotificationPanel } from "../NotificationPanel";
+import { fileKind } from "../FileTypeIcon";
+import { ArchiveIcon, CodeIcon, FileIcon, FileTextIcon, ImageIcon, MusicIcon, PackageIcon } from "../icons";
+import { pushNotification, useNotifications } from "../../lib/notifications";
 import { MediaToolsPanel } from "./MediaToolsPanel";
 import { CardListSkeleton, FileListSkeleton, HomeSkeleton, ProbeSkeleton, SettingsSkeleton, Skel, Thumb } from "./Skeleton";
 
@@ -223,7 +227,7 @@ function ProgressBar({ value, label, done = false }: { value: number | null; lab
       aria-valuenow={value === null ? undefined : Math.round(value * 100)}>
       <div
         className={value === null ? "m-progress-fill m-progress-unknown" : "m-progress-fill"}
-        style={value === null ? undefined : { transform: `scaleX(${Math.min(1, Math.max(0, value))})` }}
+        style={value === null ? undefined : { width: `${Math.min(1, Math.max(0, value)) * 100}%` }}
       />
     </div>
   );
@@ -233,18 +237,12 @@ function ProgressBar({ value, label, done = false }: { value: number | null; lab
  *  the middle, ember arc; unknown totals show an em dash on a faint
  *  full track rather than an invented percentage. */
 function ProgressRing({ value, done = false }: { value: number | null; done?: boolean }) {
-  const r = 16;
-  const c = 2 * Math.PI * r;
   const frac = value === null ? 0 : Math.min(1, Math.max(0, value));
+  const deg = Math.round(frac * 360);
+  const arc = done ? "var(--m-success)" : "var(--m-amber)";
   return (
-    <span className={done ? "m-ring m-ring-done" : "m-ring"} aria-hidden="true">
-      <svg viewBox="0 0 40 40" width="40" height="40">
-        <circle className="m-ring-track" cx="20" cy="20" r={r} />
-        {value !== null && (
-          <circle className="m-ring-arc" cx="20" cy="20" r={r}
-            strokeDasharray={c} strokeDashoffset={c * (1 - frac)} />
-        )}
-      </svg>
+    <span className={done ? "m-ring m-ring-done" : "m-ring"} aria-hidden="true"
+      style={{ background: `conic-gradient(from -90deg, ${arc} ${deg}deg, var(--m-line) ${deg}deg)` }}>
       <span className="m-ring-label mono">
         {done ? <CheckIcon width={14} height={14} />
           : value === null ? "—" : `${Math.round(frac * 100)}%`}
@@ -608,20 +606,20 @@ function DownloadCard({ d, index = 0, onOpen, showThumbs = true }: { d: ViewDown
   const clearLong = () => { if (longTimer.current) window.clearTimeout(longTimer.current); };
   return (
     <div className="m-card-wrap" style={{ "--m-delay": `${Math.min(index, 5) * 0.04}s` } as CSSProperties}>
-      <div className="m-card-actions m-card-actions-left" aria-hidden={dx <= 8} inert={dx <= 8}>
+      {dx > 8 && (<div className="m-card-actions m-card-actions-left">
         <button type="button" tabIndex={dx > 8 ? 0 : -1} onClick={toggle} disabled={!isActive && !canResume}>
           {isActive ? <PauseIcon width={18} height={18} /> : <PlayIcon width={18} height={18} />}
           {isActive ? "Pause" : "Resume"}
         </button>
-      </div>
-      <div className="m-card-actions m-card-actions-right" aria-hidden={dx >= -8} inert={dx >= -8}>
+      </div>)}
+      {dx < -8 && (<div className="m-card-actions m-card-actions-right">
         <button type="button" tabIndex={dx < -8 ? 0 : -1} onClick={confirmRemove}>
           <TrashIcon width={18} height={18} /> Remove
         </button>
-      </div>
+      </div>)}
       <article
         className="m-card"
-        style={{ transform: `translateX(${dx}px)` }}
+        style={dx !== 0 ? { transform: `translateX(${dx}px)` } : undefined}
         onPointerDown={(e) => {
           gesture.current = { x: e.clientX, y: e.clientY, moved: false, long: false };
           clearLong();
@@ -654,12 +652,19 @@ function DownloadCard({ d, index = 0, onOpen, showThumbs = true }: { d: ViewDown
         onContextMenu={(e) => { e.preventDefault(); onOpen(d.id); }}
       >
         <div className="m-card-top">
-          {showThumbs && thumbFor(d.url)
-            ? <Thumb className="m-card-thumb" src={thumbFor(d.url) as string} />
+          {showThumbs && thumbFor(d.url, d.name)
+            ? <Thumb className="m-card-thumb" src={thumbFor(d.url, d.name) as string} />
             : <span className="m-card-kind" aria-hidden="true">
                 {d.source === "torrent" ? <MagnetIcon width={18} height={18} />
                   : d.source === "media" ? <FilmIcon width={18} height={18} />
-                  : <DownloadIcon width={18} height={18} />}
+                  : fileKind(d.filename ?? d.name) === "video" ? <FilmIcon width={18} height={18} />
+                  : fileKind(d.filename ?? d.name) === "audio" ? <MusicIcon width={18} height={18} />
+                  : fileKind(d.filename ?? d.name) === "image" ? <ImageIcon width={18} height={18} />
+                  : fileKind(d.filename ?? d.name) === "archive" ? <ArchiveIcon width={18} height={18} />
+                  : fileKind(d.filename ?? d.name) === "document" ? <FileTextIcon width={18} height={18} />
+                  : fileKind(d.filename ?? d.name) === "code" ? <CodeIcon width={18} height={18} />
+                  : fileKind(d.filename ?? d.name) === "app" ? <PackageIcon width={18} height={18} />
+                  : <FileIcon width={18} height={18} />}
                 {extOf(d.name, d.filename, d.url) && (
                   <span className="m-card-ext">{extOf(d.name, d.filename, d.url).toUpperCase().slice(0, 4)}</span>
                 )}
@@ -1104,14 +1109,23 @@ function formatLabel(f: MediaFormat): string {
  *  media_download commands; on Android those need the embedded yt-dlp
  *  runtime (Workstream A/C) — until it lands the backend error is shown
  *  honestly rather than simulated. */
-function thumbFor(url: string): string | null {
-  try { const m = JSON.parse(localStorage.getItem("getrix-thumbs") ?? "{}"); if (m[url]) return m[url]; } catch { /* ignore */ }
+function thumbFor(url: string, name?: string | null): string | null {
+  try { const m = JSON.parse(localStorage.getItem("getrix-thumbs") ?? "{}");
+    if (m[url]) return m[url];
+    if (name && m[`name:${name}`]) return m[`name:${name}`];
+  } catch { /* ignore */ }
+  if (/\.(png|jpe?g|gif|webp|avif|bmp|ico)(\?|#|$)/i.test(url)) return url;
   const yt = url.match(/(?:youtube\.com\/(?:watch\?v=|shorts\/|live\/)|youtu\.be\/)([\w-]{6,})/);
   return yt ? `https://i.ytimg.com/vi/${yt[1]}/hqdefault.jpg` : null;
 }
-function saveThumb(url: string, thumb: string | null) {
+function saveThumb(url: string, thumb: string | null, name?: string | null) {
   if (!thumb) return;
-  try { const m = JSON.parse(localStorage.getItem("getrix-thumbs") ?? "{}"); m[url] = thumb; localStorage.setItem("getrix-thumbs", JSON.stringify(m)); } catch { /* ignore */ }
+  try { const m = JSON.parse(localStorage.getItem("getrix-thumbs") ?? "{}");
+    m[url] = thumb;
+    if (name) m[`name:${name}`] = thumb;
+    const keys = Object.keys(m);
+    if (keys.length > 200) for (const k of keys.slice(0, keys.length - 200)) delete m[k];
+    localStorage.setItem("getrix-thumbs", JSON.stringify(m)); } catch { /* ignore */ }
 }
 function MediaForm({ initialUrl, onDone, embedded = false, quick = QUICK_DEFAULTS, source = "manual", privateMode = false }: { initialUrl: string; onDone: () => void; embedded?: boolean; quick?: QuickSettings; source?: AddSource; privateMode?: boolean }) {
   const refreshMediaJobs = useStore((s) => s.refreshMediaJobs);
@@ -1185,7 +1199,7 @@ function MediaForm({ initialUrl, onDone, embedded = false, quick = QUICK_DEFAULT
       if (!res?.probe || !Array.isArray(res.probe.formats)) {
         throw new Error("The media probe returned no format information. Try again.");
       }
-      setProbe(res.probe); saveThumb(target, res.probe.thumbnail);
+      setProbe(res.probe); saveThumb(target, res.probe.thumbnail, res.probe.title);
       if (typeof res.ffmpeg_available === "boolean") setFfmpegAvailable(res.ffmpeg_available);
       setFormatId(null); setSubsOn(false); setSubLangs([]);
       setEntrySel((res.probe.entries ?? []).map((e) => Boolean(e.url)));
@@ -2045,10 +2059,12 @@ function MediaJobCard({ job, index = 0, showThumbs = true }: { job: MediaJobRow;
   const refresh = useStore((s) => s.refreshMediaJobs);
   const p = job.progress;
   const pct = p.downloaded_bytes !== null && p.total_bytes
-    ? p.downloaded_bytes / p.total_bytes : null;
+    ? Math.min(1, p.downloaded_bytes / p.total_bytes)
+    : p.fragment_index !== null && p.fragment_count
+      ? Math.min(1, p.fragment_index / p.fragment_count) : null;
   const title = job.final_path?.split(/[\\/]/).pop() || p.filename || hostOf(job.url) || "Media";
   const active = MEDIA_ACTIVE.has(job.state);
-  const thumb = showThumbs ? thumbFor(job.url) : null;
+  const thumb = showThumbs ? thumbFor(job.url, title) : null;
   const act = (cmd: string) => void getTransport().command(cmd, { id: job.id })
     .catch((e: unknown) => toast.error(errText(e)))
     .finally(() => void refresh());
@@ -2137,7 +2153,7 @@ function HomeTab({ onOpen, onAdd, showThumbs = true }: {
 
   useEffect(() => {
     void refreshJobs();
-    const t = window.setInterval(() => void refreshJobs(), 2000);
+    const t = window.setInterval(() => void refreshJobs(), 1000);
     return () => window.clearInterval(t);
   }, [refreshJobs]);
 
@@ -2473,6 +2489,12 @@ function AppUpdatePanel() {
         kind === "check" ? "android_app_update_check" : "android_app_update_download");
       setSt(r);
       if (kind === "check") {
+        if (r.updateAvailable && r.latestVersion) {
+          pushNotification("update", `Getrix ${r.latestVersion} available`,
+            r.playFlavor ? "Update through Google Play when it reaches your device."
+              : "Open Settings → Updates to download and install it.",
+            `app-update:${r.latestVersion}`);
+        }
         toast.success(r.updateAvailable
           ? `Getrix ${r.latestVersion} is available` : "You're on the latest version");
       } else if (r.installerOpened) toast.success("Installer opened");
@@ -3528,12 +3550,35 @@ export default function MobileApp() {
     + s.mediaJobs.filter((j) => MEDIA_ACTIVE.has(j.state)).length);
 
   const [tab, setTab] = useState<Tab>("home");
+  const [notifOpen, setNotifOpen] = useState(false);
+  const { unread: notifUnread } = useNotifications();
   const [addOpen, setAddOpen] = useState(false);
   const [addInitial, setAddInitial] = useState("");
   const [addFile, setAddFile] = useState<File | null>(null);
   const [addSource, setAddSource] = useState<AddSource>("manual");
   const [quick, setQuick] = useState<QuickSettings | null>(null);
+  useEffect(() => {
+    document.documentElement.classList.add("getrix-mobile");
+    return () => document.documentElement.classList.remove("getrix-mobile");
+  }, []);
   useEffect(() => { void loadQuickSettings().then(setQuick).catch(() => setQuick(QUICK_DEFAULTS)); }, []);
+  // Bell feed: app auto-checks on open (+ daily background job posts the
+  // system notification); mirror any update into the in-app panel.
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let alive = true;
+    const check = async () => {
+      const st = await invoke<AppUpdateStatus>("android_app_update_status").catch(() => null);
+      if (!alive || !st?.updateAvailable || !st.latestVersion) return;
+      pushNotification("update", `Getrix ${st.latestVersion} available`,
+        st.playFlavor ? "Update through Google Play when it reaches your device."
+          : "Open Settings → Updates to download and install it.",
+        `app-update:${st.latestVersion}`);
+    };
+    void check();
+    const id = setInterval(() => void check(), 60_000);
+    return () => { alive = false; clearInterval(id); };
+  }, []);
   const [detailId, setDetailId] = useState<string | null>(null);
   // Animated splash: overlays the already-rendering app (never blocks
   // init), fades out <1s; skipped entirely for reduced-motion.
@@ -3676,8 +3721,11 @@ export default function MobileApp() {
           <span className="m-brand-name">Getrix</span>
           {IS_PLAY_SAFE && <span className="m-flavor-badge">Play</span>}
           <span className="spacer" />
-          <button type="button" className="m-bell" aria-label="Notifications" onClick={() => setTab("settings")}>
-            <BellIcon width={20} height={20} /><span className="m-bell-dot" aria-hidden="true" />
+          <button type="button" className="m-bell"
+            aria-label={notifUnread > 0 ? `Notifications, ${notifUnread} unread` : "Notifications"}
+            onClick={() => setNotifOpen(true)}>
+            <BellIcon width={20} height={20} />
+            {notifUnread > 0 && <span className="m-bell-badge" aria-hidden="true">{notifUnread > 9 ? "9+" : notifUnread}</span>}
           </button>
         </div>
         <div className="m-header-text">
@@ -3753,6 +3801,7 @@ export default function MobileApp() {
         ))}
       </nav>
 
+      {notifOpen && <NotificationPanel mobile onClose={() => setNotifOpen(false)} />}
       {addOpen && (
         <AddSheet initialUrl={addInitial} initialFile={addFile}
           quick={quick ?? QUICK_DEFAULTS} source={addSource}
