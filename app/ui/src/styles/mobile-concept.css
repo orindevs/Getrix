@@ -394,3 +394,18 @@ html[data-theme="light"] .m-platform-icon { background: var(--color-paper); }
   display: flex; align-items: center; gap: 12px; margin-bottom: 12px;
 }
 .m-settings-screen-title { font-size: 22px; font-weight: 650; color: var(--m-text); margin: 0; }
+
+/* Safe-area placement (2026-12-22): native side publishes real
+   window insets as --sys-inset-* (dp); env() is 0 in Android
+   WebView and native content padding double-counted, floating
+   the bottom nav a nav-bar height too high in 3-button mode.
+   Single source now: nav sits 10px above the system bar in
+   both gesture and 3-button modes, header 8px below status. */
+.m-nav { bottom: calc(10px + var(--sys-inset-bottom, env(safe-area-inset-bottom, 0px)));
+  left: max(12px, var(--sys-inset-left, 0px)); right: max(12px, var(--sys-inset-right, 0px)); }
+.m-header { padding-top: calc(8px + var(--sys-inset-top, env(safe-area-inset-top, 0px))); }
+.m-main { padding-bottom: calc(88px + var(--sys-inset-bottom, env(safe-area-inset-bottom, 0px))); }
+.m-sheet { padding-bottom: calc(16px + var(--sys-inset-bottom, env(safe-area-inset-bottom, 0px))); }
+.m-notif-panel { padding-bottom: calc(18px + var(--sys-inset-bottom, env(safe-area-inset-bottom, 0px))); }
+.m-onboard { padding-top: calc(14px + var(--sys-inset-top, env(safe-area-inset-top, 0px)));
+  padding-bottom: calc(16px + var(--sys-inset-bottom, env(safe-area-inset-bottom, 0px))); }
