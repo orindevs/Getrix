@@ -59,11 +59,13 @@ class MainActivity : TauriActivity() {
     }
     ViewCompat.requestApplyInsets(content)
     hideWebViewScrollbars(content)
-    // Software rendering for this activity (AndroidManifest
-    // hardwareAccelerated=false): GPU tile rasterisation in the
-    // WebView duplicated/ghosted Home tiles on scroll (Revyl
-    // Pixel 7, Qasim's screenshots 2026-12-22). CPU raster +
-    // document scrolling + solid surfaces renders clean.
+    // Hardware rendering ON (2026-12-22 evening): CPU raster fixed
+    // the tile-ghosting but scrolling was visibly janky on Qasim's
+    // phone. The ghosting triggers are gone from the stylesheet
+    // (no backdrop-filter, no entrance animations, no horizontal
+    // chip scroller, document root scrolling, near-solid surfaces,
+    // contained list rows, light shadows on scrolling cards), so
+    // GPU raster is safe again and scrolls at display rate.
     // Cold-start share/view intent; queued in GetrixBridge until the
     // Rust side registers its listener.
     GetrixBridge.handleIntent(this, intent)
@@ -81,6 +83,7 @@ class MainActivity : TauriActivity() {
           web.isHorizontalScrollBarEnabled = false
           web.scrollBarStyle = android.view.View.SCROLLBARS_INSIDE_OVERLAY
           web.overScrollMode = android.view.View.OVER_SCROLL_NEVER
+          web.setLayerType(android.view.View.LAYER_TYPE_HARDWARE, null)
         }
       }, delay)
     }

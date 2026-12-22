@@ -23,7 +23,7 @@ export function CardSkeleton({ index = 0 }: { index?: number }) {
     <div className="m-card m-skel-card" aria-hidden="true"
       style={{ "--m-delay": `${index * 0.08}s` } as CSSProperties}>
       <div className="m-card-top">
-        <Skel w={52} h={40} r={10} />
+        <Skel w={58} h={48} r={12} />
         <div className="m-card-main m-skel-lines">
           <Skel w="72%" h={15} />
           <Skel w="44%" h={12} />
@@ -47,17 +47,11 @@ export function CardListSkeleton({ label, count = 3 }: { label: string; count?: 
   );
 }
 
-/** Home first-load: stats strip + section title + cards. */
+/** Home first-load: Active Now title + cards (search pill and the
+ *  three stat cards render for real above this). */
 export function HomeSkeleton() {
   return (
     <div role="status" aria-label="Opening your downloads">
-      <div className="m-stats-strip m-skel-stats" aria-hidden="true">
-        {Array.from({ length: 4 }, (_, i) => (
-          <div key={i} className="m-stat-mini m-skel-lines m-skel-center">
-            <Skel w={34} h={15} /><Skel w={52} h={10} />
-          </div>
-        ))}
-      </div>
       <div className="m-skel-section" aria-hidden="true"><Skel w={92} h={16} /></div>
       <div className="m-card-list" aria-hidden="true">
         <CardSkeleton index={0} /><CardSkeleton index={1} /><CardSkeleton index={2} />
@@ -138,7 +132,7 @@ export function Thumb({ src, className }: { src: string; className: string }) {
       {state !== "ready" && <span className="m-skel m-skel-fill" />}
       {state !== "error" && (
         <img
-          src={src} alt="" loading="lazy"
+          src={src} alt="" loading="lazy" decoding="async" width={116} height={96}
           className={state === "ready" ? "m-thumb-img m-thumb-ready" : "m-thumb-img"}
           onLoad={() => setState("ready")}
           onError={() => setState("error")}
