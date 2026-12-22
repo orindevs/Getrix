@@ -140,7 +140,7 @@ export function MediaToolsPanel() {
             .join(" · ");
 
   return (
-    <section className="m-panel" data-category="updates">
+    <section className="m-panel" data-category="media">
       <h2 className="m-panel-title">Media tools</h2>
       {status === null && isTauriRuntime()
         ? <SettingsSkeleton label="Loading media tools status" rows={2} />

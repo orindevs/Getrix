@@ -25,6 +25,7 @@ export const FolderIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><path 
 export const OpenIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><path d="M14 4h6v6" /><path d="M20 4L11 13" /><path d="M19 13v6a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h6" /></svg>);
 export const XIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><path d="M6 6l12 12M18 6L6 18" /></svg>);
 export const ChevronDownIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><path d="M6 9l6 6 6-6" /></svg>);
+export const ChevronLeftIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><path d="M15 6l-6 6 6 6" /></svg>);
 export const ChevronRightIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><path d="M9 6l6 6-6 6" /></svg>);
 export const CheckIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>);
 export const CopyIcon = (p: P) => (<svg aria-hidden="true" {...base(p)}><rect x="9" y="9" width="11" height="11" /><path d="M5 15H4V4h11v1" /></svg>);

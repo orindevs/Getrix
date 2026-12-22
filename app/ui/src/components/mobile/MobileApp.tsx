@@ -10,16 +10,16 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSPrope
 import { invoke } from "@tauri-apps/api/core";
 import { Toaster, toast } from "sonner";
 import { formatBytes, formatEta, formatSpeed, hostOf } from "../../lib/format";
-import { GETRIX_FLAVOR, IS_PLAY_SAFE, PLAY_YOUTUBE_MESSAGE, playBlocksUrl } from "../../lib/platform";
+import { GETRIX_FLAVOR, IS_PLAY_SAFE, PLAY_YOUTUBE_MESSAGE, SUPPORTED_PLATFORMS, playBlocksUrl, type Platform } from "../../lib/platform";
 import { resolveThemePref, useStore } from "../../lib/store";
 import { errText, getTransport, isTauriRuntime } from "../../lib/transport";
 import { plainError, plainErrorLine } from "../../lib/plainError";
 import type { MediaFormat, MediaProbeInfo, ThemePref, ViewDownload } from "../../lib/types";
 import { LogoMark } from "../Logo";
 import {
-  AlertIcon, BellIcon, CalendarIcon, CheckIcon, ChevronRightIcon, CopyIcon, DownloadIcon,
+  AlertIcon, BellIcon, CalendarIcon, CheckCircleIcon, CheckIcon, ChevronLeftIcon, ChevronRightIcon, CopyIcon, DownloadIcon,
   DotsIcon, FilmIcon, FolderIcon, GaugeIcon, LayersIcon, LinkIcon, ListIcon,
-  HomeIcon, MagnetIcon, PauseIcon, PlayIcon, PlusIcon, SearchIcon, SlidersIcon, TrashIcon, XIcon,
+  GlobeIcon, GridIcon, HomeIcon, MagnetIcon, PauseIcon, PlayIcon, PlusIcon, RetryIcon, SearchIcon, SlidersIcon, TrashIcon, XIcon,
 } from "../icons";
 import { OrganizeView } from "./Organize";
 import { NotificationPanel } from "../NotificationPanel";
@@ -218,6 +218,82 @@ function Sheet({ title, onClose, children }: { title: string; onClose: () => voi
         <div className="m-sheet-body">{children}</div>
       </section>
     </div>
+  );
+}
+
+
+const PLATFORM_CATEGORIES = ["Social", "Video", "Photos & GIFs", "Open & archive"] as const;
+
+function platformIcon(category: Platform["category"]) {
+  if (category === "Video") return <FilmIcon width={20} height={20} />;
+  if (category === "Photos & GIFs") return <ImageIcon width={20} height={20} />;
+  if (category === "Open & archive") return <ArchiveIcon width={20} height={20} />;
+  return <GlobeIcon width={20} height={20} />;
+}
+
+/** All supported media platforms. Play builds list the Play-supported
+ *  set (the backend gate enforces it); Full builds show the same
+ *  featured list plus the full yt-dlp catalogue note. Tapping a
+ *  platform returns to the Add sheet with paste guidance. */
+function PlatformsSheet({ onClose, onPick }: {
+  onClose: () => void; onPick: (platform: Platform) => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [category, setCategory] = useState<string>("All");
+  const q = query.trim().toLowerCase();
+  const visible = SUPPORTED_PLATFORMS.filter((pl) =>
+    (category === "All" || pl.category === category)
+    && (!q || pl.name.toLowerCase().includes(q) || pl.domain.includes(q)
+      || pl.blurb.toLowerCase().includes(q)));
+  return (
+    <Sheet title="Supported platforms" onClose={onClose}>
+      <p className="m-note">
+        {IS_PLAY_SAFE
+          ? "Media links from these platforms work in this version. Direct file links and torrents always work too."
+          : "Featured platforms below — the Full version also supports the full yt-dlp site list (1,000+ sites, including YouTube). Direct file links and torrents always work too."}
+      </p>
+      <label className="m-field">
+        <span>Search platforms</span>
+        <span className="m-input-row">
+          <input value={query} autoCapitalize="off" autoCorrect="off"
+            placeholder="Search — e.g. TikTok, archive, GIF"
+            aria-label="Search platforms"
+            onChange={(e) => setQuery(e.target.value)} />
+        </span>
+      </label>
+      <div className="m-chip-row" role="radiogroup" aria-label="Platform category">
+        {["All", ...PLATFORM_CATEGORIES].map((c) => (
+          <button key={c} type="button" role="radio" aria-checked={category === c}
+            className={category === c ? "m-chip m-chip-on" : "m-chip"}
+            onClick={() => setCategory(c)}>{c}</button>
+        ))}
+      </div>
+      {visible.length === 0 && (
+        <p className="m-note" role="status">
+          No platform matches “{query}”.{IS_PLAY_SAFE
+            ? " If it isn't listed, media links from it won't work in this version — direct file links still do."
+            : " It may still work — Full supports the full yt-dlp list. Paste the link in Add to try."}
+        </p>
+      )}
+      <div className="m-platform-list">
+        {visible.map((pl) => (
+          <button key={pl.name} type="button" className="m-platform-row"
+            aria-label={`Add a ${pl.name} link`}
+            onClick={() => onPick(pl)}>
+            <span className="m-platform-icon" aria-hidden="true">{platformIcon(pl.category)}</span>
+            <span className="m-platform-main">
+              <span className="m-platform-name">{pl.name}</span>
+              <span className="m-platform-sub">{pl.domain} · {pl.blurb}</span>
+            </span>
+            <ChevronRightIcon width={18} height={18} />
+          </button>
+        ))}
+      </div>
+      <p className="m-note m-platform-rights">
+        Only download content you own or have permission to save. Respect
+        each platform's terms and other people's rights.
+      </p>
+    </Sheet>
   );
 }
 
@@ -1814,9 +1890,10 @@ function SiteGrabPanel({ url, assignParams, onDone }: {
 /** The one smart Add sheet (center + and share quick-download alike):
  *  paste anything — magnet, .torrent, YouTube/yt-dlp page, https file —
  *  and the right options appear automatically. */
-function AddSheet({ initialUrl, initialFile, onClose, quick = QUICK_DEFAULTS, source = "manual" }: {
+function AddSheet({ initialUrl, initialFile, onClose, quick = QUICK_DEFAULTS, source = "manual", guidance = null, onOpenPlatforms }: {
   initialUrl: string; initialFile: File | null; onClose: () => void;
   quick?: QuickSettings; source?: AddSource;
+  guidance?: Platform | null; onOpenPlatforms?: () => void;
 }) {
   const addDownload = useStore((s) => s.addDownload);
   const addBatch = useStore((s) => s.addBatch);
@@ -1924,6 +2001,12 @@ function AddSheet({ initialUrl, initialFile, onClose, quick = QUICK_DEFAULTS, so
 
   return (
     <Sheet title={source !== "manual" && quick.enabled ? "Quick download" : "Add download"} onClose={closeSheet}>
+      {guidance && (
+        <p className="m-detected" role="status">
+          {platformIcon(guidance.category)}
+          <span>Paste a {guidance.name} link ({guidance.domain}) below — Getrix fetches the quality options. Only download content you own or have permission to save.</span>
+        </p>
+      )}
       <div className="m-form">
         <label className="m-field">
           <span>Paste any link</span>
@@ -1957,6 +2040,11 @@ function AddSheet({ initialUrl, initialFile, onClose, quick = QUICK_DEFAULTS, so
         )}
         {!detected && !file && (
           <p className="m-note">One link is all it takes — Getrix works out whether it's a video, a torrent or a file, and fetches the quality options for you.</p>
+        )}
+        {onOpenPlatforms && (
+          <button type="button" className="m-btn m-btn-block" onClick={onOpenPlatforms}>
+            <GridIcon width={16} height={16} /> Supported platforms
+          </button>
         )}
         {detected && (
           <div className="m-segmented" role="tablist" aria-label="Download type">
@@ -2833,7 +2921,7 @@ function RemoteControlPanel() {
   );
 }
 
-function SettingsTab({ quick, onQuick }: { quick: QuickSettings | null; onQuick: (q: QuickSettings) => void }) {
+function SettingsTab({ quick, onQuick, onOpenPlatforms }: { quick: QuickSettings | null; onQuick: (q: QuickSettings) => void; onOpenPlatforms: () => void }) {
   const settings = useStore((s) => s.settings);
   const settingsStatus = useStore((s) => s.settingsStatus);
   const diskFree = useStore((s) => s.diskFreeBytes);
@@ -2859,9 +2947,14 @@ function SettingsTab({ quick, onQuick }: { quick: QuickSettings | null; onQuick:
   // Private-mode default for new downloads (ui_private_mode UI setting).
   const [privateDefault, setPrivateDefault] = useState<boolean | null>(null);
   const [sysStatus, setSysStatus] = useState<AndroidSystemStatus | null>(null);
-  const [category, setCategory] = useState<
-    "all" | "downloads" | "quick" | "network" | "media" | "appearance" | "organize" | "updates" | "about"
-  >("all");
+  type SettingsCategory = "all" | "downloads" | "quick" | "network" | "media"
+    | "torrents" | "appearance" | "organize" | "updates" | "notifications" | "about";
+  const [category, setCategory] = useState<SettingsCategory>("all");
+  const [settingsQuery, setSettingsQuery] = useState("");
+  const openCategory = (c: SettingsCategory) => {
+    setCategory(c);
+    window.scrollTo({ top: 0 });
+  };
   const [storage, setStorage] = useState<AndroidStorageStatus | null>(null);
   const [picking, setPicking] = useState(false);
 
@@ -3027,11 +3120,28 @@ function SettingsTab({ quick, onQuick }: { quick: QuickSettings | null; onQuick:
       : `Currently on ${sysStatus.wifi ? "Wi-Fi" : "mobile data"}${sysStatus.metered ? " (metered)" : ""}.`
     : "";
 
-  const categories = [
-    ["all", "All"], ["downloads", "Downloads"], ["quick", "Quick download"], ["network", "Network"],
-    ["media", "Media tools"], ["appearance", "Appearance"],
-    ["organize", "Organize"], ["updates", "Updates"], ["about", "About"],
-  ] as const;
+  const menu: {
+    id: SettingsCategory | "platforms"; label: string; sub: string;
+    Icon: (p: { width?: number; height?: number }) => ReactNode; keywords: string;
+  }[] = [
+    { id: "downloads", label: "Downloads", sub: "Storage, folder, privacy, background", Icon: DownloadIcon, keywords: "storage folder save privacy background battery" },
+    { id: "quick", label: "Quick download", sub: "Share sheet, quality, clipboard", Icon: LinkIcon, keywords: "share seal clipboard quality autostart" },
+    { id: "network", label: "Network", sub: "Speed, connections, proxy, remote", Icon: GlobeIcon, keywords: "wifi speed limit proxy remote parallel connections" },
+    { id: "media", label: "Media", sub: "Sign-in, media tools, quality", Icon: FilmIcon, keywords: "video audio sign in cookies yt-dlp ffmpeg subtitles" },
+    { id: "platforms", label: "Supported platforms", sub: "Sites that work in this version", Icon: GridIcon, keywords: "facebook instagram tiktok sites platforms social" },
+    { id: "torrents", label: "Torrents", sub: "Peer discovery", Icon: MagnetIcon, keywords: "dht peers magnet" },
+    { id: "appearance", label: "Appearance", sub: "Theme and accent color", Icon: SlidersIcon, keywords: "theme dark light accent color" },
+    { id: "organize", label: "Organize", sub: "Queues, schedule, categories, rules", Icon: LayersIcon, keywords: "queue schedule category rules" },
+    { id: "notifications", label: "Notifications", sub: "Download and update alerts", Icon: BellIcon, keywords: "alerts bell notify" },
+    { id: "updates", label: "Updates", sub: "App and media-tool updates", Icon: RetryIcon, keywords: "version upgrade yt-dlp" },
+    { id: "about", label: "About", sub: "Version and licenses", Icon: CheckCircleIcon, keywords: "version license copyright" },
+  ];
+  const menuQuery = settingsQuery.trim().toLowerCase();
+  const visibleMenu = menu.filter((m) => !menuQuery
+    || m.label.toLowerCase().includes(menuQuery)
+    || m.sub.toLowerCase().includes(menuQuery)
+    || m.keywords.includes(menuQuery));
+  const activeLabel = menu.find((m) => m.id === category)?.label;
   return (
     <div className={`m-settings-grid m-settings-show-${category}`}>
       {settingsStatus === "loading" && (
@@ -3039,15 +3149,45 @@ function SettingsTab({ quick, onQuick }: { quick: QuickSettings | null; onQuick:
           <SettingsSkeleton rows={4} />
         </section>
       )}
-      <nav className="m-settings-cats" aria-label="Settings categories">
-        {categories.map(([id, label]) => (
-          <button key={id} type="button" aria-pressed={category === id}
-            className={category === id ? "m-settings-cat m-settings-cat-on" : "m-settings-cat"}
-            onClick={() => setCategory(id)}>
-            {label}
+      {category === "all" ? (
+        <nav className="m-settings-menu" aria-label="Settings">
+          <label className="m-field">
+            <span>Search settings</span>
+            <span className="m-input-row">
+              <input value={settingsQuery} autoCapitalize="off" autoCorrect="off"
+                placeholder="Search — e.g. proxy, theme, folder"
+                aria-label="Search settings"
+                onChange={(e) => setSettingsQuery(e.target.value)} />
+            </span>
+          </label>
+          {visibleMenu.length === 0 && (
+            <p className="m-note" role="status">No settings match “{settingsQuery}”.</p>
+          )}
+          <div className="m-platform-list">
+            {visibleMenu.map(({ id, label, sub, Icon }) => (
+              <button key={id} type="button" className="m-platform-row"
+                aria-label={`Open ${label} settings`}
+                onClick={() => id === "platforms" ? onOpenPlatforms() : openCategory(id)}>
+                <span className="m-platform-icon" aria-hidden="true"><Icon width={20} height={20} /></span>
+                <span className="m-platform-main">
+                  <span className="m-platform-name">{label}</span>
+                  <span className="m-platform-sub">{sub}</span>
+                </span>
+                <ChevronRightIcon width={18} height={18} />
+              </button>
+            ))}
+          </div>
+        </nav>
+      ) : (
+        <div className="m-settings-back">
+          <button type="button" className="m-btn m-btn-small"
+            aria-label="Back to all settings"
+            onClick={() => openCategory("all")}>
+            <ChevronLeftIcon width={16} height={16} /> Settings
           </button>
-        ))}
-      </nav>
+          <h2 className="m-settings-screen-title">{activeLabel}</h2>
+        </div>
+      )}
       <section className="m-panel" data-category="downloads">
         <h2 className="m-panel-title">Storage</h2>
         {settingsStatus === "unavailable" ? (
@@ -3233,6 +3373,18 @@ function SettingsTab({ quick, onQuick }: { quick: QuickSettings | null; onQuick:
       </section>
 
       <section className="m-panel" data-category="media">
+        <h2 className="m-panel-title">Supported platforms</h2>
+        <p className="m-note">
+          {IS_PLAY_SAFE
+            ? `${SUPPORTED_PLATFORMS.length} media platforms work in this version, plus direct links and torrents.`
+            : "Featured platforms, plus the full yt-dlp site list in this Full version."}
+        </p>
+        <button type="button" className="m-btn m-btn-block" onClick={onOpenPlatforms}>
+          <GridIcon width={16} height={16} /> View all platforms
+        </button>
+      </section>
+
+      <section className="m-panel" data-category="media">
         <h2 className="m-panel-title">Sign-in for downloads</h2>
         <p className="m-note">
           {loginStatus?.signed_in
@@ -3268,7 +3420,7 @@ function SettingsTab({ quick, onQuick }: { quick: QuickSettings | null; onQuick:
         )}
       </section>
 
-      <section className="m-panel" data-category="network">
+      <section className="m-panel" data-category="torrents">
         <h2 className="m-panel-title">Torrents</h2>
         {switchRow(
           "DHT peer discovery",
@@ -3300,15 +3452,20 @@ function SettingsTab({ quick, onQuick }: { quick: QuickSettings | null; onQuick:
         )}
       </section>
 
-      <section className="m-panel" data-category="appearance">
-        <h2 className="m-panel-title">Appearance &amp; alerts</h2>
+      <section className="m-panel" data-category="notifications">
+        <h2 className="m-panel-title">Notifications</h2>
         {switchRow(
-          "Notifications",
-          "Tell me when downloads finish or fail.",
+          "Download alerts",
+          "Tell me when downloads finish or fail — system notification plus the bell panel in Getrix.",
           notifications,
           () => void setNotifications(!notifications)
             .catch((e: unknown) => toast.error(errText(e))),
         )}
+        <p className="m-note">App and media-tool updates are checked automatically and appear under the bell at the top of Home.</p>
+      </section>
+
+      <section className="m-panel" data-category="appearance">
+        <h2 className="m-panel-title">Appearance</h2>
         <p className="m-setting-label">Theme</p>
         <div className="m-chip-row" role="radiogroup" aria-label="Theme">
           {(["system", "dark", "light"] as ThemePref[]).map((t) => (
@@ -3562,6 +3719,8 @@ export default function MobileApp() {
   const [addInitial, setAddInitial] = useState("");
   const [addFile, setAddFile] = useState<File | null>(null);
   const [addSource, setAddSource] = useState<AddSource>("manual");
+  const [platformsOpen, setPlatformsOpen] = useState(false);
+  const [platformGuidance, setPlatformGuidance] = useState<Platform | null>(null);
   const [quick, setQuick] = useState<QuickSettings | null>(null);
   useEffect(() => {
     document.documentElement.classList.add("getrix-mobile");
@@ -3627,7 +3786,15 @@ export default function MobileApp() {
     if (addDialog?.initialUrl) { setAddInitial(addDialog.initialUrl); setAddFile(null); setAddSource("share"); setAddOpen(true); }
   }, [addDialog]);
 
-  const openAdd = useCallback((initial = "", source: AddSource = "manual") => { setAddInitial(initial); setAddFile(null); setAddSource(source); setAddOpen(true); }, []);
+  const openAdd = useCallback((initial = "", source: AddSource = "manual") => { setPlatformGuidance(null); setAddInitial(initial); setAddFile(null); setAddSource(source); setAddOpen(true); }, []);
+  const pickPlatform = useCallback((platform: Platform) => {
+    setPlatformGuidance(platform);
+    setPlatformsOpen(false);
+    setAddOpen((wasOpen) => {
+      if (!wasOpen) { setAddInitial(""); setAddFile(null); setAddSource("manual"); }
+      return true;
+    });
+  }, []);
 
   // Clipboard suggestion on returning to the app. Only when the user left
   // clipboard watching on (null = unknown, so don't read), only a fresh
@@ -3676,13 +3843,14 @@ export default function MobileApp() {
   // entry per open layer (onboarding > confirm > add/detail). Closing via
   // UI consumes its entry silently; Back (popstate) closes topmost-first.
   const layerDepth = (onboardingOpen ? 1 : 0) + (confirm ? 1 : 0)
-    + (addOpen ? 1 : 0) + (detailId ? 1 : 0);
+    + (platformsOpen ? 1 : 0) + (addOpen ? 1 : 0) + (detailId ? 1 : 0);
   const depthRef = useRef(0);
   const suppressPopRef = useRef(0);
   const closeTopRef = useRef<() => void>(() => undefined);
   closeTopRef.current = () => {
     if (onboardingOpen) { if (isTauriRuntime()) finishOnboarding(); else setOnboardingOpen(false); }
     else if (confirm) askConfirm(null);
+    else if (platformsOpen) setPlatformsOpen(false);
     else if (addOpen) { setAddOpen(false); closeAdd(); }
     else if (detailId) setDetailId(null);
   };
@@ -3783,7 +3951,7 @@ export default function MobileApp() {
             onAdd={(initial = "", source = "manual") => openAdd(initial, source)}
             showThumbs={quick?.showThumbnail !== false} />
         )}
-        {tab === "settings" && <SettingsTab quick={quick} onQuick={setQuick} />}
+        {tab === "settings" && <SettingsTab quick={quick} onQuick={setQuick} onOpenPlatforms={() => setPlatformsOpen(true)} />}
       </main>
 
       <nav className="m-nav" aria-label="Main">
@@ -3811,7 +3979,12 @@ export default function MobileApp() {
       {addOpen && (
         <AddSheet initialUrl={addInitial} initialFile={addFile}
           quick={quick ?? QUICK_DEFAULTS} source={addSource}
-          onClose={() => { setAddOpen(false); closeAdd(); }} />
+          guidance={platformGuidance}
+          onOpenPlatforms={() => setPlatformsOpen(true)}
+          onClose={() => { setAddOpen(false); setPlatformGuidance(null); closeAdd(); }} />
+      )}
+      {platformsOpen && (
+        <PlatformsSheet onClose={() => setPlatformsOpen(false)} onPick={pickPlatform} />
       )}
       {detailId && <DetailSheet id={detailId} onClose={() => setDetailId(null)} />}
       {confirm && (

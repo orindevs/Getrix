@@ -192,13 +192,33 @@ fn host_matches(host: &str, domains: &[&str]) -> bool {
 /// file downloads and torrents do not pass through here and are
 /// unaffected. Full flavor ignores this list.
 pub const PLAY_SAFE_ALLOWED_HOSTS: &[&str] = &[
+    // Social / creator platforms (original Play list).
     "facebook.com", "fb.watch", "fb.com",
-    "instagram.com", "threads.net",
+    "instagram.com", "threads.net", "threads.com",
     "tiktok.com", "vm.tiktok.com",
     "x.com", "twitter.com", "t.co",
     "reddit.com", "redd.it",
-    "pinterest.com", "pin.it",
+    "pinterest.com", "pinterest.co.uk", "pinterest.ca", "pinterest.de",
+    "pinterest.fr", "pinterest.es", "pinterest.it", "pinterest.com.au",
+    "pin.it",
     "vimeo.com",
+    // Social / user-uploaded / open-content additions.
+    "tumblr.com",
+    "imgur.com",
+    "flickr.com", "flic.kr",
+    "streamable.com",
+    "archive.org",
+    "wikimedia.org", // incl. commons.wikimedia.org / upload.wikimedia.org
+    // PeerTube is federated: only named public instances are allowed,
+    // never an open pattern — an unlisted instance stays blocked.
+    "peertube.social", "tilvids.com", "diode.zone", "makertube.net",
+    "spectra.video", "tube.tchncs.de", "video.blender.org",
+    "peertube.wtf", "video.hardlimit.com",
+    // More social / creator platforms.
+    "rumble.com",
+    "odysee.com", "lbry.tv",
+    "linkedin.com", "lnkd.in",
+    "snapchat.com",
 ];
 
 pub fn is_play_safe_allowed_host(host: &str) -> bool {
@@ -236,7 +256,7 @@ pub fn validate_media_url(url: &str) -> Result<(), MediaError> {
     #[cfg(feature = "play-safe")]
     if !is_play_safe_allowed_host(&host) {
         return Err(MediaError::InvalidSpec(
-            "this site is not supported in this build. Supported: Facebook, Instagram, TikTok, X, Reddit, Pinterest, Threads and Vimeo. Direct file links and torrents still work.".into(),
+            "this site is not supported in this build. See Supported platforms in the Add sheet for the full list. Direct file links and torrents still work.".into(),
         ));
     }
     validate_public_host(&host)
@@ -1175,12 +1195,32 @@ mod tests {
         assert!(result.is_err(), "play-safe must reject YouTube");
         #[cfg(not(feature = "play-safe"))]
         assert!(result.is_ok(), "full must accept YouTube: {result:?}");
-        // Allowlisted social media accepted in both flavors.
-        for u in ["https://vimeo.com/12345","https://www.tiktok.com/@a/video/1","https://www.facebook.com/watch?v=1","https://x.com/a/status/1"] {
+        // Allowlisted social media accepted in both flavors — one
+        // sample per supported platform, incl. every Play addition.
+        for u in [
+            "https://vimeo.com/12345", "https://www.tiktok.com/@a/video/1",
+            "https://www.facebook.com/watch?v=1", "https://x.com/a/status/1",
+            "https://www.instagram.com/reel/abc/", "https://www.threads.net/@a/post/1",
+            "https://www.threads.com/@a/post/1", "https://www.reddit.com/r/a/comments/1",
+            "https://www.pinterest.com/pin/1/", "https://www.pinterest.co.uk/pin/1/",
+            "https://a.tumblr.com/post/1", "https://imgur.com/gallery/abc",
+            "https://www.flickr.com/photos/a/1", "https://streamable.com/abc",
+            "https://archive.org/details/item", "https://commons.wikimedia.org/wiki/File:A.webm",
+            "https://peertube.social/w/abc", "https://tilvids.com/w/abc",
+            "https://rumble.com/vabc.html", "https://odysee.com/@a/video",
+            "https://www.linkedin.com/posts/a", "https://www.snapchat.com/add/a",
+        ] {
             assert!(validate_media_url(u).is_ok(), "{u}");
         }
         #[cfg(feature = "play-safe")]
-        for u in ["https://www.netflix.com/watch/1","https://open.spotify.com/track/1","https://www.twitch.tv/a","https://example.com/video","https://music.youtube.com/watch?v=1"] {
+        for u in [
+            "https://www.netflix.com/watch/1", "https://open.spotify.com/track/1",
+            "https://www.twitch.tv/a", "https://example.com/video",
+            "https://music.youtube.com/watch?v=1", "https://www.youtube.com/watch?v=1",
+            "https://www.dailymotion.com/video/x1", "https://soundcloud.com/a/b",
+            "https://www.disneyplus.com/video/1", "https://unknown-peertube.example/w/abc",
+            "https://facebook.com.evil.example/watch", "https://notimgur.com/gallery/abc",
+        ] {
             assert!(validate_media_url(u).is_err(), "play-safe must reject {u}");
         }
     }

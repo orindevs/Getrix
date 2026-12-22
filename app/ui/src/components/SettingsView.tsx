@@ -14,17 +14,17 @@ import { WhenDoneSetting } from "./WhenDoneSetting";
 import { ExperimentalOfflineExport } from "./ExperimentalOfflineExport";
 import { ExperimentalSiteCapture } from "./ExperimentalSiteCapture";
 import { ExperimentalFtp } from "./ExperimentalFtp";
-import { BrowserIcon, ChevronDownIcon, CopyIcon, SearchIcon } from "./icons";
+import { BellIcon, BrowserIcon, CheckCircleIcon, ChevronDownIcon, CopyIcon, DownloadIcon, GlobeIcon, MagnetIcon, SearchIcon, SlidersIcon } from "./icons";
 
 const SECTIONS = [
-  { id: "general", label: "General" },
-  { id: "downloads", label: "Downloads" },
-  { id: "torrents", label: "Torrents" },
-  { id: "appearance", label: "Appearance" },
-  { id: "notifications", label: "Notifications" },
-  { id: "browsers", label: "Browsers" },
-  { id: "advanced", label: "Advanced" },
-  { id: "about", label: "About" },
+  { id: "general", label: "General", Icon: SlidersIcon },
+  { id: "downloads", label: "Downloads", Icon: DownloadIcon },
+  { id: "torrents", label: "Torrents", Icon: MagnetIcon },
+  { id: "appearance", label: "Appearance", Icon: SlidersIcon },
+  { id: "notifications", label: "Notifications", Icon: BellIcon },
+  { id: "browsers", label: "Browsers", Icon: GlobeIcon },
+  { id: "advanced", label: "Advanced", Icon: SlidersIcon },
+  { id: "about", label: "About", Icon: CheckCircleIcon },
 ] as const;
 
 type SectionId = (typeof SECTIONS)[number]["id"];
@@ -312,7 +312,7 @@ export function SettingsView() {
             aria-current={section === sec.id ? "page" : undefined}
             onClick={() => { setView("settings", sec.id); setShowResults(false); }}
           >
-            {section === sec.id ? <span className="side-square" aria-hidden="true" /> : null}
+            <sec.Icon width={16} height={16} aria-hidden="true" />
             <span className="side-label">{sec.label}</span>
             {needle ? <span className="side-count" aria-label={`${countFor(sec.id)} matching settings`}>{countFor(sec.id)}</span> : null}
           </button>

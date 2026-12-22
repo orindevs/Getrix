@@ -72,3 +72,36 @@ export function detectMobileLayout(): boolean {
   if (isTauriRuntime() && width > 0 && width <= 640) return true;
   return false;
 }
+
+/** Supported media platforms shown in-app. This mirrors the Rust
+ *  PLAY_SAFE_ALLOWED_HOSTS gate (crates/dm-media/src/probe.rs) — the
+ *  backend is the enforcement point; this list is display/guidance.
+ *  Full builds additionally support the full yt-dlp site list. */
+export type Platform = {
+  name: string;
+  domain: string;
+  category: "Social" | "Video" | "Photos & GIFs" | "Open & archive";
+  blurb: string;
+};
+
+export const SUPPORTED_PLATFORMS: Platform[] = [
+  { name: "Facebook", domain: "facebook.com", category: "Social", blurb: "Videos and reels" },
+  { name: "Instagram", domain: "instagram.com", category: "Social", blurb: "Reels and posts" },
+  { name: "Threads", domain: "threads.net", category: "Social", blurb: "Posts with video" },
+  { name: "TikTok", domain: "tiktok.com", category: "Social", blurb: "Short videos" },
+  { name: "X (Twitter)", domain: "x.com", category: "Social", blurb: "Posts with video" },
+  { name: "Reddit", domain: "reddit.com", category: "Social", blurb: "Post videos and GIFs" },
+  { name: "Pinterest", domain: "pinterest.com", category: "Photos & GIFs", blurb: "Pins and idea videos" },
+  { name: "LinkedIn", domain: "linkedin.com", category: "Social", blurb: "Public post videos" },
+  { name: "Snapchat", domain: "snapchat.com", category: "Social", blurb: "Public stories and Spotlight" },
+  { name: "Tumblr", domain: "tumblr.com", category: "Social", blurb: "Blog videos and GIFs" },
+  { name: "Vimeo", domain: "vimeo.com", category: "Video", blurb: "Creator videos" },
+  { name: "Rumble", domain: "rumble.com", category: "Video", blurb: "Creator videos" },
+  { name: "Odysee", domain: "odysee.com", category: "Video", blurb: "Creator videos" },
+  { name: "Streamable", domain: "streamable.com", category: "Video", blurb: "Shared clips" },
+  { name: "PeerTube", domain: "peertube.social", category: "Video", blurb: "Public instances incl. Tilvids, Diode Zone, MakerTube" },
+  { name: "Imgur", domain: "imgur.com", category: "Photos & GIFs", blurb: "Images and GIFs" },
+  { name: "Flickr", domain: "flickr.com", category: "Photos & GIFs", blurb: "Photos and videos" },
+  { name: "Archive.org", domain: "archive.org", category: "Open & archive", blurb: "Public archive media" },
+  { name: "Wikimedia Commons", domain: "commons.wikimedia.org", category: "Open & archive", blurb: "Free-licensed media" },
+];

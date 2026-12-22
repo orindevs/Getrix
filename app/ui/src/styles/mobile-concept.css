@@ -356,3 +356,41 @@ html[data-theme="light"] .m-notif-panel { background: var(--color-paper-2); }
    shimmer ::after kept an infinite transform layer alive. */
 .m-app *::before, .m-app *::after { animation: none !important; transition: none !important; }
 .m-skel::after { display: none; }
+
+/* Supported platforms sheet: solid rows (overlap-safe), ember icons. */
+.m-platform-list { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+.m-platform-row {
+  display: flex; align-items: center; gap: 12px; width: 100%;
+  padding: 12px 14px; text-align: left; cursor: pointer;
+  background: var(--m-raised); color: var(--m-text);
+  border: 1px solid var(--m-line); border-radius: 16px;
+  font: inherit;
+}
+.m-platform-row:active { border-color: var(--m-amber); }
+.m-platform-icon {
+  flex: none; width: 42px; height: 42px; border-radius: 12px;
+  display: grid; place-items: center; color: var(--m-amber);
+  background: var(--m-surface); border: 1px solid var(--m-line);
+}
+.m-platform-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.m-platform-name { font-size: 16px; font-weight: 650; color: var(--m-text); }
+.m-platform-sub { font-size: 13px; color: var(--m-muted); overflow-wrap: anywhere; }
+.m-platform-row > svg { flex: none; color: var(--m-muted); }
+.m-platform-rights { margin-top: 14px; }
+html[data-theme="light"] .m-platform-row { background: var(--color-paper-2); }
+html[data-theme="light"] .m-platform-icon { background: var(--color-paper); }
+
+/* Header scrolls away naturally (Qasim: sticky bar looked weird).
+   Bell lives in the header brand row, reachable at the top. */
+.m-header { position: static !important; top: auto; z-index: auto; }
+
+/* Settings list redesign: menu rows + sub-screen back bar. Panels
+   show only inside their sub-screen, never on the menu. */
+.m-settings-show-all > .m-panel { display: none; }
+.m-settings-show-torrents > .m-panel:not([data-category="torrents"]),
+.m-settings-show-notifications > .m-panel:not([data-category="notifications"]) { display: none; }
+.m-settings-menu { display: flex; flex-direction: column; gap: 4px; }
+.m-settings-back {
+  display: flex; align-items: center; gap: 12px; margin-bottom: 12px;
+}
+.m-settings-screen-title { font-size: 22px; font-weight: 650; color: var(--m-text); margin: 0; }
