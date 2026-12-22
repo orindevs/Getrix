@@ -1074,7 +1074,7 @@ mod tests {
         // download (Play policy / offline), unlike desktop Deno.
         let opts = ProbeOptions {
             js_runtime: Some(JsRuntime::QuickJs(PathBuf::from(
-                "/data/app/com.getrix.app/lib/arm64/libqjs.so",
+                "/data/app/com.getrix.orin/lib/arm64/libqjs.so",
             ))),
             ..ProbeOptions::default()
         };
@@ -1082,7 +1082,7 @@ mod tests {
         assert!(args.windows(2).any(|w| w
             == [
                 "--js-runtimes",
-                "quickjs:/data/app/com.getrix.app/lib/arm64/libqjs.so"
+                "quickjs:/data/app/com.getrix.orin/lib/arm64/libqjs.so"
             ]));
         assert!(!args.iter().any(|a| a == "--remote-components"));
         assert!(!JsRuntime::QuickJs(PathBuf::from("/x")).needs_remote_ejs());

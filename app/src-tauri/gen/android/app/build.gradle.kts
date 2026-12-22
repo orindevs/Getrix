@@ -17,10 +17,10 @@ val tauriProperties = Properties().apply {
 
 android {
     compileSdk = 36 // oxide toolchain platform; deps (material 1.13) require 36
-    namespace = "com.getrix.app"
+    namespace = "com.getrix.orin"
     defaultConfig {
         manifestPlaceholders["usesCleartextTraffic"] = "false"
-        applicationId = "com.getrix.app"
+        applicationId = "com.getrix.orin"
         minSdk = 24
         targetSdk = 36
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
@@ -38,13 +38,13 @@ android {
     productFlavors {
         create("full") {
             dimension = "distribution"
+            applicationIdSuffix = ".full"
             buildConfigField("boolean", "YOUTUBE_ENABLED", "true")
             buildConfigField("boolean", "YTDLP_SELF_UPDATE", "true")
             buildConfigField("String", "FLAVOR_NAME", "\"full\"")
         }
         create("play") {
             dimension = "distribution"
-            applicationIdSuffix = ".play"
             buildConfigField("boolean", "YOUTUBE_ENABLED", "false")
             buildConfigField("boolean", "YTDLP_SELF_UPDATE", "false")
             buildConfigField("String", "FLAVOR_NAME", "\"play\"")

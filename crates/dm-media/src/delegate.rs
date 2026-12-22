@@ -1925,7 +1925,7 @@ mod tests {
         s.embed_subtitles = true;
         s.subtitle_format = Some("srt".into());
         s.ffmpeg_location = Some(PathBuf::from(
-            "/data/app/com.getrix.app/lib/arm64/libffmpeg.so",
+            "/data/app/com.getrix.orin/lib/arm64/libffmpeg.so",
         ));
         assert!(s.warnings_for(false).is_empty());
         let args = s.args_for(false, false, true);
@@ -1937,7 +1937,7 @@ mod tests {
             ["--convert-subs", "srt"],
             [
                 "--ffmpeg-location",
-                "/data/app/com.getrix.app/lib/arm64/libffmpeg.so",
+                "/data/app/com.getrix.orin/lib/arm64/libffmpeg.so",
             ],
         ] {
             assert!(args.windows(2).any(|w| w == pair), "{pair:?} in {joined}");
@@ -1956,13 +1956,13 @@ mod tests {
             PathBuf::from("/tmp/out"),
         );
         s.js_runtime = Some(JsRuntime::QuickJs(PathBuf::from(
-            "/data/app/com.getrix.app/lib/arm64/libqjs.so",
+            "/data/app/com.getrix.orin/lib/arm64/libqjs.so",
         )));
         let args = s.args_for(false, true, true);
         assert!(args.windows(2).any(|w| w
             == [
                 "--js-runtimes",
-                "quickjs:/data/app/com.getrix.app/lib/arm64/libqjs.so"
+                "quickjs:/data/app/com.getrix.orin/lib/arm64/libqjs.so"
             ]));
         assert!(!args.iter().any(|a| a == "--remote-components"));
         // Player-client list still always present on Android shape.

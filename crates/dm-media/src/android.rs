@@ -46,9 +46,7 @@ pub fn run_ytdlp(
     std::thread::Builder::new()
         .name("getrix-ytdlp-chaquopy".into())
         .spawn(move || {
-            let _guard = ytdlp_run_lock()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let _guard = ytdlp_run_lock().lock().unwrap_or_else(|e| e.into_inner());
             if abandoned_thread.load(Ordering::SeqCst) {
                 return;
             }
@@ -75,13 +73,11 @@ fn run_ytdlp_blocking(args: &[String], log_file: &str) -> Result<(i32, String), 
     let mut env = vm
         .attach_current_thread()
         .map_err(|e| MediaError::Spawn(format!("JNI attach: {e}")))?;
-    let class = load_app_class(&mut env, "com.getrix.app.YtDlpBridge")?;
+    let class = load_app_class(&mut env, "com.getrix.orin.YtDlpBridge")?;
     let string_class = env
         .find_class("java/lang/String")
         .map_err(|e| jni_err(&mut env, e))?;
-    let empty = env
-        .new_string("")
-        .map_err(|e| jni_err(&mut env, e))?;
+    let empty = env.new_string("").map_err(|e| jni_err(&mut env, e))?;
     let array = env
         .new_object_array(args.len() as i32, &string_class, &empty)
         .map_err(|e| jni_err(&mut env, e))?;
@@ -90,9 +86,7 @@ fn run_ytdlp_blocking(args: &[String], log_file: &str) -> Result<(i32, String), 
         env.set_object_array_element(&array, i as i32, &s)
             .map_err(|e| jni_err(&mut env, e))?;
     }
-    let log = env
-        .new_string(log_file)
-        .map_err(|e| jni_err(&mut env, e))?;
+    let log = env.new_string(log_file).map_err(|e| jni_err(&mut env, e))?;
     let result = env
         .call_static_method(
             &class,
@@ -120,7 +114,6 @@ fn run_ytdlp_blocking(args: &[String], log_file: &str) -> Result<(i32, String), 
             .to_owned(),
     ))
 }
-
 
 /// Load an app class via the Activity context's classloader.
 /// FindClass on a native-attached thread uses the system loader
@@ -176,7 +169,12 @@ fn jni_err(env: &mut jni::JNIEnv, e: jni::errors::Error) -> MediaError {
 pub fn native_lib_dir() -> Option<PathBuf> {
     with_env(|env, ctx| {
         let info = env
-            .call_method(ctx, "getApplicationInfo", "()Landroid/content/pm/ApplicationInfo;", &[])
+            .call_method(
+                ctx,
+                "getApplicationInfo",
+                "()Landroid/content/pm/ApplicationInfo;",
+                &[],
+            )
             .ok()?
             .l()
             .ok()?;
@@ -186,7 +184,9 @@ pub fn native_lib_dir() -> Option<PathBuf> {
             .l()
             .ok()?;
         let jstr: jni::objects::JString = dir.into();
-        env.get_string(&jstr).ok().map(|s| PathBuf::from(String::from(s)))
+        env.get_string(&jstr)
+            .ok()
+            .map(|s| PathBuf::from(String::from(s)))
     })
 }
 
@@ -227,7 +227,7 @@ pub fn drain_incoming_links() -> Vec<String> {
     let Ok(mut env) = vm.attach_current_thread() else {
         return Vec::new();
     };
-    let Ok(class) = load_app_class(&mut env, "com.getrix.app.GetrixBridge") else {
+    let Ok(class) = load_app_class(&mut env, "com.getrix.orin.GetrixBridge") else {
         return Vec::new();
     };
     let Ok(result) = env.call_static_method(&class, "drainLinksJson", "()Ljava/lang/String;", &[])
@@ -235,7 +235,9 @@ pub fn drain_incoming_links() -> Vec<String> {
         let _ = env.exception_clear();
         return Vec::new();
     };
-    let Ok(obj) = result.l() else { return Vec::new() };
+    let Ok(obj) = result.l() else {
+        return Vec::new();
+    };
     let jstr: jni::objects::JString = obj.into();
     let Ok(text) = env.get_string(&jstr) else {
         return Vec::new();
@@ -263,7 +265,7 @@ fn jstr<'a>(env: &mut jni::JNIEnv<'a>, s: &str) -> Option<JObject<'a>> {
 /// Start/update the foreground-service progress notification.
 pub fn fgs_update(title: &str, percent: i32, paused: bool, detail: &str) {
     with_env(|env, ctx| {
-        let class = load_app_class(env, "com.getrix.app.AndroidSystem").ok()?;
+        let class = load_app_class(env, "com.getrix.orin.AndroidSystem").ok()?;
         let (t, d) = (jstr(env, title)?, jstr(env, detail)?);
         env.call_static_method(
             &class,
@@ -284,7 +286,7 @@ pub fn fgs_update(title: &str, percent: i32, paused: bool, detail: &str) {
 
 pub fn fgs_stop() {
     with_env(|env, ctx| {
-        let class = load_app_class(env, "com.getrix.app.AndroidSystem").ok()?;
+        let class = load_app_class(env, "com.getrix.orin.AndroidSystem").ok()?;
         env.call_static_method(
             &class,
             "stopDownloadService",
@@ -298,7 +300,7 @@ pub fn fgs_stop() {
 
 pub fn notify_complete(title: &str, path: &str) {
     with_env(|env, ctx| {
-        let class = load_app_class(env, "com.getrix.app.AndroidSystem").ok()?;
+        let class = load_app_class(env, "com.getrix.orin.AndroidSystem").ok()?;
         let (t, p) = (jstr(env, title)?, jstr(env, path)?);
         env.call_static_method(
             &class,
@@ -313,7 +315,7 @@ pub fn notify_complete(title: &str, path: &str) {
 
 pub fn notify_failed(title: &str, download_id: &str) {
     with_env(|env, ctx| {
-        let class = load_app_class(env, "com.getrix.app.AndroidSystem").ok()?;
+        let class = load_app_class(env, "com.getrix.orin.AndroidSystem").ok()?;
         let (t, id) = (jstr(env, title)?, jstr(env, download_id)?);
         env.call_static_method(
             &class,
@@ -329,7 +331,7 @@ pub fn notify_failed(title: &str, download_id: &str) {
 /// Drain queued notification actions: Vec<(action, download_id)>.
 pub fn drain_actions() -> Vec<(String, String)> {
     let text = with_env(|env, _ctx| {
-        let class = load_app_class(env, "com.getrix.app.GetrixBridge").ok()?;
+        let class = load_app_class(env, "com.getrix.orin.GetrixBridge").ok()?;
         let result = env
             .call_static_method(&class, "drainActionsJson", "()Ljava/lang/String;", &[])
             .ok()?;
@@ -345,7 +347,10 @@ pub fn drain_actions() -> Vec<(String, String)> {
         .filter_map(|o| {
             Some((
                 o.get("action")?.as_str()?.to_owned(),
-                o.get("id").and_then(|i| i.as_str()).unwrap_or("").to_owned(),
+                o.get("id")
+                    .and_then(|i| i.as_str())
+                    .unwrap_or("")
+                    .to_owned(),
             ))
         })
         .collect()
@@ -354,7 +359,7 @@ pub fn drain_actions() -> Vec<(String, String)> {
 /// {metered, wifi, connected, batteryOptimized, notifications}
 pub fn system_status() -> serde_json::Value {
     let text = with_env(|env, ctx| {
-        let class = load_app_class(env, "com.getrix.app.AndroidSystem").ok()?;
+        let class = load_app_class(env, "com.getrix.orin.AndroidSystem").ok()?;
         let result = env
             .call_static_method(
                 &class,
@@ -373,7 +378,7 @@ pub fn system_status() -> serde_json::Value {
 
 pub fn open_battery_settings() {
     with_env(|env, ctx| {
-        let class = load_app_class(env, "com.getrix.app.AndroidSystem").ok()?;
+        let class = load_app_class(env, "com.getrix.orin.AndroidSystem").ok()?;
         env.call_static_method(
             &class,
             "openBatterySettings",
@@ -417,7 +422,7 @@ fn call_string_method(class: &str, method: &str, args: &[&str]) -> String {
 /// {available, mode:"saf"|"mediastore", name, uri, writable,
 ///  defaultLabel:"Downloads/Getrix", lastError}
 pub fn storage_status() -> serde_json::Value {
-    let text = call_string_method("com.getrix.app.StorageFolder", "statusJson", &[]);
+    let text = call_string_method("com.getrix.orin.StorageFolder", "statusJson", &[]);
     serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({"available": false}))
 }
 
@@ -427,7 +432,7 @@ pub fn storage_status() -> serde_json::Value {
 /// activity is alive to host the picker.
 pub fn pick_storage_folder() -> bool {
     with_env(|env, ctx| {
-        let class = load_app_class(env, "com.getrix.app.StorageFolder").ok()?;
+        let class = load_app_class(env, "com.getrix.orin.StorageFolder").ok()?;
         let result = env
             .call_static_method(
                 &class,
@@ -444,7 +449,7 @@ pub fn pick_storage_folder() -> bool {
 /// Forget the picked SAF folder (releases the persisted permission);
 /// completed downloads go back to MediaStore Downloads/Getrix.
 pub fn clear_storage_folder() -> serde_json::Value {
-    let text = call_string_method("com.getrix.app.StorageFolder", "clearFolder", &[]);
+    let text = call_string_method("com.getrix.orin.StorageFolder", "clearFolder", &[]);
     serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({"available": false}))
 }
 
@@ -454,7 +459,7 @@ pub fn clear_storage_folder() -> serde_json::Value {
 ///  lastCheckAt, lastError}. Play flavor reports pinned=true and the
 /// Kotlin side never touches the network there.
 pub fn ytdlp_update_status() -> serde_json::Value {
-    let text = call_string_method("com.getrix.app.YtDlpBridge", "updateStatusJson", &[]);
+    let text = call_string_method("com.getrix.orin.YtDlpBridge", "updateStatusJson", &[]);
     serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({"available": false}))
 }
 
@@ -462,14 +467,14 @@ pub fn ytdlp_update_status() -> serde_json::Value {
 /// previous copy kept for rollback). Blocking network + smoke test —
 /// call off the UI/snapshot thread. Returns the status JSON.
 pub fn ytdlp_update_now() -> serde_json::Value {
-    let text = call_string_method("com.getrix.app.YtDlpBridge", "updateNowJson", &[]);
+    let text = call_string_method("com.getrix.orin.YtDlpBridge", "updateNowJson", &[]);
     serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({"available": false}))
 }
 
 /// Roll yt-dlp back to the previous (or bundled pinned) copy.
 /// Returns the status JSON.
 pub fn ytdlp_rollback() -> serde_json::Value {
-    let text = call_string_method("com.getrix.app.YtDlpBridge", "rollbackJson", &[]);
+    let text = call_string_method("com.getrix.orin.YtDlpBridge", "rollbackJson", &[]);
     serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({"available": false}))
 }
 
@@ -477,7 +482,7 @@ pub fn ytdlp_rollback() -> serde_json::Value {
 /// ignored when pinned). Returns the status JSON.
 pub fn ytdlp_set_auto_update(enabled: bool) -> serde_json::Value {
     let text = call_string_method(
-        "com.getrix.app.YtDlpBridge",
+        "com.getrix.orin.YtDlpBridge",
         "setAutoUpdateJson",
         &[if enabled { "1" } else { "0" }],
     );
@@ -486,22 +491,23 @@ pub fn ytdlp_set_auto_update(enabled: bool) -> serde_json::Value {
 
 /// GitHub release update status (AppUpdater.kt).
 pub fn app_update_status() -> serde_json::Value {
-    let text = call_string_method("com.getrix.app.AppUpdater", "statusJsonBridge", &[]);
+    let text = call_string_method("com.getrix.orin.AppUpdater", "statusJsonBridge", &[]);
     serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({"available": false}))
 }
 /// Blocking GitHub release check; notifies once per new version.
 pub fn app_update_check() -> serde_json::Value {
-    let text = call_string_method("com.getrix.app.AppUpdater", "checkNowJson", &[]);
+    let text = call_string_method("com.getrix.orin.AppUpdater", "checkNowJson", &[]);
     serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({"available": false}))
 }
 /// Full flavor: download latest APK asset + open system installer.
 pub fn app_update_download() -> serde_json::Value {
-    let text = call_string_method("com.getrix.app.AppUpdater", "downloadJson", &[]);
+    let text = call_string_method("com.getrix.orin.AppUpdater", "downloadJson", &[]);
     serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({"available": false}))
 }
 pub fn app_update_set_auto(enabled: bool) -> serde_json::Value {
     let text = call_string_method(
-        "com.getrix.app.AppUpdater", "setAutoJson",
+        "com.getrix.orin.AppUpdater",
+        "setAutoJson",
         &[if enabled { "1" } else { "0" }],
     );
     serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({"available": false}))
@@ -516,7 +522,7 @@ pub fn publish_completed(
     relative_dir: &str,
 ) -> (bool, Option<String>, Option<String>, Option<String>) {
     let text = call_string_method(
-        "com.getrix.app.PublishDownload",
+        "com.getrix.orin.PublishDownload",
         "publishJson",
         &[path, relative_dir],
     );
@@ -528,7 +534,7 @@ pub fn publish_completed(
 /// Returns false when the JNI call could not be made.
 pub fn login_open(url: &str, cookies_path: &str) -> bool {
     with_env(|env, ctx| {
-        let class = load_app_class(env, "com.getrix.app.LoginCookies").ok()?;
+        let class = load_app_class(env, "com.getrix.orin.LoginCookies").ok()?;
         let (u, path) = (jstr(env, url)?, jstr(env, cookies_path)?);
         env.call_static_method(
             &class,
@@ -550,7 +556,7 @@ pub fn login_open(url: &str, cookies_path: &str) -> bool {
 /// cookies file itself is deleted by the Rust caller).
 pub fn login_clear_webview() {
     with_env(|env, ctx| {
-        let class = load_app_class(env, "com.getrix.app.LoginCookies").ok()?;
+        let class = load_app_class(env, "com.getrix.orin.LoginCookies").ok()?;
         env.call_static_method(
             &class,
             "clearLogin",
