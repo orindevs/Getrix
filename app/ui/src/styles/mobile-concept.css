@@ -457,3 +457,197 @@ html.getrix-scroll-locked, html.getrix-scroll-locked body {
    and give the back+title bar top breathing room. */
 .m-app-subscreen .m-main { padding-top: 14px; padding-bottom: 28px; }
 .m-app-subscreen .m-settings-back { margin-bottom: 16px; }
+
+/* ── Polish round (2026-12-22, Qasim): touch behaviour + amber glass
+   + professional consistency. Constraints from the overlap saga:
+   CPU rendering, NO backdrop-filter, near-solid surfaces. Glass is
+   faked with a single subtle amber-tinted gradient + fine amber
+   border + inset top highlight + soft shadow. Press feedback
+   re-enables transitions ONLY on interactive elements (transform /
+   opacity / colours), never layout; the global kill-switch above
+   still covers everything else. */
+.m-app {
+  --m-glass-bg: linear-gradient(165deg,
+    color-mix(in oklab, var(--m-amber) 8%, var(--m-surface)) 0%,
+    color-mix(in oklab, var(--m-amber) 3%, var(--m-surface)) 42%,
+    var(--m-surface) 100%);
+  --m-glass-bg-strong: linear-gradient(165deg,
+    color-mix(in oklab, var(--m-amber) 11%, var(--m-raised)) 0%,
+    color-mix(in oklab, var(--m-amber) 4%, var(--m-raised)) 45%,
+    var(--m-raised) 100%);
+  --m-glass-border: color-mix(in oklab, var(--m-amber) 20%, var(--m-line));
+  --m-glass-shadow: inset 0 1px 0 color-mix(in oklab, #fff 7%, transparent),
+    0 6px 18px rgba(0, 0, 0, 0.18);
+  --m-press-tint: color-mix(in oklab, var(--m-amber) 16%, var(--m-raised));
+  -webkit-tap-highlight-color: transparent;
+}
+html[data-theme="light"] .m-app {
+  --m-glass-bg: linear-gradient(165deg,
+    color-mix(in oklab, var(--color-accent) 9%, var(--color-paper)) 0%,
+    color-mix(in oklab, var(--color-accent) 4%, var(--color-paper-2)) 45%,
+    var(--color-paper-2) 100%);
+  --m-glass-bg-strong: linear-gradient(165deg,
+    color-mix(in oklab, var(--color-accent) 12%, var(--color-paper)) 0%,
+    color-mix(in oklab, var(--color-accent) 5%, var(--color-paper-2)) 45%,
+    var(--color-paper-2) 100%);
+  --m-glass-border: color-mix(in oklab, var(--color-accent) 26%, var(--color-rule-2));
+  --m-glass-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.65),
+    0 6px 18px rgba(120, 72, 10, 0.10);
+  --m-press-tint: color-mix(in oklab, var(--color-accent) 18%, var(--color-paper-2));
+}
+
+/* Amber glass surfaces: Settings root rows + sub-screen panels,
+   stats, Quick Add, download cards, nav, sheets, search, banners. */
+.m-app .m-panel, .m-app .m-platform-row, .m-app .m-stat-card,
+.m-app .m-quick-add, .m-app .m-card, .m-app .m-banner,
+.m-app .m-onboard-card, .m-app .notif-item, .m-app .m-format-row,
+.m-app .m-file-row, .m-app .m-device-row, .m-app .m-save-row,
+.m-app .m-org-shortcut, .m-app .m-search-row, .m-app .m-input-row {
+  background: var(--m-glass-bg);
+  border: 1px solid var(--m-glass-border);
+  box-shadow: var(--m-glass-shadow) !important;
+}
+.m-app .m-nav, .m-app .m-sheet, .m-app .m-notif-panel {
+  background: var(--m-glass-bg-strong);
+  border: 1px solid var(--m-glass-border);
+  box-shadow: inset 0 1px 0 color-mix(in oklab, #fff 8%, transparent),
+    0 14px 36px rgba(0, 0, 0, 0.30) !important;
+}
+.m-app .m-platform-icon, .m-app .m-stat-icon, .m-app .m-quick-add-icon,
+.m-app .m-bell, .m-app .m-filter-btn, .m-app .m-card-toggle {
+  background: var(--m-glass-bg-strong);
+  border: 1px solid var(--m-glass-border);
+  box-shadow: inset 0 1px 0 color-mix(in oklab, #fff 8%, transparent) !important;
+}
+.m-app .m-chip {
+  background: var(--m-glass-bg);
+  border: 1px solid var(--m-glass-border);
+}
+.m-app .m-chip-on {
+  background: linear-gradient(165deg,
+    color-mix(in oklab, #fff 14%, var(--m-amber)), var(--m-amber));
+  border-color: color-mix(in oklab, var(--m-amber) 70%, transparent);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35),
+    0 4px 12px color-mix(in oklab, var(--m-amber) 35%, transparent) !important;
+}
+.m-app .m-btn-primary, .m-app .m-fab {
+  background: linear-gradient(165deg,
+    color-mix(in oklab, #fff 16%, var(--m-amber)), var(--m-amber) 62%,
+    color-mix(in oklab, #000 8%, var(--m-amber)));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.40),
+    0 8px 20px color-mix(in oklab, var(--m-amber) 38%, transparent) !important;
+}
+.m-app .m-btn:not(.m-btn-primary):not(.m-btn-danger) {
+  background: var(--m-glass-bg-strong);
+  border: 1px solid var(--m-glass-border);
+}
+.m-app .m-icon-btn {
+  border-radius: 12px;
+}
+
+/* Press feedback everywhere. Transform/opacity/colours only. */
+.m-app button, .m-app .m-card, .m-app .m-platform-row,
+.m-app .m-quick-add, .m-app .notif-item, .m-app .m-format-row,
+.m-app .m-save-row, .m-app .m-org-shortcut, .m-app .m-accent-swatch,
+.m-app .m-quality, .m-app .m-seg, .m-app .m-radio {
+  transition: transform 120ms var(--ease-out), opacity 120ms var(--ease-out),
+    background-color 140ms var(--ease-out), border-color 140ms var(--ease-out),
+    color 140ms var(--ease-out) !important;
+  touch-action: manipulation;
+}
+.m-app button:active:not(:disabled) { transform: scale(0.97); opacity: 0.92; }
+.m-app .m-nav-btn:active:not(:disabled),
+.m-app .m-fab:active:not(:disabled) { transform: scale(0.93); opacity: 1; }
+.m-app .m-icon-btn:active:not(:disabled),
+.m-app .m-bell:active:not(:disabled),
+.m-app .m-filter-btn:active:not(:disabled),
+.m-app .m-card-toggle:active:not(:disabled) {
+  transform: scale(0.92); background: var(--m-press-tint);
+  border-color: color-mix(in oklab, var(--m-amber) 45%, var(--m-line));
+}
+.m-app .m-card:active, .m-app .m-platform-row:active,
+.m-app .m-quick-add:active, .m-app .notif-item:active,
+.m-app .m-format-row:active, .m-app .m-save-row:active,
+.m-app .m-org-shortcut:active {
+  transform: scale(0.985);
+  border-color: color-mix(in oklab, var(--m-amber) 48%, var(--m-line));
+}
+.m-app .m-chip:active:not(:disabled) { transform: scale(0.95); }
+.m-app .m-btn:active:not(:disabled) {
+  border-color: color-mix(in oklab, var(--m-amber) 50%, var(--m-line));
+}
+.m-app .m-btn-primary:active:not(:disabled), .m-app .m-fab:active:not(:disabled) {
+  box-shadow: inset 0 1px 0 rgba(255,255,255,0.25),
+    0 3px 10px color-mix(in oklab, var(--m-amber) 32%, transparent) !important;
+}
+.m-app .m-see-all:active, .m-app .m-meta-action:active,
+.m-app .m-onboard-skip:active { opacity: 0.6; transform: none; }
+.m-app button:disabled { opacity: 0.48; transform: none !important; }
+.m-app button:focus-visible, .m-app .m-card:focus-visible,
+.m-app input:focus-visible, .m-app select:focus-visible,
+.m-app textarea:focus-visible {
+  outline: 2px solid var(--m-amber); outline-offset: 2px;
+}
+/* Switch knob + track glide; progress stays instant (raster safety). */
+.m-app .m-switch span {
+  transition: transform 180ms var(--ease-out), background-color 140ms var(--ease-out) !important;
+}
+.m-app .m-switch::before {
+  transition: background-color 160ms var(--ease-out), border-color 160ms var(--ease-out) !important;
+}
+.m-app .m-switch:active:not(:disabled) { transform: none; opacity: 1; }
+.m-app .m-switch:active:not(:disabled) span { transform: scale(1.12); }
+.m-app .m-switch-on:active:not(:disabled) span { transform: translateX(18px) scale(1.12); }
+/* Nav active pill + icon settle. */
+.m-app .m-nav-icon {
+  transition: background-color 160ms var(--ease-out), color 160ms var(--ease-out) !important;
+}
+.m-app .m-nav-on .m-nav-icon {
+  background: linear-gradient(165deg,
+    color-mix(in oklab, var(--m-amber) 26%, transparent),
+    color-mix(in oklab, var(--m-amber) 14%, transparent));
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--m-amber) 32%, transparent) !important;
+}
+
+/* Professional consistency: one radius/spacing rhythm. */
+.m-app .m-panel { border-radius: 20px; }
+.m-app .m-platform-row { border-radius: 18px; padding: 13px 14px; }
+.m-app .m-settings-menu .m-platform-list { gap: 9px; }
+.m-app .m-card, .m-app .m-stat-card, .m-app .m-quick-add { border-radius: 18px; }
+.m-app .m-sheet { border-radius: 26px 26px 0 0; }
+.m-app .m-panel-title { letter-spacing: -0.01em; }
+.m-app .m-setting-label { letter-spacing: 0.01em; }
+
+@media (prefers-reduced-motion: reduce) {
+  .m-app button, .m-app .m-card, .m-app .m-platform-row,
+  .m-app .m-quick-add, .m-app .m-switch span, .m-app .m-nav-icon {
+    transition: none !important;
+  }
+  .m-app button:active:not(:disabled), .m-app .m-card:active,
+  .m-app .m-platform-row:active, .m-app .m-quick-add:active {
+    transform: none;
+  }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .m-app .m-panel, .m-app .m-platform-row, .m-app .m-card,
+  .m-app .m-nav, .m-app .m-sheet, .m-app .m-notif-panel {
+    background: var(--m-surface);
+  }
+}
+@media (forced-colors: active) {
+  .m-app .m-panel, .m-app .m-platform-row, .m-app .m-card,
+  .m-app .m-nav, .m-app .m-sheet, .m-app .m-chip, .m-app .m-btn {
+    background: Canvas; border: 1px solid CanvasText; box-shadow: none !important;
+  }
+  .m-app .m-chip-on, .m-app .m-btn-primary, .m-app .m-fab {
+    background: Highlight; color: HighlightText; box-shadow: none !important;
+  }
+}
+/* Search field: single glass border (wrapper was double-framing). */
+.m-app .m-settings-menu .m-input-row {
+  background: transparent; border: 0; box-shadow: none !important; padding: 0;
+}
+.m-app .m-settings-menu .m-input-row input {
+  background: var(--m-glass-bg); border: 1px solid var(--m-glass-border);
+  border-radius: 16px; box-shadow: var(--m-glass-shadow) !important;
+}

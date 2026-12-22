@@ -3812,6 +3812,24 @@ export default function MobileApp() {
     document.documentElement.classList.add("getrix-mobile");
     return () => document.documentElement.classList.remove("getrix-mobile");
   }, []);
+  // Light haptic tick on touch press (buttons/tabs/rows), throttled so
+  // scrolling or rapid taps never buzz. Visual press feedback is CSS.
+  useEffect(() => {
+    let last = 0;
+    const onDown = (e: PointerEvent) => {
+      if (e.pointerType !== "touch") return;
+      const el = (e.target as HTMLElement | null)?.closest?.(
+        "button:not(:disabled), .m-card, .m-platform-row, .m-quick-add",
+      );
+      if (!el) return;
+      const now = performance.now();
+      if (now - last < 90) return;
+      last = now;
+      try { navigator.vibrate?.(6); } catch { /* no haptics: fine */ }
+    };
+    document.addEventListener("pointerdown", onDown, { passive: true });
+    return () => document.removeEventListener("pointerdown", onDown);
+  }, []);
   // Android connectivity poll: airplane mode / no-network may not fire
   // WebView online/offline events, so ask the system directly.
   useEffect(() => {
