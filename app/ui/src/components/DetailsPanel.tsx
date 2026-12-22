@@ -250,7 +250,12 @@ export function DetailsPanel({ download, onClose }: { download: ViewDownload; on
                 {download.checksum_expected ? <DlRow label="Expected checksum" value={download.checksum_expected} /> : null}
                 {download.checksum_actual ? <DlRow label="Actual checksum" value={download.checksum_actual} /> : null}
                 {download.state === "failed" && download.error ? (
-                  <DlRow label="Error" value={`${plainError(download.error).title} — ${plainError(download.error).detail}`} error />
+                  <>
+                    <DlRow label="Error" value={`${plainError(download.error).title} — ${plainError(download.error).detail}`} error />
+                    {plainError(download.error).technical ? (
+                      <DlRow label="Technical detail" value={plainError(download.error).technical} />
+                    ) : null}
+                  </>
                 ) : null}
               </dl>
             ))

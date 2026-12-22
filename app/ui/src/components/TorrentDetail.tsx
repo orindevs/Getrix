@@ -104,7 +104,7 @@ export function TorrentDetail({ id, name, onBack }: { id: string; name: string; 
     if (actionInFlight.current || snapshot.snapshotUnavailable || snapshot.snapshotListenerFailed || !snapshot.downloads.some((item) => item.id === id)) return;
     actionInFlight.current = true; ++refreshSequence.current; setBusy(true); setActionError("");
     try { await getTransport().command(cmd, { id, ...params }); }
-    catch (e) { if (mounted.current) setActionError(`${errText(e)}. The action outcome may be unknown; refresh the details before retrying.`); }
+    catch (e) { if (mounted.current) setActionError(`${errText(e).replace(/\.$/, "")}. The action outcome may be unknown; refresh the details before retrying.`); }
     finally {
       actionInFlight.current = false;
       if (mounted.current) { setBusy(false); void latestRefresh.current(); }

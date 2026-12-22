@@ -346,7 +346,7 @@ async function runDownloadAction(command: "pause" | "resume" | "cancel", id: str
       }));
     }
     if (refreshOnFailure) void useStore.getState().refreshSnapshot();
-    throw new Error(`${errText(e)}. The request outcome may be unknown; check the download status before retrying.`);
+    throw new Error(`${errText(e).replace(/\.$/, "")}. The request outcome may be unknown; check the download status before retrying.`);
   } finally {
     downloadActionsInFlight.delete(id);
   }
@@ -719,15 +719,18 @@ export const useStore = create<State>()((set, get) => ({
         }
         break;
       }
-      case "download_failed":
+      case "download_failed": {
+        const names = e.names.slice(0, 3).join(", ") + (e.names.length > 3 ? ` +${e.names.length - 3} more` : "");
         pushNotification("failed",
           e.count === 1 ? "Download failed" : `${e.count} downloads failed`,
-          e.names.slice(0, 3).join(", "),
-          `failed:${e.names.join(",")}:${Date.now()}`);
+          names,
+          `failed:${e.names.join(",")}`);
         toast.error(e.count === 1 ? "Download failed" : `${e.count} downloads failed`, {
-          description: e.names.slice(0, 3).join(", "),
+          id: `download-failed:${e.names.join(",")}`,
+          description: `${names} — open the download to see what to do, or retry.`,
         });
         break;
+      }
       case "notification_action": {
         // Native notification buttons and body clicks (docs/04 §7.9). A
         // missing or evicted target falls back to the list, never a guess.

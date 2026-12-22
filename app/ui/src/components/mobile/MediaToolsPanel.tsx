@@ -13,6 +13,7 @@ import { pushNotification } from "../../lib/notifications";
 import { toast } from "sonner";
 import { IS_PLAY_SAFE } from "../../lib/platform";
 import { errText, isTauriRuntime } from "../../lib/transport";
+import { plainErrorLine } from "../../lib/plainError";
 import { SettingsSkeleton } from "./Skeleton";
 
 export type YtDlpStatus = {
@@ -77,7 +78,7 @@ export function MediaToolsPanel() {
       if (st && typeof st === "object") {
         setStatus(st);
         if (st.lastError) {
-          toast.error(st.lastError);
+          toast.error(plainErrorLine(st.lastError, "Couldn't update the media tools"));
         } else if (kind === "update") {
           toast.success(
             st.activeVersion && st.activeVersion !== before
@@ -194,7 +195,7 @@ export function MediaToolsPanel() {
       )}
       {status?.lastError && busy === null ? (
         <p className="m-note" role="status">
-          Last update check failed: {status.lastError} The current
+          Last update check failed: {plainErrorLine(status.lastError, "Couldn't update the media tools")} The current
           version keeps working.
         </p>
       ) : null}

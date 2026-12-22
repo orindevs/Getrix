@@ -84,9 +84,11 @@ impl EngineError {
                 }
                 e
             }
-            EngineError::FileExists(p) => {
-                DmError::new("file_exists", format!("file already exists: {p}"))
-            }
+            EngineError::FileExists(p) => DmError::retryable(
+                "file_exists",
+                format!("a file named {p} already exists in the save folder"),
+                "retry — Getrix will save it with a new name, like file (1).bin",
+            ),
             EngineError::Invalid(m) => DmError::new("invalid", m.clone()),
             EngineError::NoSpace { need, have } => DmError::new(
                 "no_space",
@@ -172,7 +174,16 @@ fn io_to_dm_error(e: &std::io::Error) -> DmError {
             retryable: false,
             hint: Some("check the destination folder still exists, then retry".into()),
         },
-        AlreadyExists => DmError::new("file_exists", "the destination file already exists"),
+        AlreadyExists => DmError::retryable(
+            "file_exists",
+            "a file with this name already exists in the save folder",
+            "retry — Getrix will save it with a new name, like file (1).bin",
+        ),
+        WouldBlock => DmError::retryable(
+            "destination_busy",
+            "another download is already using this file name",
+            "retry — Getrix will save it with a new name, like file (1).bin",
+        ),
         _ => DmError::retryable(
             "io_error",
             e.to_string(),

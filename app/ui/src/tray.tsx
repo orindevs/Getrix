@@ -110,7 +110,7 @@ function Tray() {
     try {
       await t.command(r.state === "paused" ? "resume" : "pause", { id: r.id });
     } catch (e) {
-      toast.error("Download action could not be confirmed", { description: `${errText(e)}. Its outcome may be unknown; check the download status before retrying.` });
+      toast.error("Download action could not be confirmed", { description: `${errText(e).replace(/\.$/, "")}. Its outcome may be unknown; check the download status before retrying.` });
     } finally {
       toggleInFlight.current.delete(r.id); setBusyRows((ids) => ids.filter((id) => id !== r.id));
     }
@@ -132,7 +132,7 @@ function Tray() {
       setUrl("");
       toast.success("Download request accepted", { description: "Check its current status in Getrix." });
     } catch (e) {
-      toast.error("Download request could not be confirmed", { description: `${errText(e)}. Its outcome may be unknown; check the list before retrying.` });
+      toast.error("Download request could not be confirmed", { description: `${errText(e).replace(/\.$/, "")}. Its outcome may be unknown; check the list before retrying.` });
     } finally {
       addInFlight.current = false; setAdding(false);
     }

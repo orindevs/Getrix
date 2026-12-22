@@ -3385,6 +3385,58 @@ fn monitor_run(
         .or_else(|| probed.filename_hint.clone())
         .unwrap_or_else(|| dm_engine::util::filename_from_url(&probed.final_url));
     let filename = dm_engine::util::sanitize_filename(&raw_filename);
+    // Auto-rename on a name collision instead of failing at start or
+    // on retry: a finished file, another download's resume state, or
+    // another active/paused row targeting the same name in the same
+    // folder moves this download to `file (1).bin`, `file (2).bin`, …
+    // The renamed name is stored below so the card, open-file and
+    // extract paths all point at the real file. The engine re-checks
+    // under its destination lock, covering same-name races that start
+    // after this check; the outcome filename is synced back on finish.
+    let filename = {
+        let dest_dir = PathBuf::from(&row.save_path);
+        let taken_by_row: Vec<String> = {
+            let store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
+            store
+                .list_downloads(&ListFilter {
+                    limit: 1000,
+                    ..Default::default()
+                })
+                .map(|rows| {
+                    rows.into_iter()
+                        .filter(|r| {
+                            r.id != id
+                                && r.save_path == row.save_path
+                                && matches!(
+                                    r.state,
+                                    DownloadState::Probing
+                                        | DownloadState::Downloading
+                                        | DownloadState::Paused
+                                        | DownloadState::Merging
+                                        | DownloadState::Verifying
+                                )
+                        })
+                        .filter_map(|r| r.filename)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let mut chosen = filename.clone();
+        for n in 0..1000 {
+            let candidate = dm_engine::dedupe_candidate_name(&filename, n);
+            if taken_by_row
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(&candidate))
+            {
+                continue;
+            }
+            if dm_engine::destination_is_available(&dest_dir.join(&candidate), Some(&row.url)) {
+                chosen = candidate;
+                break;
+            }
+        }
+        chosen
+    };
     let metadata_result = {
         let store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
         match store.get_download(&id) {
@@ -3511,6 +3563,17 @@ fn monitor_run(
     match result {
         Ok(outcome) => {
             let store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
+            // The engine may have auto-renamed past a collision that
+            // appeared after the manager's check; store the real
+            // published name so open-file/extract target the right file.
+            if let Some(name) = outcome
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|n| !n.is_empty() && *n != filename)
+            {
+                let _ = store.set_meta(&id, None, Some(&name), None, None, None);
+            }
             let mut extract_path: Option<PathBuf> = None;
             // The engine has already published the file. Commit completion and
             // history together, or leave the row active and fail closed: restore

@@ -23,6 +23,77 @@ use std::time::{Duration, Instant};
 
 const CHUNK: usize = 256 * 1024;
 const DEFAULT_FILENAME: &str = "download.bin";
+/// Upper bound on `file (n).bin` rename attempts before giving up.
+const MAX_DEDUPE_ATTEMPTS: u32 = 1000;
+
+/// The `n`-th auto-rename candidate for `filename`: `n == 0` is the
+/// name itself, then `file (1).bin`, `file (2).bin`, … A name that
+/// already ends in ` (k)` continues from `k + 1` instead of nesting
+/// (`file (1).bin` → `file (2).bin`, like browsers do).
+pub fn dedupe_candidate_name(filename: &str, n: u32) -> String {
+    if n == 0 {
+        return filename.to_owned();
+    }
+    let (stem, ext) = match filename.rfind('.') {
+        // A leading dot is part of the name (`.hidden`), not an extension.
+        Some(i) if i > 0 && i + 1 < filename.len() => (&filename[..i], &filename[i..]),
+        _ => (filename, ""),
+    };
+    let (base, start) = match stem
+        .strip_suffix(')')
+        .and_then(|s| s.rfind(" (").map(|i| (&s[..i], &s[i + 2..])))
+        .and_then(|(b, k)| k.parse::<u32>().ok().map(|k| (b, k)))
+    {
+        Some((b, k)) if !b.is_empty() => (b, k),
+        _ => (stem, 0),
+    };
+    format!("{base} ({}){ext}", start + n)
+}
+
+/// `<dest>.part` path for a destination.
+fn part_path(dest: &Path) -> PathBuf {
+    let mut os = dest.as_os_str().to_owned();
+    os.push(".part");
+    PathBuf::from(os)
+}
+
+/// True when a fresh download may use `dest` without clobbering
+/// anything: no finished file there, and no other download's resume
+/// state (`.part` + sidecar for a different URL) to preserve. A
+/// `.part` whose sidecar names `url` is this download's own resume
+/// state and keeps the name; a sidecar-less `.part` is an orphan the
+/// engine has always reused/truncated.
+pub fn destination_is_available(dest: &Path, url: Option<&str>) -> bool {
+    if dest.exists() {
+        return false;
+    }
+    let part = part_path(dest);
+    if part.exists() {
+        if let Some(sc) = Sidecar::load(&part) {
+            let own = url
+                .is_some_and(|u| util::strip_url_userinfo(&sc.url) == util::strip_url_userinfo(u));
+            if !own {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// First available auto-renamed variant of `filename` in `dest_dir`
+/// (`file.bin`, else `file (1).bin`, …), filesystem state only. The
+/// engine re-checks under the destination lock at start, so a race
+/// with a concurrent same-name download still renames instead of
+/// failing with a lock error.
+pub fn unique_destination_filename(dest_dir: &Path, filename: &str, url: Option<&str>) -> String {
+    for n in 0..MAX_DEDUPE_ATTEMPTS {
+        let candidate = dedupe_candidate_name(filename, n);
+        if destination_is_available(&dest_dir.join(&candidate), url) {
+            return candidate;
+        }
+    }
+    dedupe_candidate_name(filename, MAX_DEDUPE_ATTEMPTS)
+}
 
 /// Outcome of a finished download.
 #[derive(Debug)]
@@ -672,12 +743,62 @@ fn run(
     } else {
         filename
     };
-    let dest = opts.dest_dir.join(&filename);
-    // Simpler robust .part path: append ".part" to the full name.
-    let part = {
-        let mut os = dest.as_os_str().to_owned();
-        os.push(".part");
-        PathBuf::from(os)
+    // Create the destination directory when missing (CLI/API ergonomics:
+    // `get --dest new/folder` should just work).
+    std::fs::create_dir_all(&opts.dest_dir)?;
+
+    // Pick the destination, auto-renaming on collision instead of
+    // failing: a finished file with this name, another download's
+    // resume state, or a same-name download already running (its
+    // destination lock is held) all move this download to
+    // `file (1).bin`, `file (2).bin`, … Its own `.part`+sidecar
+    // keeps the original name so resume/retry still works. Explicit
+    // overwrite keeps the exact name and only fails if that name is
+    // actively downloading.
+    // Hold the destination lock for the entire transfer, including
+    // publication and sidecar cleanup. The guard unlinks the lock file
+    // on drop (W11: no .getrix-lock litter in the user's folder). This
+    // is safe with try_lock semantics: a contender that opened the old
+    // inode fails try_lock while we hold it and renames; a contender
+    // arriving after unlink creates a fresh lock file, by which time
+    // this transfer has finished all destination work.
+    let (dest, part, _destination_lock) = if opts.overwrite {
+        let dest = opts.dest_dir.join(&filename);
+        let lock = match lock_destination(&dest) {
+            Ok(lock) => lock,
+            Err(LockError::InUse) => {
+                return Err(EngineError::Invalid(
+                    "another download is already using this file name; \
+                     wait for it to finish or choose another name"
+                        .into(),
+                ));
+            }
+            Err(LockError::Engine(e)) => return Err(e),
+        };
+        let part = part_path(&dest);
+        (dest, part, lock)
+    } else {
+        let mut chosen = None;
+        for n in 0..MAX_DEDUPE_ATTEMPTS {
+            let candidate = opts.dest_dir.join(dedupe_candidate_name(&filename, n));
+            if !destination_is_available(&candidate, Some(&url)) {
+                continue;
+            }
+            match lock_destination(&candidate) {
+                Ok(lock) => {
+                    let part = part_path(&candidate);
+                    chosen = Some((candidate, part, lock));
+                    break;
+                }
+                // Same name already downloading: rename, don't fail.
+                Err(LockError::InUse) => continue,
+                Err(LockError::Engine(e)) => return Err(e),
+            }
+        }
+        match chosen {
+            Some(c) => c,
+            None => return Err(EngineError::FileExists(filename.clone())),
+        }
     };
 
     #[cfg(feature = "experimental-publication-proof")]
@@ -689,19 +810,6 @@ fn run(
         }
         crate::publication::proof_path(&dest, id)?;
     }
-
-    // Create the destination directory when missing (CLI/API ergonomics:
-    // `get --dest new/folder` should just work).
-    std::fs::create_dir_all(&opts.dest_dir)?;
-
-    // Hold the destination lock for the entire transfer, including
-    // publication and sidecar cleanup. The guard unlinks the lock file
-    // on drop (W11: no .getrix-lock litter in the user's folder). This
-    // is safe with try_lock semantics: a contender that opened the old
-    // inode fails try_lock while we hold it and errors out; a contender
-    // arriving after unlink creates a fresh lock file, by which time
-    // this transfer has finished all destination work.
-    let _destination_lock = lock_destination(&dest)?;
 
     // Crash after hard-link publication but before cleanup: dest and
     // .part are the same inode. That download already published; clean
@@ -722,7 +830,11 @@ fn run(
     // claimed byte. Anything else restarts cleanly.
     let existing_sidecar = if dest.exists() && !opts.overwrite {
         // A finished file with the same name blocks a fresh download.
-        return Err(EngineError::FileExists(dest.display().to_string()));
+        return Err(EngineError::FileExists(
+            dest.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "download".into()),
+        ));
     } else {
         Sidecar::load(&part)
     };
@@ -949,9 +1061,9 @@ fn run(
         return Err(EngineError::Cancelled);
     }
     if planner.is_complete() {
-        finalize(&shared, &part, &dest, &opts)?;
+        let path = finalize(&shared, &part, &dest, &opts)?;
         return Ok(DownloadOutcome {
-            path: dest,
+            path,
             total_bytes: total,
             ranged: true,
         });
@@ -990,7 +1102,27 @@ impl Drop for DestinationLock {
     }
 }
 
-fn lock_destination(dest: &Path) -> Result<DestinationLock, EngineError> {
+/// Why locking a destination failed. `InUse` (another download holds
+/// the same name) is not a user-facing failure: callers auto-rename
+/// to the next `file (n).bin` candidate and try again.
+enum LockError {
+    InUse,
+    Engine(EngineError),
+}
+
+impl From<EngineError> for LockError {
+    fn from(e: EngineError) -> Self {
+        LockError::Engine(e)
+    }
+}
+
+impl From<std::io::Error> for LockError {
+    fn from(e: std::io::Error) -> Self {
+        LockError::Engine(EngineError::Io(e))
+    }
+}
+
+fn lock_destination(dest: &Path) -> Result<DestinationLock, LockError> {
     // Lowercased lock name: on case-insensitive volumes `File.zip` and
     // `file.zip` are one destination and must share one lock (C24).
     let lowered = dest
@@ -1039,16 +1171,18 @@ fn lock_destination(dest: &Path) -> Result<DestinationLock, EngineError> {
     ensure_unlinked_partial(&file)?;
     match file.try_lock() {
         Ok(()) => {}
+        // Another download is using this name right now: the caller
+        // auto-renames instead of surfacing a lock error.
+        Err(std::fs::TryLockError::WouldBlock) => return Err(LockError::InUse),
         // Some Android filesystems/runtimes report locking as
         // unsupported; the app is single-process there and the
         // manager already serializes destinations in-process, so
         // proceed rather than failing every download.
         Err(std::fs::TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Unsupported => {}
-        Err(e) => {
-            return Err(EngineError::Invalid(format!(
-                "destination is in use or could not be locked ({e:?}); retry after reviewing the destination"
-            )));
+        Err(std::fs::TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            return Err(LockError::InUse);
         }
+        Err(std::fs::TryLockError::Error(e)) => return Err(LockError::Engine(EngineError::Io(e))),
     }
     Ok(DestinationLock { _file: file, path })
 }
@@ -1062,7 +1196,7 @@ fn ensure_unlinked_partial(file: &std::fs::File) -> Result<(), EngineError> {
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.nlink() != 1 {
         return Err(EngineError::Invalid(
-            "partial file is not an exclusive regular file; manual review required".into(),
+            "the partial file in the save folder is not safe to reuse; choose another folder or remove the .part file, then retry".into(),
         ));
     }
     Ok(())
@@ -1077,7 +1211,7 @@ fn ensure_unlinked_partial(file: &std::fs::File) -> Result<(), EngineError> {
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(EngineError::Invalid(
-            "partial file is not regular; manual review required".into(),
+            "the partial file in the save folder is not safe to reuse; choose another folder or remove the .part file, then retry".into(),
         ));
     }
     let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
@@ -1091,7 +1225,7 @@ fn ensure_unlinked_partial(file: &std::fs::File) -> Result<(), EngineError> {
     let info = unsafe { info.assume_init() };
     if info.nNumberOfLinks != 1 || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(EngineError::Invalid(
-            "partial file is not exclusive; manual review required".into(),
+            "the partial file in the save folder is not safe to reuse; choose another folder or remove the .part file, then retry".into(),
         ));
     }
     Ok(())
@@ -1100,7 +1234,8 @@ fn ensure_unlinked_partial(file: &std::fs::File) -> Result<(), EngineError> {
 #[cfg(not(any(unix, windows)))]
 fn ensure_unlinked_partial(_file: &std::fs::File) -> Result<(), EngineError> {
     Err(EngineError::Invalid(
-        "partial file identity is unsupported on this platform".into(),
+        "Getrix cannot verify partial files on this platform; choose another folder, then retry"
+            .into(),
     ))
 }
 
@@ -1109,7 +1244,7 @@ fn finalize(
     part: &Path,
     dest: &Path,
     opts: &DownloadOptions,
-) -> Result<(), EngineError> {
+) -> Result<PathBuf, EngineError> {
     // Never publish a stale tail beyond the known total (C01/C04).
     if let Some(t) = shared.total_known {
         shared.writer.set_len(t)?;
@@ -1122,46 +1257,84 @@ fn finalize(
         shared
             .writer
             .with_file(|file| crate::publication::publish_open_file(file, dest, id))?;
-        return Ok(());
+        return Ok(dest.to_owned());
     }
     finalize_files(part, dest, opts.overwrite)
 }
 
 // With overwrite disabled, an exclusive hard link makes publication atomic and
 // prevents a file created after the initial existence check from being clobbered.
+// If the name was taken while downloading (a file appeared, or another
+// same-name download is publishing), publish under the next auto-rename
+// candidate `file (1).bin` instead of failing after a full transfer.
 // Filesystems without hard-link support fail closed, preserving part and journal.
 // Once linked, the destination is published; cleanup failures must not turn a
 // successful publication into a retry that could overwrite or duplicate it.
 // This is not a durable ownership proof or a complete power-loss protocol.
-fn finalize_files(part: &Path, dest: &Path, overwrite: bool) -> Result<(), EngineError> {
-    if overwrite {
+fn finalize_files(part: &Path, dest: &Path, overwrite: bool) -> Result<PathBuf, EngineError> {
+    let published: PathBuf = if overwrite {
         std::fs::rename(part, dest)?;
-    } else if cfg!(target_os = "android") {
-        // SELinux denies hard links to untrusted_app; rename within
-        // the app-private dir is the publication primitive there.
-        // The destination lock + single process keep this exclusive.
-        if dest.exists() {
-            return Err(EngineError::FileExists(dest.display().to_string()));
-        }
-        std::fs::rename(part, dest)?;
+        dest.to_owned()
     } else {
-        match std::fs::hard_link(part, dest) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Err(EngineError::FileExists(dest.display().to_string()));
+        let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+        let filename = dest
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| DEFAULT_FILENAME.to_owned());
+        let mut published = None;
+        for n in 0..MAX_DEDUPE_ATTEMPTS {
+            let candidate = if n == 0 {
+                dest.to_owned()
+            } else {
+                parent.join(dedupe_candidate_name(&filename, n))
+            };
+            // Renamed candidates need their own lock + availability
+            // check so we never publish onto a name another download
+            // is actively writing (its .part exists, dest does not).
+            let _candidate_lock = if n == 0 {
+                None
+            } else {
+                if !destination_is_available(&candidate, None) {
+                    continue;
+                }
+                match lock_destination(&candidate) {
+                    Ok(lock) => Some(lock),
+                    Err(LockError::InUse) => continue,
+                    Err(LockError::Engine(e)) => return Err(e),
+                }
+            };
+            if cfg!(target_os = "android") {
+                // SELinux denies hard links to untrusted_app; rename within
+                // the app-private dir is the publication primitive there.
+                // The destination lock + single process keep this exclusive.
+                if candidate.exists() {
+                    continue;
+                }
+                std::fs::rename(part, &candidate)?;
+            } else {
+                match std::fs::hard_link(part, &candidate) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e.into()),
+                }
+                // Cleanup failure leaves .part hard-linked to the published file
+                // and a complete sidecar that could republish stale bytes on a
+                // later overwrite run (C25): surface it as unconfirmed rather
+                // than claiming clean success. (Unix only: on Windows the still
+                // open writer handle can legitimately block unlink.)
+                #[cfg(unix)]
+                std::fs::remove_file(part).map_err(|_| EngineError::PublicationUnconfirmed)?;
+                #[cfg(not(unix))]
+                let _ = std::fs::remove_file(part);
             }
-            Err(e) => return Err(e.into()),
+            published = Some(candidate);
+            break;
         }
-        // Cleanup failure leaves .part hard-linked to the published file
-        // and a complete sidecar that could republish stale bytes on a
-        // later overwrite run (C25): surface it as unconfirmed rather
-        // than claiming clean success. (Unix only: on Windows the still
-        // open writer handle can legitimately block unlink.)
-        #[cfg(unix)]
-        std::fs::remove_file(part).map_err(|_| EngineError::PublicationUnconfirmed)?;
-        #[cfg(not(unix))]
-        let _ = std::fs::remove_file(part);
-    }
+        match published {
+            Some(p) => p,
+            None => return Err(EngineError::FileExists(filename)),
+        }
+    };
     match std::fs::remove_file(Sidecar::sidecar_path(part)) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1172,12 +1345,12 @@ fn finalize_files(part: &Path, dest: &Path, overwrite: bool) -> Result<(), Engin
     }
     // Fsync the parent directory so the publication name is durable.
     #[cfg(unix)]
-    if let Some(parent) = dest.parent() {
+    if let Some(parent) = published.parent() {
         if let Ok(dir) = std::fs::File::open(parent) {
             let _ = dir.sync_all();
         }
     }
-    Ok(())
+    Ok(published)
 }
 
 /// Spawns one worker thread and registers its join handle.
@@ -1928,9 +2101,9 @@ fn download_single(
         shared.writer.set_len(offset)?;
     }
     persist_single_prefix(&shared, offset);
-    finalize(&shared, &part, &dest, opts)?;
+    let path = finalize(&shared, &part, &dest, opts)?;
     Ok(DownloadOutcome {
-        path: dest,
+        path,
         total_bytes: offset,
         ranged: ranged_response,
     })
@@ -2115,6 +2288,115 @@ mod tests {
             .unwrap();
         assert!(outcome.ranged);
         assert_eq!(std::fs::read(dir.join("file.bin")).unwrap(), b"helloWORLD");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dedupe_candidate_names() {
+        assert_eq!(dedupe_candidate_name("file.bin", 0), "file.bin");
+        assert_eq!(dedupe_candidate_name("file.bin", 1), "file (1).bin");
+        assert_eq!(dedupe_candidate_name("file.bin", 2), "file (2).bin");
+        assert_eq!(dedupe_candidate_name("file (1).bin", 1), "file (2).bin");
+        assert_eq!(
+            dedupe_candidate_name("archive.tar.gz", 1),
+            "archive.tar (1).gz"
+        );
+        assert_eq!(dedupe_candidate_name("README", 1), "README (1)");
+        assert_eq!(dedupe_candidate_name(".hidden", 1), ".hidden (1)");
+    }
+
+    #[test]
+    fn unique_filename_skips_finished_and_foreign_partial() {
+        let dir = temp_dir("unique");
+        std::fs::write(dir.join("file.bin"), b"old").unwrap();
+        std::fs::write(dir.join("file (1).bin"), b"older").unwrap();
+        assert_eq!(
+            unique_destination_filename(&dir, "file.bin", Some("http://x/file.bin")),
+            "file (2).bin"
+        );
+        // Another download's resume state is preserved, not clobbered.
+        std::fs::write(dir.join("song.mp3.part"), b"123").unwrap();
+        Sidecar::new(
+            "http://other/song.mp3",
+            "http://other/song.mp3",
+            Some(3),
+            None,
+            None,
+        )
+        .save(&dir.join("song.mp3.part"))
+        .unwrap();
+        assert_eq!(
+            unique_destination_filename(&dir, "song.mp3", Some("http://x/song.mp3")),
+            "song (1).mp3"
+        );
+        // Own resume state keeps the name so retry/resume works.
+        assert_eq!(
+            unique_destination_filename(&dir, "song.mp3", Some("http://other/song.mp3")),
+            "song.mp3"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn existing_destination_auto_renames_instead_of_failing() {
+        let base = serve(|req| {
+            if req.starts_with("HEAD") {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n".to_vec()
+            } else {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello".to_vec()
+            }
+        });
+        let dir = temp_dir("rename");
+        std::fs::write(dir.join("file.bin"), b"previous").unwrap();
+        let outcome = start(&format!("{base}/file.bin"), opts(&dir))
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(outcome.path, dir.join("file (1).bin"));
+        assert_eq!(std::fs::read(dir.join("file.bin")).unwrap(), b"previous");
+        assert_eq!(std::fs::read(dir.join("file (1).bin")).unwrap(), b"hello");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn locked_destination_auto_renames_instead_of_wouldblock() {
+        // A same-name download already running holds the destination
+        // lock; the second download must rename, never surface the
+        // old `destination is in use … (WouldBlock)` failure.
+        let base = serve(|req| {
+            if req.starts_with("HEAD") {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n".to_vec()
+            } else {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello".to_vec()
+            }
+        });
+        let dir = temp_dir("locked");
+        let _held = match lock_destination(&dir.join("file.bin")) {
+            Ok(lock) => lock,
+            Err(_) => panic!("test lock should succeed"),
+        };
+        let outcome = start(&format!("{base}/file.bin"), opts(&dir))
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(outcome.path, dir.join("file (1).bin"));
+        assert_eq!(std::fs::read(dir.join("file (1).bin")).unwrap(), b"hello");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn publish_race_auto_renames() {
+        let dir = temp_dir("publish-race");
+        std::fs::write(dir.join("file.bin"), b"taken mid-download").unwrap();
+        std::fs::write(dir.join("file.bin.part"), b"hello").unwrap();
+        let published =
+            finalize_files(&dir.join("file.bin.part"), &dir.join("file.bin"), false).unwrap();
+        assert_eq!(published, dir.join("file (1).bin"));
+        assert_eq!(std::fs::read(&published).unwrap(), b"hello");
+        assert_eq!(
+            std::fs::read(dir.join("file.bin")).unwrap(),
+            b"taken mid-download"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

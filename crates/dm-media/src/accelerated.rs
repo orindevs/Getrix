@@ -363,11 +363,14 @@ fn run_job(
         &ext,
     );
     let Some(final_path) = uniquified_path(&output_dir, &final_name) else {
-        lock_arc(&inner).fail(ErrorKind::DiskOrPermission, "output name exhausted");
+        lock_arc(&inner).fail(
+            ErrorKind::DiskOrPermission,
+            "a file with this name already exists in the save folder",
+        );
         cleanup_temp(&temp_dir);
         return;
     };
-    let result: Result<(), AccelFail> = if downloaded.len() > 1 {
+    let result: Result<PathBuf, AccelFail> = if downloaded.len() > 1 {
         let ffmpeg = params.ffmpeg.clone().unwrap_or_default();
         loop {
             lock_arc(&inner).set_stage(Stage::Merging);
@@ -387,16 +390,16 @@ fn run_job(
         publish_file(&downloaded[0], &final_path)
     };
     match result {
-        Ok(()) if is_cancelled(&cancelled) => {
+        Ok(published) if is_cancelled(&cancelled) => {
             // Cancel landed during merge/publish: remove the output
             // rather than reporting Done for a cancelled job.
-            let _ = std::fs::remove_file(&final_path);
+            let _ = std::fs::remove_file(&published);
             lock_arc(&inner).set_stage(Stage::Cancelled);
             cleanup_temp(&temp_dir);
         }
-        Ok(()) => {
+        Ok(published) => {
             let mut g = lock_arc(&inner);
-            g.final_path = Some(final_path);
+            g.final_path = Some(published);
             g.set_stage(Stage::Done);
             drop(g);
             cleanup_temp(&temp_dir);
@@ -435,20 +438,45 @@ fn uniquified_path(dir: &Path, name: &str) -> Option<PathBuf> {
 /// Move `src` to `dst` without overwriting: hard-link (atomic
 /// no-replace on the same filesystem) then unlink the source, with
 /// a rename fallback only when linking is impossible and `dst`
-/// still does not exist.
-fn publish_file(src: &Path, dst: &Path) -> Result<(), AccelFail> {
-    match std::fs::hard_link(src, dst) {
-        Ok(()) => {
-            let _ = std::fs::remove_file(src);
-            Ok(())
+/// still does not exist. If the name was taken after uniquifying,
+/// publish under the next `name (n).ext` instead of failing.
+/// Returns the path actually published.
+fn publish_file(src: &Path, dst: &Path) -> Result<PathBuf, AccelFail> {
+    let dir = dst.parent().unwrap_or_else(|| Path::new("."));
+    let name = dst
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    for attempt in 0..=100 {
+        let candidate = if attempt == 0 {
+            dst.to_owned()
+        } else {
+            match uniquified_path(dir, &name) {
+                Some(p) => p,
+                None => {
+                    return Err(AccelFail::Failed(
+                        "a file with this name already exists in the save folder".into(),
+                    ))
+                }
+            }
+        };
+        match std::fs::hard_link(src, &candidate) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(src);
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) if !candidate.exists() => {
+                return std::fs::rename(src, &candidate)
+                    .map(|()| candidate)
+                    .map_err(|e| AccelFail::Failed(e.to_string()));
+            }
+            Err(_) => continue,
         }
-        Err(_) if !dst.exists() => {
-            std::fs::rename(src, dst).map_err(|e| AccelFail::Failed(e.to_string()))
-        }
-        Err(e) => Err(AccelFail::Failed(format!(
-            "output file already exists: {e}"
-        ))),
     }
+    Err(AccelFail::Failed(
+        "a file with this name already exists in the save folder".into(),
+    ))
 }
 
 enum AccelFail {

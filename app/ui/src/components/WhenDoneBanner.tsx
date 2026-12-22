@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { isTauriRuntime, errText } from "../lib/transport";
+import { plainErrorLine } from "../lib/plainError";
 import { Button } from "./Button";
 
 export type WhenDoneEvent =
@@ -48,7 +49,7 @@ export function WhenDoneBanner({ bridge = isTauriRuntime() ? desktopBridge : nul
         setSeconds(null);
         if (payload.event === "cancelled") { setError(null); setNotice(null); }
         else if (payload.event === "dispatched") { setError(null); setNotice("The action was dispatched. Completion or operating-system acceptance has not been confirmed."); }
-        else { setNotice(null); setError(`Getrix reported a when-done error: ${payload.message}`); }
+        else { setNotice(null); setError(`The when-done action failed: ${plainErrorLine(payload.message, "Something went wrong")}`); }
       }
     }).then((fn) => {
       if (disposed) { fn(); return; }
@@ -78,7 +79,7 @@ export function WhenDoneBanner({ bridge = isTauriRuntime() ? desktopBridge : nul
       // Only an event reports which outcome was observed; an IPC response alone
       // does not prove a cancellation won against dispatch.
     } catch (e) {
-      if (sequence === terminalSequence.current) setError(`Could not confirm cancellation: ${errText(e)}. The action may still run; check its status.`);
+      if (sequence === terminalSequence.current) setError(`Could not confirm cancellation: ${errText(e).replace(/\.$/, "")}. The action may still run; check its status.`);
     } finally {
       cancelInFlight.current = false; setCancelling(false);
     }

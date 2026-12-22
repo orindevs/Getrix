@@ -20,7 +20,7 @@ export function ExperimentalSiteCapture() {
     try {
       const count = await invoke<number>("experimental_site_capture", { url: url.trim(), destination: destination.trim(), confirmNetwork: true });
       setMessage(`Captured ${count} responses in a raw archive.`);
-    } catch (e) { setError(`${errText(e)}. An empty or partial file may remain.`); }
+    } catch (e) { setError(`${errText(e).replace(/\.$/, "")}. An empty or partial file may remain.`); }
     finally { setBusy(false); setCancelling(false); setConsent(false); }
   };
   const cancel = async () => {

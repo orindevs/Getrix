@@ -246,7 +246,7 @@ export function MediaView() {
       else setPicker(null);
       void refreshMediaJobs();
     } catch (e) {
-      const message = `${errText(e)}. The request outcome may be unknown; check the media list before retrying.`;
+      const message = `${errText(e).replace(/\.$/, "")}. The request outcome may be unknown; check the media list before retrying.`;
       setSubmitError(message);
       toast.error("Media request could not be confirmed", { description: message });
       void refreshMediaJobs();
@@ -491,7 +491,7 @@ function MediaJobRow({ job, stale, onChanged }: { job: MediaJob; stale: boolean;
     try {
       await getTransport().command(cmd, { id: job.id });
     } catch (e) {
-      toast.error("Media action could not be confirmed", { description: `${errText(e)}. Its outcome may be unknown; check the refreshed status before retrying.` });
+      toast.error("Media action could not be confirmed", { description: `${errText(e).replace(/\.$/, "")}. Its outcome may be unknown; check the refreshed status before retrying.` });
     } finally {
       onChanged(); actionInFlight.current = false; setBusy(false);
     }
@@ -551,7 +551,7 @@ function MediaJobRow({ job, stale, onChanged }: { job: MediaJob; stale: boolean;
           </div>
         ) : null}
         {job.state === "failed" && job.error_message ? (
-          <div className="media-error" role="alert" title={job.error_message}>
+          <div className="media-error" role="alert">
             {plainError({ code: job.error_kind ?? "media_failed", message: job.error_message.split("\n")[0] }).title}
             {" — "}
             {plainError({ code: job.error_kind ?? "media_failed", message: job.error_message.split("\n")[0] }).detail}

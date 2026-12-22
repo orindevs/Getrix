@@ -1,5 +1,6 @@
 import { listen } from "@tauri-apps/api/event";
 import { shortcutBlocked } from "./lib/keyboard";
+import { plainErrorLine } from "./lib/plainError";
 import * as Tooltip from "@radix-ui/react-tooltip";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Toaster, toast } from "sonner";
@@ -23,6 +24,7 @@ import { Sidebar } from "./components/Sidebar";
 import { StatToolbar, type SortKey } from "./components/StatsBar";
 import { StatusBar } from "./components/StatusBar";
 import { TopBar } from "./components/TopBar";
+import { ConceptHome } from "./components/ConceptHome";
 import { Button } from "./components/Button";
 import { hostOf, parseSizeInput } from "./lib/format";
 import { resolveThemePref, useStore } from "./lib/store";
@@ -241,6 +243,9 @@ export default function App() {
   }
 
   useEffect(() => {
+    // Desktop concept theme scope (styles/concept.css); mobile never
+    // mounts this component, so its styles stay untouched.
+    document.documentElement.classList.add("getrix-desktop-concept");
     void init();
     const onHash = () => useStore.getState().applyHash();
     window.addEventListener("hashchange", onHash);
@@ -339,6 +344,7 @@ export default function App() {
     }).then((fn) => { if (menuDisposed) fn(); else unmenu = fn; }).catch(() => { /* menu events optional */ });
 
     return () => {
+      document.documentElement.classList.remove("getrix-desktop-concept");
       window.removeEventListener("hashchange", onHash);
       window.removeEventListener("getrix:open-details", onOpenDetails);
       window.removeEventListener("getrix:toggle-details", onToggleDetails);
@@ -704,7 +710,7 @@ export default function App() {
       <main className="startup-error" aria-labelledby="startup-error-title">
         <div className="card">
           <h1 id="startup-error-title">Getrix couldn’t start</h1>
-          <p className="msg" role="alert">{startupError}</p>
+          <p className="msg" role="alert">{plainErrorLine(startupError, "Getrix couldn't start")}</p>
           <p className="startup-guidance">Try Retry first. If it keeps failing, quit and restart Getrix, and do not delete or replace your database without a verified backup.</p>
           <div className="actions">
             <Button variant="primary" onClick={() => void init()}>Retry</Button>
@@ -842,6 +848,7 @@ export default function App() {
     default:
       mainContent = (
         <>
+          <ConceptHome filtered={sidebarFilter.kind !== "all" || searchQuery.trim() !== ""} />
           <StatToolbar sort={sortKey} sortDir={sortDir} onSort={onSort} onRemove={() => removeSelection(false)} />
           {tableArea}
         </>

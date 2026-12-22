@@ -7,7 +7,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { toast } from "sonner";
 import { formatBytes, hostOf } from "../lib/format";
 import { useStore } from "../lib/store";
-import { plainError } from "../lib/plainError";
+import { plainErrorLine } from "../lib/plainError";
 import { errCode, errText, getTransport, isTauriRuntime } from "../lib/transport";
 import { privateUrlSummary } from "../lib/urlPrivacy";
 import type { DownloadRow, ProbeResult } from "../lib/types";
@@ -192,7 +192,7 @@ export function AddDownloadDialog({ standalone = false }: { standalone?: boolean
           if (probeSeq.current !== seq) return;
           setProbe(null);
           setProbeState("error");
-          setProbeError(`${plainError(e, "Couldn't inspect this link").title} — ${plainError(e).detail}`);
+          setProbeError(plainErrorLine(e, "Couldn't inspect this link"));
           setShake(true);
           window.setTimeout(() => setShake(false), 500);
         });
@@ -249,7 +249,7 @@ export function AddDownloadDialog({ standalone = false }: { standalone?: boolean
       closeAdd();
       setView("torrents");
     } catch (e) {
-      setSubmitError(`${errText(e)}. Check the torrent file and try again.`);
+      setSubmitError(`${errText(e).replace(/\.$/, "")}. Check the torrent file and try again.`);
       setShake(true);
       window.setTimeout(() => setShake(false), 500);
     } finally {
@@ -347,7 +347,7 @@ export function AddDownloadDialog({ standalone = false }: { standalone?: boolean
           return;
         }
       }
-      setSubmitError(`${errText(e)}. The request outcome may be unknown; check the download list before retrying.`);
+      setSubmitError(`${errText(e).replace(/\.$/, "")}. The request outcome may be unknown; check the download list before retrying.`);
       setShake(true);
       window.setTimeout(() => setShake(false), 500);
     } finally {

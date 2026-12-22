@@ -7,6 +7,7 @@ import type {
   AppInfo, BrowserStatus, DmErrorJson, RawSnapshot,
   StartupState, UiEvent, ExternalTorrent,
 } from "./types";
+import { plainErrorLine, technicalDetail } from "./plainError";
 
 export interface Transport {
   readonly kind: "tauri";
@@ -220,25 +221,23 @@ export function getTransport(): Transport {
   return cached;
 }
 
-// Developer options (Settings → Advanced): when off, raw technical
-// exceptions are replaced with a friendly message; the app's own
-// backend messages stay visible because they are written for people.
+// Developer options (Settings → Advanced): when on, errText shows
+// the raw technical message; when off (default), every error goes
+// through the plain-language mapper so cards, toasts and dialogs
+// never show Rust/debug strings. Raw text stays available in the
+// detail view / log via plainError().technical.
 let developerDetail = false;
 export function setDeveloperDetail(enabled: boolean): void {
   developerDetail = enabled;
 }
 
-const FRIENDLY_TECHNICAL_ERROR =
-  "Something went wrong. Turn on Developer options in Settings → Advanced to see technical details.";
-
-/** Human-readable text from an unknown thrown value (DmErrorJson or Error). */
+/** Friendly text (what happened + what to do) from any thrown value. */
 export function errText(e: unknown): string {
-  if (e && typeof e === "object") {
-    const o = e as Partial<DmErrorJson>;
-    if (typeof o.message === "string" && o.message) return o.message; // app-authored backend message
+  if (developerDetail) {
+    const raw = technicalDetail(e);
+    if (raw) return raw;
   }
-  const raw = e instanceof Error ? e.message : String(e);
-  return developerDetail ? raw : FRIENDLY_TECHNICAL_ERROR;
+  return plainErrorLine(e, "Something went wrong");
 }
 
 export function errCode(e: unknown): string {

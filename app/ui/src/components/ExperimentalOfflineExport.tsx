@@ -19,7 +19,7 @@ export function ExperimentalOfflineExport() {
     try {
       const count = await invoke<number>("experimental_offline_export", { source: source.trim(), destination: destination.trim() });
       setMessage(`Exported ${count} text-only pages and an index.`);
-    } catch (e) { setError(`${errText(e)}. Partial files may remain.`); }
+    } catch (e) { setError(`${errText(e).replace(/\.$/, "")}. Partial files may remain.`); }
     finally { setBusy(false); }
   };
   return <section className="experimental-offline" aria-label="Experimental offline export">

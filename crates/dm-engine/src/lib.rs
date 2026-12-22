@@ -17,7 +17,10 @@ pub mod probe;
 pub mod publication;
 pub mod util;
 
-pub use download::{start, DownloadHandle, DownloadOutcome, Running};
+pub use download::{
+    dedupe_candidate_name, destination_is_available, start, unique_destination_filename,
+    DownloadHandle, DownloadOutcome, Running,
+};
 pub use error::EngineError;
 pub use model::{DownloadOptions, Progress, Sidecar, State};
 

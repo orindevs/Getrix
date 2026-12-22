@@ -25,7 +25,7 @@ export function ExperimentalFtp() {
     try {
       const count = await invoke<number>("experimental_ftp_get", { url: url.trim(), serverIp: ip.trim(), destination: destination.trim(), maxBytes: Number(limit), confirmPlaintext: true, resumeExisting: resume, confirmPartial: partialConsent });
       setMessage(resume ? `Verified and retrieved ${count} total bytes into the selected partial.` : `Retrieved ${count} bytes.`);
-    } catch (e) { setError(`${errText(e)}. An empty or partial file may remain.`); }
+    } catch (e) { setError(`${errText(e).replace(/\.$/, "")}. An empty or partial file may remain.`); }
     finally { setBusy(false); setCancelling(false); setConsent(false); setPartialConsent(false); }
   };
   const cancel = async () => {

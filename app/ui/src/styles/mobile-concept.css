@@ -332,3 +332,27 @@ html.getrix-mobile body { overflow: hidden; }
 .m-ring{border-radius:50%;display:grid;place-items:center}.m-ring-label{position:static;width:32px;height:32px;border-radius:50%;background:var(--m-surface);display:grid;place-items:center}
 .m-card{border-radius:18px}
 .m-settings-cats{position:static;background:transparent}
+
+/* Overlap fix round 10 (2026-12-22): Qasim caught duplicated/ghost
+   tiles in 1.0.2 screenshots. Inner overflow scroller + software
+   WebView layer + translucent/gradient surfaces corrupts raster
+   invalidation on scroll. Now: document (root) scrolling, sticky
+   solid header, solid nav/sheets, flat ground, no gradients over
+   scrolling content. Colours unchanged. */
+html.getrix-mobile, html.getrix-mobile body, html.getrix-mobile #root { height: auto; }
+html.getrix-mobile { overflow-x: clip; }
+html.getrix-mobile body { overflow: visible; background: var(--m-bg, #121216); }
+.m-app { height: auto; min-height: 100dvh; display: block; background: var(--m-bg); }
+.m-header { position: sticky; top: 0; z-index: 30; background: var(--m-bg); }
+.m-main { overflow: visible; flex: none; min-height: 0; background: var(--m-bg);
+  padding-bottom: calc(var(--m-nav-h) + 36px + env(safe-area-inset-bottom)); }
+.m-nav, .m-sheet, .m-notif-panel, .m-stats-strip, .m-header-logo, .m-splash-glass {
+  background: var(--m-surface); }
+html[data-theme="light"] .m-nav, html[data-theme="light"] .m-sheet,
+html[data-theme="light"] .m-notif-panel { background: var(--color-paper-2); }
+.m-card, .m-stat-card, .m-quick-add, .m-panel { background: var(--m-surface); }
+.m-sheet-backdrop, .m-notif-backdrop { background: rgba(5,5,8,0.62); }
+/* Pseudo-elements escaped the animation kill switch: skeleton
+   shimmer ::after kept an infinite transform layer alive. */
+.m-app *::before, .m-app *::after { animation: none !important; transition: none !important; }
+.m-skel::after { display: none; }

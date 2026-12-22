@@ -93,7 +93,7 @@ export function QueuesView() {
       setLimit("0");
       await refreshLists();
       toast.success("Queue created");
-    } catch (e) { setCreateError(`${errText(e)}. Check the queue list before retrying if the outcome is unknown.`); }
+    } catch (e) { setCreateError(`${errText(e).replace(/\.$/, "")}. Check the queue list before retrying if the outcome is unknown.`); }
     finally { creatingRef.current = false; setCreating(false); }
   };
 

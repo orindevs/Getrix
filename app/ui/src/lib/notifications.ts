@@ -39,7 +39,9 @@ export function pushNotification(
   kind: AppNotification["kind"], title: string, body: string, key?: string,
 ): void {
   const dedupe = key ?? `${kind}:${title}:${body}`;
-  if (cache.some((n) => n.key === dedupe)) return;
+  const existing = cache.find((n) => n.key === dedupe);
+  if (existing && Date.now() - existing.at < 10 * 60_000) return;
+  if (existing) cache = cache.filter((n) => n.key !== dedupe);
   cache = [{
     id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
     kind, title, body, at: Date.now(), read: false, key: dedupe,

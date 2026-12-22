@@ -212,7 +212,9 @@ export function DownloadDetailView({ id }: { id: string }) {
           <span>
             <strong>{plainError(download.error).title}.</strong>{" "}
             {plainError(download.error).detail}
-            {download.error.hint ? ` ${download.error.hint}` : ""}
+            {plainError(download.error).technical ? (
+              <span className="muted-note"> ({plainError(download.error).technical})</span>
+            ) : null}
           </span>
           <Button size="sm" variant="primary" onClick={run(() => resume(id))}>Retry</Button>
         </div>

@@ -174,7 +174,7 @@ export function TorrentsView() {
       dialogRef.current?.close();
       toast.success("Torrent added to downloads. Check its current status in the list.");
     } catch (e) {
-      const message = `${errText(e)}. The request outcome may be unknown; check the download list before retrying.`;
+      const message = `${errText(e).replace(/\.$/, "")}. The request outcome may be unknown; check the download list before retrying.`;
       setError(message);
       if (!mounted.current) toast.error("Torrent request could not be confirmed", { description: message });
     }

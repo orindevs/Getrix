@@ -13,6 +13,7 @@ import { formatBytes, formatEta, formatSpeed, hostOf } from "../../lib/format";
 import { GETRIX_FLAVOR, IS_PLAY_SAFE, PLAY_YOUTUBE_MESSAGE, playBlocksUrl } from "../../lib/platform";
 import { resolveThemePref, useStore } from "../../lib/store";
 import { errText, getTransport, isTauriRuntime } from "../../lib/transport";
+import { plainError, plainErrorLine } from "../../lib/plainError";
 import type { MediaFormat, MediaProbeInfo, ThemePref, ViewDownload } from "../../lib/types";
 import { LogoMark } from "../Logo";
 import {
@@ -707,7 +708,7 @@ function DownloadCard({ d, index = 0, onOpen, showThumbs = true }: { d: ViewDown
                 {d.torrent && <span>↑ {formatSpeed(d.torrent.up_speed)}</span>}
               </>}
         </p>
-        {d.state === "failed" && d.error && <p className="m-card-error">{d.error.message}</p>}
+        {d.state === "failed" && d.error && <p className="m-card-error">{plainErrorLine(d.error)}</p>}
       </article>
     </div>
   );
@@ -1041,7 +1042,12 @@ function DetailSheet({ id, onClose }: { id: string; onClose: () => void }) {
       {isActive
         ? <p className="m-note">Pause this download before moving it to another queue.</p>
         : <p className="m-note">Category changes label the download; the file itself isn't moved.</p>}
-      {d.error && <p className="m-error" role="alert">{d.error.message}</p>}
+      {d.error && (
+        <div className="m-error" role="alert">
+          <p><strong>{plainError(d.error).title}.</strong> {plainError(d.error).detail}</p>
+          {plainError(d.error).technical && <p className="m-note mono">{plainError(d.error).technical}</p>}
+        </div>
+      )}
       <div className="m-btn-row">
         {isActive && <button type="button" className="m-btn m-btn-primary" onClick={() => act(pause(d.id))}>Pause</button>}
         {canResume && <button type="button" className="m-btn m-btn-primary" onClick={() => act(resume(d.id))}>Resume</button>}
@@ -1722,7 +1728,7 @@ function SiteGrabPanel({ url, assignParams, onDone }: {
       const result = await addBatch(urls, assignParams);
       toast.success(`${result.added.length} of ${urls.length} downloads added`);
       if (result.failed.length > 0) {
-        setError(`${result.failed.length} link(s) could not be added: ${result.failed[0]?.message ?? "unknown error"}`);
+        setError(`${result.failed.length} link(s) could not be added: ${result.failed[0] ? plainErrorLine(result.failed[0]) : "Something went wrong — check the links and retry."}`);
         return;
       }
       onDone();
@@ -1896,7 +1902,7 @@ function AddSheet({ initialUrl, initialFile, onClose, quick = QUICK_DEFAULTS, so
         const result = await addBatch(urls, assignParams);
         toast.success(`${result.added.length} of ${urls.length} downloads added`);
         if (result.failed.length > 0) {
-          setError(`${result.failed.length} link(s) could not be added: ${result.failed[0]?.message ?? "unknown error"}`);
+          setError(`${result.failed.length} link(s) could not be added: ${result.failed[0] ? plainErrorLine(result.failed[0]) : "Something went wrong — check the links and retry."}`);
           setBusy(false);
           return;
         }
@@ -1980,7 +1986,7 @@ function AddSheet({ initialUrl, initialFile, onClose, quick = QUICK_DEFAULTS, so
       {kind === "direct" && (
         <div className="m-form">
           {expanded.error && settled.trim() && (
-            <p className="m-error" role="alert">{expanded.error}</p>
+            <p className="m-error" role="alert">{plainErrorLine(expanded.error, "Couldn't read that page")}</p>
           )}
           {!expanded.error && expanded.urls.length > 1 && (
             <p className="m-note" role="status">
@@ -2116,7 +2122,7 @@ function MediaJobCard({ job, index = 0, showThumbs = true }: { job: MediaJobRow;
           <button type="button" className="m-meta-action" onClick={() => act("media_cancel")}>Cancel</button>
         )}
       </p>
-      {job.state === "failed" && job.error_message && <p className="m-card-error">{job.error_message}</p>}
+      {job.state === "failed" && job.error_message && <p className="m-card-error">{plainErrorLine({ code: job.error_kind ?? "media_failed", message: job.error_message.split("\n")[0] })}</p>}
     </article>
   );
 }
@@ -2498,7 +2504,7 @@ function AppUpdatePanel() {
         toast.success(r.updateAvailable
           ? `Getrix ${r.latestVersion} is available` : "You're on the latest version");
       } else if (r.installerOpened) toast.success("Installer opened");
-      else if (r.lastError) toast.error(r.lastError);
+      else if (r.lastError) toast.error(plainErrorLine(r.lastError, "Update failed"));
     } catch (e) { toast.error(errText(e)); } finally { setBusy(null); }
   };
   const toggleAuto = async () => {
@@ -2523,7 +2529,7 @@ function AppUpdatePanel() {
           ))}
         </div>
       )}
-      {st?.lastError && <p className="m-note" role="status">Last check: {st.lastError}</p>}
+      {st?.lastError && <p className="m-note" role="status">Last check: {plainErrorLine(st.lastError, "Update check failed")}</p>}
       <div className="m-setting-row">
         <div>
           <p>Check automatically</p>
@@ -3087,7 +3093,7 @@ function SettingsTab({ quick, onQuick }: { quick: QuickSettings | null; onQuick:
                       : "Downloads/Getrix"}
                 </p>
                 {storage?.lastError ? (
-                  <p className="m-note" role="status">{storage.lastError}</p>
+                  <p className="m-note" role="status">{plainErrorLine(storage.lastError, "That folder isn't available")}</p>
                 ) : null}
               </div>
             </div>
@@ -3751,7 +3757,7 @@ export default function MobileApp() {
             connected, so lists are empty and actions will report unavailable.
           </p>
         )}
-        {startupError && <p className="m-banner m-banner-error" role="alert">{startupError}</p>}
+        {startupError && <p className="m-banner m-banner-error" role="alert">{plainErrorLine(startupError, "Getrix couldn't start")}</p>}
         {clipSuggestion && clipSuggestion !== clipboardUrl && !addOpen && quick?.enabled !== false && (
           <div className="m-banner m-clipboard" role="status">
             <LinkIcon width={14} height={14} />
