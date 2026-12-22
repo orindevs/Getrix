@@ -219,6 +219,19 @@ pub const PLAY_SAFE_ALLOWED_HOSTS: &[&str] = &[
     "odysee.com", "lbry.tv",
     "linkedin.com", "lnkd.in",
     "snapchat.com",
+    // Batch 2 (2026-12-22): safe social/user-content platforms with a
+    // yt-dlp extractor or reliable generic og:video handling.
+    // Dropped (no extractor): VSCO, 500px, DeviantArt, Behance,
+    // SnackVideo, Kuaishou, Lemon8, Clapper, Triller.
+    "bsky.app",
+    // Mastodon/Pixelfed are federated: named public instances only.
+    "mastodon.social", "mastodon.online", "mstdn.social",
+    "fosstodon.org", "hachyderm.io",
+    "pixelfed.social", "pixelfed.de", "pixelfed.art", "pixelfed.online",
+    "giphy.com", "tenor.com",
+    "9gag.com", "ifunny.co", "coub.com", "likee.video",
+    "vk.com", "vkvideo.ru", "weibo.com", "douyin.com",
+    "audius.co",
 ];
 
 pub fn is_play_safe_allowed_host(host: &str) -> bool {
@@ -1209,6 +1222,15 @@ mod tests {
             "https://peertube.social/w/abc", "https://tilvids.com/w/abc",
             "https://rumble.com/vabc.html", "https://odysee.com/@a/video",
             "https://www.linkedin.com/posts/a", "https://www.snapchat.com/add/a",
+            "https://bsky.app/profile/a/post/1", "https://mastodon.social/@a/1",
+            "https://mastodon.online/@a/1", "https://mstdn.social/@a/1",
+            "https://fosstodon.org/@a/1", "https://hachyderm.io/@a/1",
+            "https://pixelfed.social/p/a/1", "https://pixelfed.de/p/a/1",
+            "https://giphy.com/gifs/abc", "https://tenor.com/view/abc",
+            "https://9gag.com/gag/abc", "https://ifunny.co/video/abc",
+            "https://coub.com/view/abc", "https://likee.video/@a/video/1",
+            "https://vk.com/video1_2", "https://weibo.com/123/abc",
+            "https://www.douyin.com/video/1", "https://audius.co/a/track",
         ] {
             assert!(validate_media_url(u).is_ok(), "{u}");
         }
@@ -1220,6 +1242,9 @@ mod tests {
             "https://www.dailymotion.com/video/x1", "https://soundcloud.com/a/b",
             "https://www.disneyplus.com/video/1", "https://unknown-peertube.example/w/abc",
             "https://facebook.com.evil.example/watch", "https://notimgur.com/gallery/abc",
+            "https://unknown-mastodon.example/@a/1", "https://bsky.app.evil.example/post/1",
+            "https://www.bilibili.com/video/1", "https://kick.com/a",
+            "https://bandcamp.com/track/a", "https://vsco.co/a/media/1",
         ] {
             assert!(validate_media_url(u).is_err(), "play-safe must reject {u}");
         }

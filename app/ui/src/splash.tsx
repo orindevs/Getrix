@@ -101,6 +101,7 @@ function Splash() {
       <div className="splash-logo"><LogoMark size={56} /></div>
       <div className="splash-word">Getrix</div>
       <div className="splash-tag">Downloads, at instrument precision.</div>
+      <div className="splash-pineapple">🍍 Made in Love with Pineapple</div>
 
       {error ? (
         <>

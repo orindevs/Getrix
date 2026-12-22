@@ -102,6 +102,51 @@ object AndroidSystem {
         notify(context, 2000 + (title.hashCode() and 0x3FF), notification)
     }
 
+    /** Open a finished download in the system player/viewer.
+     *  Works offline: published content:// or app-private file via
+     *  FileProvider. False when missing or no app can open it. */
+    @JvmStatic
+    fun openFile(context: Context, path: String): Boolean {
+        val published = path.takeIf { it.startsWith("content://") }
+            ?.let { runCatching { Uri.parse(it) }.getOrNull() }
+        val file = path.takeIf { it.isNotEmpty() && published == null }?.let { File(it) }
+        val intent = when {
+            published != null -> {
+                val mime = runCatching { context.contentResolver.getType(published) }
+                    .getOrNull() ?: "*/*"
+                Intent(Intent.ACTION_VIEW).setDataAndType(published, mime)
+            }
+            file != null && file.isFile -> {
+                val uri = runCatching {
+                    FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                }.getOrNull() ?: mediaStoreUri(context, file.name) ?: return false
+                val mime = MimeTypeMap.getSingleton()
+                    .getMimeTypeFromExtension(file.extension.lowercase()) ?: "*/*"
+                Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime)
+            }
+            else -> return false
+        }
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        return runCatching { context.startActivity(intent); true }.getOrDefault(false)
+    }
+
+    /** Published copy in MediaStore Downloads/Getrix, by file name. */
+    private fun mediaStoreUri(context: Context, name: String): Uri? {
+        if (android.os.Build.VERSION.SDK_INT < 29) return null
+        return runCatching {
+            context.contentResolver.query(
+                android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                arrayOf(android.provider.MediaStore.Downloads._ID),
+                "${android.provider.MediaStore.Downloads.DISPLAY_NAME} = ?",
+                arrayOf(name), null,
+            )?.use { c ->
+                if (c.moveToFirst()) android.content.ContentUris.withAppendedId(
+                    android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, c.getLong(0))
+                else null
+            }
+        }.getOrNull()
+    }
+
     /** Failure notification with a Retry action queued to Rust. */
     @JvmStatic
     fun notifyFailed(context: Context, title: String, downloadId: String) {

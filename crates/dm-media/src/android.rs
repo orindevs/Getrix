@@ -376,6 +376,21 @@ pub fn system_status() -> serde_json::Value {
     serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({}))
 }
 
+/// Open a finished file in the system player/viewer (offline-safe).
+pub fn open_file_path(path: &str) -> bool {
+    let path = path.to_owned();
+    with_env(|env, ctx| {
+        let class = load_app_class(env, "com.getrix.orin.AndroidSystem").ok()?;
+        let jpath = jstr(env, &path)?;
+        let result = env.call_static_method(
+            &class, "openFile",
+            "(Landroid/content/Context;Ljava/lang/String;)Z",
+            &[JValue::Object(ctx), JValue::Object(&jpath)],
+        ).ok()?;
+        result.z().ok()
+    }).unwrap_or(false)
+}
+
 pub fn open_battery_settings() {
     with_env(|env, ctx| {
         let class = load_app_class(env, "com.getrix.orin.AndroidSystem").ok()?;
@@ -567,3 +582,4 @@ pub fn login_clear_webview() {
         Some(())
     });
 }
+

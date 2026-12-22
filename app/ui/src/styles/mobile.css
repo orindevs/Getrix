@@ -761,3 +761,8 @@
 .notif-sub{color:var(--m-muted);font-size:13px;line-height:1.45;margin-top:2px;overflow-wrap:anywhere}
 .notif-time{color:var(--m-muted-2,var(--m-muted));font-size:12px;margin-top:4px}
 .notif-dot{flex:none;width:8px;height:8px;border-radius:50%;background:var(--m-amber);margin-top:6px}
+
+.m-splash-pineapple{font-size:13px;opacity:.75;text-align:center;margin-top:6px}
+.m-banner-offline { display:flex; gap:8px; align-items:flex-start; line-height:1.45; }
+.m-card[role="button"] { cursor:pointer; }
+.m-thumb-btn { padding:0; border:0; background:none; cursor:pointer; flex:none; }

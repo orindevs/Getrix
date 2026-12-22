@@ -1421,7 +1421,7 @@ function AboutSection({ q }: { q: string }) {
         <span className="mono">MIT</span>
       </SetRow>
       <SetRow label={t("settings.about_copyright_label")} desc={t("settings.about_copyright_desc")} q={q} search="Copyright">
-        <span>{t("settings.about_copyright")}</span>
+        <span>🍍 Made in Love with Pineapple<br />© 2026 Orin Developers</span>
       </SetRow>
       <SetRow label="Updates" desc="Getrix updates with its installer. In-app update checks are not available yet." q={q}>
         <Button size="sm" disabled>Check for updates</Button>

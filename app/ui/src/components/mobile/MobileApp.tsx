@@ -76,6 +76,62 @@ const STATE_LABEL: Record<string, string> = {
   completed: "Completed", failed: "Failed", cancelled: "Cancelled",
 };
 
+/** Live connectivity: browser online/offline events plus the Android
+ *  system status polled in MobileApp (airplane mode may not fire a
+ *  WebView online/offline event). */
+let lastKnownOnline = typeof navigator === "undefined" ? true : navigator.onLine;
+function useOnline(): boolean {
+  const [online, setOnline] = useState(lastKnownOnline);
+  useEffect(() => {
+    const set = (v: boolean) => { lastKnownOnline = v; setOnline(v); };
+    const on = () => set(true);
+    const off = () => set(false);
+    const custom = (e: Event) => set(Boolean((e as CustomEvent).detail));
+    window.addEventListener("online", on);
+    window.addEventListener("offline", off);
+    window.addEventListener("getrix-connectivity", custom);
+    return () => {
+      window.removeEventListener("online", on);
+      window.removeEventListener("offline", off);
+      window.removeEventListener("getrix-connectivity", custom);
+    };
+  }, []);
+  return online;
+}
+const OFFLINE_MSG = "You're offline — check your connection, then retry.";
+
+/** Open a finished download in the system player/viewer (online or
+ *  offline). Missing file -> simple message with Remove / Re-download. */
+function openFinishedDownload(d: ViewDownload, remove: (ids: string[], del: boolean) => Promise<void>,
+  resume: (id: string) => Promise<void>) {
+  void getTransport().openFile(d.id).catch((e: unknown) => {
+    const text = errText(e);
+    if (/no longer|file_missing|not found/i.test(text)) {
+      toast.error("This file is no longer on your device", {
+        description: "It may have been moved or deleted.",
+        duration: 9000,
+        action: { label: "Re-download", onClick: () => { void resume(d.id).catch((err: unknown) => toast.error(errText(err))); } },
+        cancel: { label: "Remove", onClick: () => { void remove([d.id], false).catch((err: unknown) => toast.error(errText(err))); } },
+      });
+    } else {
+      toast.error(plainErrorLine(e, "Couldn't open this file"));
+    }
+  });
+}
+function openFinishedMedia(job: MediaJobRow) {
+  void invoke("open_media_file", { id: job.id }).catch((e: unknown) => {
+    const text = errText(e);
+    if (/no longer|file_missing|not found/i.test(text)) {
+      toast.error("This file is no longer on your device", {
+        description: "It may have been moved or deleted. Add the link again to re-download it.",
+        duration: 9000,
+      });
+    } else {
+      toast.error(plainErrorLine(e, "Couldn't open this file"));
+    }
+  });
+}
+
 async function pasteFromClipboard(): Promise<string | null> {
   try {
     const text = await navigator.clipboard.readText();
@@ -663,7 +719,9 @@ function DownloadCard({ d, index = 0, onOpen, showThumbs = true }: { d: ViewDown
   const gesture = useRef<{ x: number; y: number; moved: boolean; long: boolean } | null>(null);
   const longTimer = useRef<number | undefined>(undefined);
 
+  const online = useOnline();
   const isActive = ACTIVE.has(d.state);
+  const waitingOffline = !online && (isActive || d.state === "paused");
   const canResume = d.state === "paused" || d.state === "failed" || d.state === "cancelled";
   const toggle = () => {
     const run = isActive ? pause(d.id) : canResume ? resume(d.id) : null;
@@ -723,14 +781,25 @@ function DownloadCard({ d, index = 0, onOpen, showThumbs = true }: { d: ViewDown
           const g = gesture.current;
           gesture.current = null;
           setDx((cur) => (Math.abs(cur) > 56 ? Math.sign(cur) * 88 : 0));
-          if (g && !g.moved && !g.long) onOpen(d.id);
+          if (g && !g.moved && !g.long) {
+            // Tap a finished download (thumbnail or card) to open it
+            // directly; long-press / dots still open details.
+            if (d.state === "completed") openFinishedDownload(d, remove, resume);
+            else onOpen(d.id);
+          }
         }}
         onPointerCancel={() => { clearLong(); gesture.current = null; setDx(0); }}
         onContextMenu={(e) => { e.preventDefault(); onOpen(d.id); }}
       >
         <div className="m-card-top">
           {showThumbs && thumbFor(d.url, d.name)
-            ? <Thumb className="m-card-thumb" src={thumbFor(d.url, d.name) as string} />
+            ? (d.state === "completed"
+              ? <button type="button" className="m-thumb-btn" aria-label={`Open ${d.name}`}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => { e.stopPropagation(); openFinishedDownload(d, remove, resume); }}>
+                  <Thumb className="m-card-thumb" src={thumbFor(d.url, d.name) as string} />
+                </button>
+              : <Thumb className="m-card-thumb" src={thumbFor(d.url, d.name) as string} />)
             : <span className="m-card-kind" aria-hidden="true">
                 {d.source === "torrent" ? <MagnetIcon width={18} height={18} />
                   : d.source === "media" ? <FilmIcon width={18} height={18} />
@@ -752,7 +821,7 @@ function DownloadCard({ d, index = 0, onOpen, showThumbs = true }: { d: ViewDown
               {isPrivateRow(d) ? "Private · " : ""}
               {formatBytes(d.size ?? d.downloaded)}
               {d.source === "torrent" ? " · Torrent" : d.source === "media" ? " · Media" : ""}
-              {` · ${STATE_LABEL[d.state] ?? d.state}`}
+              {` · ${waitingOffline ? "Waiting for connection" : STATE_LABEL[d.state] ?? d.state}`}
               {d.torrent ? ` · ${d.torrent.peers} peers` : hostOf(d.final_url ?? d.url) ? ` · ${hostOf(d.final_url ?? d.url)}` : ""}
             </p>
           </div>
@@ -775,7 +844,9 @@ function DownloadCard({ d, index = 0, onOpen, showThumbs = true }: { d: ViewDown
           label={`Progress: ${d.name}`} done={d.state === "completed"} />
         <p className="m-card-meta mono">
           {d.state === "completed"
-            ? <span className="m-meta-done"><CheckIcon width={13} height={13} /> Completed</span>
+            ? <span className="m-meta-done"><CheckIcon width={13} height={13} /> Completed · Tap to open</span>
+            : waitingOffline
+            ? <span>Waiting for connection — resumes automatically</span>
             : <>
                 <span>{formatBytes(d.downloaded)}{d.size !== null ? ` / ${formatBytes(d.size)}` : ""}</span>
                 {d.progress !== null && <span>{Math.round(d.progress * 100)}%</span>}
@@ -801,7 +872,8 @@ function DetailSheet({ id, onClose }: { id: string; onClose: () => void }) {
   const queues = useStore((s) => s.queues);
   const categories = useStore((s) => s.categories);
   const [assignBusy, setAssignBusy] = useState(false);
-  const segments = useStore((s) => s.segments.filter((x) => x.download_id === id));
+  const allSegments = useStore((s) => s.segments);
+  const segments = useMemo(() => allSegments.filter((x) => x.download_id === id), [allSegments, id]);
   const setSelected = useStore((s) => s.setSelected);
   const [tfiles, setTfiles] = useState<{index:number;path:string[];length:number;downloaded:number;priority:string}[]>([]);
   const [tfilesLoading, setTfilesLoading] = useState(false);
@@ -1129,7 +1201,7 @@ function DetailSheet({ id, onClose }: { id: string; onClose: () => void }) {
         {canResume && <button type="button" className="m-btn m-btn-primary" onClick={() => act(resume(d.id))}>Resume</button>}
         {d.state === "completed" && (
           <button type="button" className="m-btn m-btn-primary"
-            onClick={() => act(getTransport().openFile(d.id))}>Open file</button>
+            onClick={() => openFinishedDownload(d, remove, resume)}>Open file</button>
         )}
         <button type="button" className="m-btn"
           onClick={() => void navigator.clipboard.writeText(d.url)
@@ -1273,6 +1345,7 @@ function MediaForm({ initialUrl, onDone, embedded = false, quick = QUICK_DEFAULT
     const target = (override ?? url).trim();
     if (!target || busy) return;
     if (playBlocksUrl(target)) { setError(PLAY_YOUTUBE_MESSAGE); return; }
+    if (!lastKnownOnline) { setError(OFFLINE_MSG); return; }
     setBusy("probe"); setError("");
     try {
       const res = await getTransport().command<{ probe: MediaProbeInfo; ffmpeg_available?: boolean }>("media_probe", {
@@ -1296,6 +1369,7 @@ function MediaForm({ initialUrl, onDone, embedded = false, quick = QUICK_DEFAULT
     const target = url.trim();
     if (!target || busy) return;
     if (playBlocksUrl(target)) { setError(PLAY_YOUTUBE_MESSAGE); return; }
+    if (!lastKnownOnline) { setError(OFFLINE_MSG); return; }
     if (subsInvalid) { setError("Pick at least one subtitle language, or turn subtitles off."); return; }
     setBusy("download"); setError("");
     try {
@@ -2150,6 +2224,7 @@ const MEDIA_ACTIVE = new Set(["queued", "extracting", "downloading_video", "down
 type MediaJobRow = ReturnType<typeof useStore.getState>["mediaJobs"][number];
 
 function MediaJobCard({ job, index = 0, showThumbs = true }: { job: MediaJobRow; index?: number; showThumbs?: boolean }) {
+  const online = useOnline();
   const refresh = useStore((s) => s.refreshMediaJobs);
   const p = job.progress;
   const pct = p.downloaded_bytes !== null && p.total_bytes
@@ -2163,7 +2238,10 @@ function MediaJobCard({ job, index = 0, showThumbs = true }: { job: MediaJobRow;
     .catch((e: unknown) => toast.error(errText(e)))
     .finally(() => void refresh());
   return (
-    <article className="m-card m-card-static" style={{ "--m-delay": `${Math.min(index, 5) * 0.04}s` } as CSSProperties}>
+    <article className="m-card m-card-static" style={{ "--m-delay": `${Math.min(index, 5) * 0.04}s` } as CSSProperties}
+      onClick={job.state === "done" ? () => openFinishedMedia(job) : undefined}
+      role={job.state === "done" ? "button" : undefined}
+      aria-label={job.state === "done" ? `Open ${title}` : undefined}>
       <div className="m-card-top">
         {thumb
           ? <Thumb className="m-card-thumb" src={thumb} />
@@ -2178,7 +2256,7 @@ function MediaJobCard({ job, index = 0, showThumbs = true }: { job: MediaJobRow;
           <p className="m-card-sub">
             {(p.total_bytes ?? p.downloaded_bytes) !== null
               ? `${formatBytes(p.total_bytes ?? p.downloaded_bytes)} · ` : ""}
-            Media · {MEDIA_STAGE[job.state] ?? job.state}
+            Media · {!online && (active || job.state === "paused") ? "Waiting for connection" : MEDIA_STAGE[job.state] ?? job.state}
             {hostOf(job.url) ? ` · ${hostOf(job.url)}` : ""}
           </p>
         </div>
@@ -2186,7 +2264,7 @@ function MediaJobCard({ job, index = 0, showThumbs = true }: { job: MediaJobRow;
         {(active || job.state === "paused") && (
           <button type="button" className="m-card-toggle"
             aria-label={active ? `Pause ${title}` : `Resume ${title}`}
-            onClick={() => act(active ? "media_pause" : "media_resume")}>
+            onClick={(e) => { e.stopPropagation(); act(active ? "media_pause" : "media_resume"); }}>
             {active ? <PauseIcon width={15} height={15} /> : <PlayIcon width={15} height={15} />}
           </button>
         )}
@@ -2197,7 +2275,9 @@ function MediaJobCard({ job, index = 0, showThumbs = true }: { job: MediaJobRow;
       )}
       <p className="m-card-meta mono">
         {job.state === "done"
-          ? <span className="m-meta-done"><CheckIcon width={13} height={13} /> Completed</span>
+          ? <span className="m-meta-done"><CheckIcon width={13} height={13} /> Completed · Tap to open</span>
+          : !online && (active || job.state === "paused")
+          ? <span>Waiting for connection — resumes automatically</span>
           : <>
               {p.downloaded_bytes !== null && (
                 <span>{formatBytes(p.downloaded_bytes)}{p.total_bytes ? ` / ${formatBytes(p.total_bytes)}` : ""}</span>
@@ -2207,7 +2287,7 @@ function MediaJobCard({ job, index = 0, showThumbs = true }: { job: MediaJobRow;
               {active && p.eta_seconds ? <span>ETA {formatEta(p.eta_seconds)}</span> : null}
             </>}
         {(active || job.state === "paused") && (
-          <button type="button" className="m-meta-action" onClick={() => act("media_cancel")}>Cancel</button>
+          <button type="button" className="m-meta-action" onClick={(e) => { e.stopPropagation(); act("media_cancel"); }}>Cancel</button>
         )}
       </p>
       {job.state === "failed" && job.error_message && <p className="m-card-error">{plainErrorLine({ code: job.error_kind ?? "media_failed", message: job.error_message.split("\n")[0] })}</p>}
@@ -3514,6 +3594,7 @@ function SettingsTab({ quick, onQuick, onOpenPlatforms }: { quick: QuickSettings
         <p className="m-note">
           {IS_PLAY_SAFE ? "Google Play version" : "Full version"} · flavor: {GETRIX_FLAVOR}
         </p>
+        <p className="m-note">🍍 Made in Love with Pineapple</p>
         <p className="m-note">© 2026 Orin Developers</p>
         <div className="m-licenses">
           <p className="m-setting-label">Open-source licenses</p>
@@ -3712,6 +3793,7 @@ export default function MobileApp() {
     s.downloads.filter((d) => ACTIVE.has(d.state)).length
     + s.mediaJobs.filter((j) => MEDIA_ACTIVE.has(j.state)).length);
 
+  const online = useOnline();
   const [tab, setTab] = useState<Tab>("home");
   const [notifOpen, setNotifOpen] = useState(false);
   const { unread: notifUnread } = useNotifications();
@@ -3725,6 +3807,20 @@ export default function MobileApp() {
   useEffect(() => {
     document.documentElement.classList.add("getrix-mobile");
     return () => document.documentElement.classList.remove("getrix-mobile");
+  }, []);
+  // Android connectivity poll: airplane mode / no-network may not fire
+  // WebView online/offline events, so ask the system directly.
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let alive = true;
+    const poll = async () => {
+      const st = await invoke<{ connected?: boolean }>("android_system_status").catch(() => null);
+      if (!alive || typeof st?.connected !== "boolean") return;
+      window.dispatchEvent(new CustomEvent("getrix-connectivity", { detail: st.connected }));
+    };
+    void poll();
+    const id = setInterval(() => void poll(), 4000);
+    return () => { alive = false; clearInterval(id); };
   }, []);
   useEffect(() => { void loadQuickSettings().then(setQuick).catch(() => setQuick(QUICK_DEFAULTS)); }, []);
   // Bell feed: app auto-checks on open (+ daily background job posts the
@@ -3886,6 +3982,7 @@ export default function MobileApp() {
           <div className="m-splash-glass">
             <div className="m-splash-logo"><LogoMark size={88} /></div>
             <div className="m-splash-word">Getrix</div>
+            <div className="m-splash-pineapple">🍍 Made in Love with Pineapple</div>
           </div>
         </div>
       )}
@@ -3904,7 +4001,9 @@ export default function MobileApp() {
         </div>
         <div className="m-header-text">
           <h1>{tab === "home" ? greeting() : TITLES[tab]}</h1>
-          <p className="m-header-sub">{tab === "home"
+          <p className="m-header-sub">{tab === "home" && !online
+            ? "You're offline — finished downloads still open"
+            : tab === "home"
             ? activeCount === 1 ? "1 download in progress"
               : activeCount > 1 ? `${activeCount} downloads in progress`
               : "No downloads in progress"
@@ -3923,6 +4022,13 @@ export default function MobileApp() {
           <p className="m-banner" role="status">
             <AlertIcon width={14} height={14} /> Browser preview — the Getrix backend isn't
             connected, so lists are empty and actions will report unavailable.
+          </p>
+        )}
+        {!online && (
+          <p className="m-banner m-banner-offline" role="status">
+            <AlertIcon width={14} height={14} /> You're offline. Your downloads and history
+            are here — tap a finished file to open it. Active downloads resume
+            automatically when you're back online.
           </p>
         )}
         {startupError && <p className="m-banner m-banner-error" role="alert">{plainErrorLine(startupError, "Getrix couldn't start")}</p>}

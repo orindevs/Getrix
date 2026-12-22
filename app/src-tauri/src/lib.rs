@@ -670,6 +670,8 @@ fn snapshot_thread(app: tauri::AppHandle) {
     let mut fgs_at = Instant::now() - Duration::from_secs(10);
     #[cfg(target_os = "android")]
     let mut wifi_paused: HashSet<String> = HashSet::new();
+    let mut offline_paused: HashSet<String> = HashSet::new();
+    let mut offline_media_paused: HashSet<String> = HashSet::new();
     #[cfg(target_os = "android")]
     let mut prev_media_states: HashMap<String, String> = HashMap::new();
     #[cfg(target_os = "android")]
@@ -1022,6 +1024,46 @@ fn snapshot_thread(app: tauri::AppHandle) {
                         "resume" | "retry" => { let _ = manager.resume(&t); }
                         "cancel" => { let _ = manager.cancel(&t); }
                         _ => {}
+                    }
+                }
+            }
+            // Offline: pause active downloads (they show "Waiting for
+            // connection" in the UI) and auto-resume when back online.
+            // Only downloads we paused here are resumed — a user's own
+            // pause is never undone.
+            {
+                let status = dm_media::android::system_status();
+                let connected = status["connected"].as_bool();
+                if connected == Some(false) {
+                    for r in &rows {
+                        if matches!(r["state"].as_str(), Some("downloading" | "probing")) {
+                            if let Some(id) = r["id"].as_str() {
+                                if manager.pause(id).is_ok() {
+                                    offline_paused.insert(id.to_owned());
+                                }
+                            }
+                        }
+                    }
+                    if let Ok(media) = dispatch_command(&manager, "media_jobs", &json!({})) {
+                        if let Some(items) = media["items"].as_array() {
+                            for job in items {
+                                let state = job["state"].as_str().unwrap_or("");
+                                if matches!(state, "extracting" | "downloading_video" | "downloading_audio") {
+                                    if let Some(id) = job["id"].as_str() {
+                                        if dispatch_command(&manager, "media_pause", &json!({"id": id})).is_ok() {
+                                            offline_media_paused.insert(id.to_owned());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if connected == Some(true) {
+                    for id in offline_paused.drain().collect::<Vec<_>>() {
+                        let _ = manager.resume(&id);
+                    }
+                    for id in offline_media_paused.drain().collect::<Vec<_>>() {
+                        let _ = dispatch_command(&manager, "media_resume", &json!({"id": id}));
                     }
                 }
             }
@@ -2267,10 +2309,81 @@ fn open_file(
             "download has no file name yet",
         )));
     };
-    let path = contained_download_file(&row.save_path, &filename)?;
+    let path = contained_download_file(&row.save_path, &filename).map_err(|_| {
+        dm_err_value(DmError::new("file_missing", "This file is no longer on your device"))
+    })?;
+    #[cfg(target_os = "android")]
+    {
+        let _ = &app;
+        if dm_media::android::open_file_path(&path.to_string_lossy()) {
+            return Ok(());
+        }
+        return Err(dm_err_value(DmError::new(
+            "no_app",
+            "No app on this device can open this file",
+        )));
+    }
+    #[cfg(not(target_os = "android"))]
     app.opener()
         .open_path(path.to_string_lossy().into_owned(), None::<&str>)
-        .map_err(|e| dm_err_value(DmError::new("open_failed", e.to_string())))
+        .map_err(|_| {
+            dm_err_value(DmError::new(
+                "no_app",
+                "No app on this device can open this file",
+            ))
+        })
+}
+
+/// Open a finished media (yt-dlp) job's file in the system
+/// player/viewer. Works offline; missing file -> file_missing.
+#[tauri::command]
+fn open_media_file(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), Value> {
+    require_window(&window, &["main"])?;
+    check_id(&id)?;
+    let manager = state.manager().map_err(dm_err_value)?;
+    let media = dispatch_command(&manager, "media_jobs", &json!({})).map_err(dm_err_value)?;
+    let final_path = media["items"].as_array().and_then(|items| {
+        items.iter()
+            .find(|j| j["id"].as_str() == Some(id.as_str()))
+            .and_then(|j| j["final_path"].as_str().map(str::to_owned))
+    });
+    let Some(final_path) = final_path else {
+        return Err(dm_err_value(DmError::new(
+            "file_missing",
+            "This file is no longer on your device",
+        )));
+    };
+    if !Path::new(&final_path).is_file() {
+        return Err(dm_err_value(DmError::new(
+            "file_missing",
+            "This file is no longer on your device",
+        )));
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = &app;
+        if dm_media::android::open_file_path(&final_path) {
+            return Ok(());
+        }
+        return Err(dm_err_value(DmError::new(
+            "no_app",
+            "No app on this device can open this file",
+        )));
+    }
+    #[cfg(not(target_os = "android"))]
+    app.opener()
+        .open_path(final_path, None::<&str>)
+        .map_err(|_| {
+            dm_err_value(DmError::new(
+                "no_app",
+                "No app on this device can open this file",
+            ))
+        })
 }
 
 #[tauri::command]
@@ -3584,6 +3697,7 @@ pub fn run() {
             disk_free,
             app_info,
             open_file,
+            open_media_file,
             reveal_in_folder,
             reveal_extension_files,
             set_autostart,
