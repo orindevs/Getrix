@@ -10,7 +10,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSPrope
 import { invoke } from "@tauri-apps/api/core";
 import { Toaster, toast } from "sonner";
 import { formatBytes, formatEta, formatSpeed, hostOf } from "../../lib/format";
-import { GETRIX_FLAVOR, IS_PLAY_SAFE, PLAY_YOUTUBE_MESSAGE, SUPPORTED_PLATFORMS, playBlocksUrl, type Platform } from "../../lib/platform";
+import { GETRIX_FLAVOR, IS_IOS_SAFE, IS_PLAY_SAFE, IOS_PLATFORMS, PLAY_YOUTUBE_MESSAGE, SUPPORTED_PLATFORMS, playBlocksUrl, type Platform } from "../../lib/platform";
 import { resolveThemePref, useStore } from "../../lib/store";
 import { errText, getTransport, isTauriRuntime } from "../../lib/transport";
 import { plainError, plainErrorLine } from "../../lib/plainError";
@@ -302,28 +302,30 @@ function PlatformsSheet({ onClose, onPick }: {
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState<string>("All");
   const q = query.trim().toLowerCase();
-  const visible = SUPPORTED_PLATFORMS.filter((pl) =>
+  const visible = (IS_IOS_SAFE ? IOS_PLATFORMS : SUPPORTED_PLATFORMS).filter((pl) =>
     (category === "All" || pl.category === category)
     && (!q || pl.name.toLowerCase().includes(q) || pl.domain.includes(q)
       || pl.blurb.toLowerCase().includes(q)));
   return (
-    <Sheet title="Supported platforms" onClose={onClose}>
+    <Sheet title={IS_IOS_SAFE ? "Supported sources" : "Supported platforms"} onClose={onClose}>
       <p className="m-note">
-        {IS_PLAY_SAFE
-          ? "Media links from these platforms work in this version. Direct file links and torrents always work too."
-          : "Featured platforms below — the Full version also supports the full yt-dlp site list (1,000+ sites, including YouTube). Direct file links and torrents always work too."}
+        {IS_IOS_SAFE
+          ? "Direct file links always work. Media pages from these public archives also work, with thumbnail and title fetched in the app."
+          : IS_PLAY_SAFE
+            ? "Media links from these platforms work in this version. Direct file links and torrents always work too."
+            : "Featured platforms below — the Full version also supports the full yt-dlp site list (1,000+ sites, including YouTube). Direct file links and torrents always work too."}
       </p>
       <label className="m-field">
-        <span>Search platforms</span>
+        <span>{IS_IOS_SAFE ? "Search sources" : "Search platforms"}</span>
         <span className="m-input-row">
           <input value={query} autoCapitalize="off" autoCorrect="off"
-            placeholder="Search — e.g. TikTok, archive, GIF"
-            aria-label="Search platforms"
+            placeholder={IS_IOS_SAFE ? "Search — e.g. archive, commons" : "Search — e.g. TikTok, archive, GIF"}
+            aria-label={IS_IOS_SAFE ? "Search sources" : "Search platforms"}
             onChange={(e) => setQuery(e.target.value)} />
         </span>
       </label>
       <div className="m-chip-row" role="radiogroup" aria-label="Platform category">
-        {["All", ...PLATFORM_CATEGORIES].map((c) => (
+        {(IS_IOS_SAFE ? ["All", "Open & archive"] : ["All", ...PLATFORM_CATEGORIES]).map((c) => (
           <button key={c} type="button" role="radio" aria-checked={category === c}
             className={category === c ? "m-chip m-chip-on" : "m-chip"}
             onClick={() => setCategory(c)}>{c}</button>
@@ -331,9 +333,11 @@ function PlatformsSheet({ onClose, onPick }: {
       </div>
       {visible.length === 0 && (
         <p className="m-note" role="status">
-          No platform matches “{query}”.{IS_PLAY_SAFE
-            ? " If it isn't listed, media links from it won't work in this version — direct file links still do."
-            : " It may still work — Full supports the full yt-dlp list. Paste the link in Add to try."}
+          No source matches “{query}”.{IS_IOS_SAFE
+            ? " Direct file links still work — paste one in Add."
+            : IS_PLAY_SAFE
+              ? " If it isn't listed, media links from it won't work in this version — direct file links still do."
+              : " It may still work — Full supports the full yt-dlp list. Paste the link in Add to try."}
         </p>
       )}
       <div className="m-platform-list">
@@ -352,7 +356,7 @@ function PlatformsSheet({ onClose, onPick }: {
       </div>
       <p className="m-note m-platform-rights">
         Only download content you own or have permission to save. Respect
-        each platform's terms and other people's rights.
+        each source's terms and other people's rights.
       </p>
     </Sheet>
   );
@@ -725,6 +729,10 @@ function DownloadCard({ d, index = 0, onOpen, showThumbs = true }: { d: ViewDown
   const longTimer = useRef<number | undefined>(undefined);
 
   const online = useOnline();
+  const cardThumb = useFileThumb("download", d.id,
+    showThumbs && d.state === "completed"
+      && ["video", "image", "audio"].includes(fileKind(d.filename ?? d.name)),
+    showThumbs ? thumbFor(d.url, d.name) : null, d.url);
   const isActive = ACTIVE.has(d.state);
   const waitingOffline = !online && (isActive || d.state === "paused");
   const canResume = d.state === "paused" || d.state === "failed" || d.state === "cancelled";
@@ -797,14 +805,14 @@ function DownloadCard({ d, index = 0, onOpen, showThumbs = true }: { d: ViewDown
         onContextMenu={(e) => { e.preventDefault(); onOpen(d.id); }}
       >
         <div className="m-card-top">
-          {showThumbs && thumbFor(d.url, d.name)
+          {showThumbs && cardThumb
             ? (d.state === "completed"
               ? <button type="button" className="m-thumb-btn" aria-label={`Open ${d.name}`}
                   onPointerDown={(e) => e.stopPropagation()}
                   onClick={(e) => { e.stopPropagation(); openFinishedDownload(d, remove, resume); }}>
-                  <Thumb className="m-card-thumb" src={thumbFor(d.url, d.name) as string} />
+                  <Thumb className="m-card-thumb" src={cardThumb} />
                 </button>
-              : <Thumb className="m-card-thumb" src={thumbFor(d.url, d.name) as string} />)
+              : <Thumb className="m-card-thumb" src={cardThumb} />)
             : <span className="m-card-kind" aria-hidden="true">
                 {d.source === "torrent" ? <MagnetIcon width={18} height={18} />
                   : d.source === "media" ? <FilmIcon width={18} height={18} />
@@ -862,6 +870,142 @@ function DownloadCard({ d, index = 0, onOpen, showThumbs = true }: { d: ViewDown
         </p>
         {d.state === "failed" && d.error && <p className="m-card-error">{plainErrorLine(d.error)}</p>}
       </article>
+    </div>
+  );
+}
+
+
+/** Real thumbnail: remote URL first, else a frame extracted from the
+ *  finished file by the native side (cached), icon only as fallback. */
+function useFileThumb(kind: "download" | "media", id: string, enabled: boolean,
+  existing: string | null, cacheKey: string): string | null {
+  const [thumb, setThumb] = useState<string | null>(existing);
+  useEffect(() => { if (existing) setThumb(existing); }, [existing]);
+  useEffect(() => {
+    if (!enabled || existing || !isTauriRuntime()) return;
+    let live = true;
+    void invoke<{ thumbnail: string | null }>("file_action",
+      { kind, id, action: "thumbnail", newName: null })
+      .then((r) => {
+        if (live && r?.thumbnail) {
+          setThumb(r.thumbnail);
+          saveThumb(cacheKey, r.thumbnail);
+        }
+      })
+      .catch(() => { /* icon fallback stays */ });
+    return () => { live = false; };
+  }, [kind, id, enabled, existing, cacheKey]);
+  return thumb;
+}
+
+type FileActionResult = {
+  name?: string; path?: string | null; location?: string;
+  size?: number | null; exists?: boolean; opened?: boolean;
+};
+function fileAction(kind: "download" | "media", id: string, action: string,
+  newName?: string): Promise<FileActionResult> {
+  return invoke<FileActionResult>("file_action",
+    { kind, id, action, newName: newName ?? null });
+}
+
+/** Finished-file actions (1.0.4): Share, Rename, Open location,
+ *  Details, Re-download, Remove from history, Delete file.
+ *  Open + Copy link live beside it in the detail sheets. */
+function FileActionsBlock({ kind, id, name, url, finished, onClose, onChanged, showRemoveDelete = true }: {
+  kind: "download" | "media"; id: string; name: string; url: string;
+  finished: boolean; onClose: () => void; onChanged: () => void;
+  showRemoveDelete?: boolean;
+}) {
+  const askConfirm = useStore((s) => s.askConfirm);
+  const [renaming, setRenaming] = useState(false);
+  const [newName, setNewName] = useState(name);
+  const [details, setDetails] = useState<FileActionResult | null>(null);
+  const [busy, setBusy] = useState("");
+  const run = (label: string, p: Promise<unknown>, ok?: string) => {
+    setBusy(label);
+    void p.then(() => { if (ok) toast.success(ok); onChanged(); })
+      .catch((e: unknown) => toast.error(plainErrorLine(e, "That didn't work")))
+      .finally(() => setBusy(""));
+  };
+  if (!finished) return null;
+  return (
+    <div className="m-detail-section" aria-label="File actions">
+      <p className="m-setting-label">File</p>
+      <div className="m-btn-row">
+        <button type="button" className="m-btn" disabled={busy !== ""}
+          onClick={() => run("share", fileAction(kind, id, "share"))}>Share</button>
+        <button type="button" className="m-btn" disabled={busy !== ""}
+          onClick={() => { setNewName(name); setRenaming((v) => !v); }}>Rename</button>
+        <button type="button" className="m-btn" disabled={busy !== ""}
+          onClick={() => run("loc", fileAction(kind, id, "open_location").then((r) => {
+            toast.info(`Saved in ${r.location ?? "Downloads/Getrix"}`,
+              { description: r.opened ? undefined : "Open your Files app → Downloads → Getrix" });
+          }))}>
+          <FolderIcon width={14} height={14} /> Open folder
+        </button>
+      </div>
+      {renaming && (
+        <div className="m-field">
+          <span>New name</span>
+          <span className="m-input-row">
+            <input value={newName} aria-label="New file name" autoCapitalize="off"
+              autoCorrect="off" spellCheck={false}
+              onChange={(e) => setNewName(e.target.value)} />
+            <button type="button" className="m-btn m-btn-small m-btn-primary"
+              disabled={busy !== "" || !newName.trim()}
+              onClick={() => run("rename",
+                fileAction(kind, id, "rename", newName.trim())
+                  .then(() => setRenaming(false)), "Renamed")}>
+              Save
+            </button>
+          </span>
+          <p className="m-note">Renames the file in Downloads/Getrix and in this list.</p>
+        </div>
+      )}
+      <div className="m-btn-row">
+        <button type="button" className="m-btn" disabled={busy !== ""}
+          onClick={() => run("details", fileAction(kind, id, "details").then(setDetails))}>
+          Details
+        </button>
+        <button type="button" className="m-btn" disabled={busy !== "" || !url}
+          onClick={() => {
+            if (kind === "media") {
+              run("redownload", getTransport().command("media_download",
+                { url, preset: "best", mode: "delegate" }), "Re-download started");
+            } else {
+              run("redownload", getTransport().command("resume", { id }),
+                "Re-download started");
+            }
+          }}>
+          <RetryIcon width={14} height={14} /> Re-download
+        </button>
+      </div>
+      {details && (
+        <dl className="m-detail-rows">
+          <div><dt>Name</dt><dd className="mono">{details.name || name}</dd></div>
+          <div><dt>Location</dt><dd className="mono">{details.location ?? "Downloads/Getrix"}</dd></div>
+          <div><dt>Size</dt><dd className="mono">{details.size != null ? formatBytes(details.size) : "—"}</dd></div>
+          <div><dt>On device</dt><dd className="mono">{details.exists ? "Yes" : "No — moved or deleted"}</dd></div>
+          {url && <div><dt>Link</dt><dd className="mono">{hostOf(url) || url}</dd></div>}
+        </dl>
+      )}
+      {showRemoveDelete && (
+        <div className="m-btn-row">
+          <button type="button" className="m-btn" onClick={() => askConfirm({
+            title: "Remove from history?",
+            body: "The entry is removed; the downloaded file stays on this device.",
+            confirmLabel: "Remove",
+            onConfirm: () => { onClose(); run("remove", fileAction(kind, id, "remove_history")); },
+          })}>Remove from history</button>
+          <button type="button" className="m-btn m-btn-danger" onClick={() => askConfirm({
+            title: "Delete file?",
+            body: "The file in Downloads/Getrix and this entry are deleted. This cannot be undone.",
+            confirmLabel: "Delete",
+            danger: true,
+            onConfirm: () => { onClose(); run("delete", fileAction(kind, id, "delete_file")); },
+          })}>Delete file</button>
+        </div>
+      )}
     </div>
   );
 }
@@ -951,14 +1095,14 @@ function DetailSheet({ id, onClose }: { id: string; onClose: () => void }) {
   }
   const isActive = ACTIVE.has(d.state);
   const canResume = d.state === "paused" || d.state === "failed" || d.state === "cancelled";
-  const act = (p: Promise<void>) => void p.catch((e: unknown) => toast.error(errText(e)));
+  const act = (p: Promise<void>) => void p.catch((e: unknown) => toast.error(plainErrorLine(e, "That didn't work")));
   const rows: [string, string][] = [
     ["Status", STATE_LABEL[d.state] ?? d.state],
     ["Downloaded", `${formatBytes(d.downloaded)}${d.size !== null ? ` of ${formatBytes(d.size)}` : ""}`],
     ["Speed", isActive ? formatSpeed(d.torrent?.down_speed ?? d.speedBps) : "—"],
     ["ETA", d.etaSeconds !== null && isActive ? formatEta(d.etaSeconds) : "—"],
     ["Source", hostOf(d.final_url ?? d.url) || d.source],
-    ["Saved to", d.save_path || "—"],
+    ["Saved to", "Downloads/Getrix"],
     ["Connections", d.source === "torrent" ? "—" : `${d.connections} segment${d.connections === 1 ? "" : "s"}`],
     ["Speed limit", d.speed_limit_bps > 0 ? formatSpeed(d.speed_limit_bps) : "Unlimited"],
     ["Queue", queues.find((q) => q.id === d.queue_id)?.name ?? "—"],
@@ -1086,7 +1230,7 @@ function DetailSheet({ id, onClose }: { id: string; onClose: () => void }) {
               <p className={checksumResult.match === true ? "m-match-ok"
                 : checksumResult.match === false ? "m-match-bad" : "m-note"}>
                 {checksumResult.match === true
-                  ? `✓ ${checksumResult.algorithm} matches the expected checksum`
+                  ? `${checksumResult.algorithm} matches the expected checksum`
                   : checksumResult.match === false
                     ? `✗ ${checksumResult.algorithm} does not match — the file differs from the expected checksum`
                     : `${checksumResult.algorithm} computed`}
@@ -1201,6 +1345,9 @@ function DetailSheet({ id, onClose }: { id: string; onClose: () => void }) {
           {plainError(d.error).technical && <p className="m-note mono">{plainError(d.error).technical}</p>}
         </div>
       )}
+      <FileActionsBlock kind="download" id={d.id} name={d.filename ?? d.name}
+        url={d.url} finished={d.state === "completed"} onClose={onClose}
+        onChanged={() => {}} showRemoveDelete={false} />
       <div className="m-btn-row">
         {isActive && <button type="button" className="m-btn m-btn-primary" onClick={() => act(pause(d.id))}>Pause</button>}
         {canResume && <button type="button" className="m-btn m-btn-primary" onClick={() => act(resume(d.id))}>Resume</button>}
@@ -1218,11 +1365,11 @@ function DetailSheet({ id, onClose }: { id: string; onClose: () => void }) {
       <div className="m-btn-row">
         {isActive && <button type="button" className="m-btn" onClick={() => act(cancel(d.id))}>Cancel download</button>}
         <button type="button" className="m-btn" onClick={() => askConfirm({
-          title: "Remove from list?",
+          title: "Remove from history?",
           body: "The entry is removed; the downloaded file stays on this device.",
           confirmLabel: "Remove",
           onConfirm: () => { onClose(); act(remove([d.id], false)); },
-        })}>Remove from list</button>
+        })}>Remove from history</button>
         <button type="button" className="m-btn m-btn-danger" onClick={() => askConfirm({
           title: "Delete file too?",
           body: "The entry and its downloaded file are deleted. This cannot be undone.",
@@ -1241,9 +1388,9 @@ function DetailSheet({ id, onClose }: { id: string; onClose: () => void }) {
 // and hints fall back to honest combined-file wording.
 function mediaPresets(ffmpeg: boolean) {
   return ffmpeg ? [
-    { id: "best", label: "Best", hint: "Highest quality video with audio, merged" },
-    { id: "1080p", label: "1080p", hint: "Up to 1080p video with audio, merged" },
-    { id: "720p", label: "720p", hint: "Up to 720p video with audio, merged" },
+    { id: "best", label: "Best", hint: IS_IOS_SAFE ? "Highest quality combined video and audio" : "Highest quality video with audio, merged" },
+    { id: "1080p", label: "1080p", hint: IS_IOS_SAFE ? "Up to 1080p combined video and audio" : "Up to 1080p video with audio, merged" },
+    { id: "720p", label: "720p", hint: IS_IOS_SAFE ? "Up to 720p combined video and audio" : "Up to 720p video with audio, merged" },
     { id: "audio", label: "Audio", hint: "Audio only" },
   ] : [
     { id: "best", label: "Best", hint: "Best combined file with audio (no merging on this device)" },
@@ -1293,7 +1440,7 @@ function MediaForm({ initialUrl, onDone, embedded = false, quick = QUICK_DEFAULT
   const [splitChapters, setSplitChapters] = useState(false);
   const [embedThumb, setEmbedThumb] = useState(false);
   const [sponsorBlock, setSponsorBlock] = useState(false);
-  const [nameTemplate, setNameTemplate] = useState("title_id");
+  const [nameTemplate, setNameTemplate] = useState("title_site");
   const [probe, setProbe] = useState<MediaProbeInfo | null>(null);
   const [formatId, setFormatId] = useState<string | null>(null);
   const [busy, setBusy] = useState<"probe" | "download" | "playlist" | null>(null);
@@ -1383,6 +1530,7 @@ function MediaForm({ initialUrl, onDone, embedded = false, quick = QUICK_DEFAULT
         : { url: target, preset, ...(preset === "1080p" || preset === "720p" ? { merge_output_format: "mp4" } : {}) };
       await getTransport().command("media_download", {
         ...payload,
+        title: probe?.title ?? undefined, thumbnail: probe?.thumbnail ?? undefined,
         embed_thumbnail: embedThumb, split_chapters: splitChapters, sponsorblock: sponsorBlock, output_template: nameTemplate,
         ...subtitlePayload(), mode: "delegate", private: privateMode,
       });
@@ -1407,6 +1555,8 @@ function MediaForm({ initialUrl, onDone, embedded = false, quick = QUICK_DEFAULT
       try {
         await getTransport().command("media_download", {
           url: entryUrl, preset,
+          title: entry.title ?? undefined,
+          thumbnail: (entry as { thumbnail?: string | null }).thumbnail ?? probe?.thumbnail ?? undefined,
           ...(preset === "1080p" || preset === "720p" ? { merge_output_format: "mp4" } : {}),
           embed_thumbnail: embedThumb, split_chapters: splitChapters, sponsorblock: sponsorBlock, output_template: nameTemplate,
           ...subtitlePayload(), mode: "delegate", private: privateMode,
@@ -1548,7 +1698,7 @@ function MediaForm({ initialUrl, onDone, embedded = false, quick = QUICK_DEFAULT
       </div>
       <p className="m-label">File name</p>
       <div className="m-chip-row" role="radiogroup" aria-label="File name template">
-        {([["title_id","Title [id]"],["title","Title"],["channel_title","Channel – Title"],["date_title","Date – Title"]] as [string,string][]).map(([id,label]) => (
+        {([["title_site","Title – Website"],["title_id","Title [id]"],["title","Title"],["channel_title","Channel – Title"],["date_title","Date – Title"]] as [string,string][]).map(([id,label]) => (
           <button key={id} type="button" role="radio" aria-checked={nameTemplate === id}
             className={nameTemplate === id ? "m-chip m-chip-on" : "m-chip"}
             onClick={() => setNameTemplate(id)}>{label}</button>
@@ -2094,7 +2244,7 @@ function AddSheet({ initialUrl, initialFile, onClose, quick = QUICK_DEFAULTS, so
           <span className="m-input-row">
             <textarea
               value={text} rows={2} autoCapitalize="off" autoCorrect="off"
-              placeholder={IS_PLAY_SAFE ? "Social media, magnet, .torrent or https://…/file.zip" : "YouTube, magnet, .torrent or https://…/file.zip"}
+              placeholder={IS_IOS_SAFE ? "Direct link or public archive media…" : IS_PLAY_SAFE ? "Social media, magnet, .torrent or https://…/file.zip" : "YouTube, magnet, .torrent or https://…/file.zip"}
               onChange={(e) => { setText(e.target.value); setFile(null); setOverride(null); setError(""); }}
             />
             <button type="button" className="m-btn m-btn-small"
@@ -2105,12 +2255,14 @@ function AddSheet({ initialUrl, initialFile, onClose, quick = QUICK_DEFAULTS, so
             </button>
           </span>
         </label>
+        {!IS_IOS_SAFE && (
         <label className="m-field">
           <span>…or a .torrent file</span>
           <input type="file" accept=".torrent,application/x-bittorrent"
             onChange={(e) => { setFile(e.target.files?.[0] ?? null); setOverride(null); setError(""); }} />
           {file && <span className="m-note">{file.name} · {formatBytes(file.size)}</span>}
         </label>
+        )}
         {detected && (
           <p className="m-detected" role="status">
             {detected.kind === "media" ? <FilmIcon width={16} height={16} />
@@ -2120,16 +2272,16 @@ function AddSheet({ initialUrl, initialFile, onClose, quick = QUICK_DEFAULTS, so
           </p>
         )}
         {!detected && !file && (
-          <p className="m-note">One link is all it takes — Getrix works out whether it's a video, a torrent or a file, and fetches the quality options for you.</p>
+          <p className="m-note">{IS_IOS_SAFE ? "Paste a direct file link, or a public archive media page — Getrix fetches its thumbnail, title and format options." : "One link is all it takes — Getrix works out whether it's a video, a torrent or a file, and fetches the quality options for you."}</p>
         )}
         {onOpenPlatforms && (
           <button type="button" className="m-btn m-btn-block" onClick={onOpenPlatforms}>
-            <GridIcon width={16} height={16} /> Supported platforms
+            <GridIcon width={16} height={16} /> {IS_IOS_SAFE ? "Supported sources" : "Supported platforms"}
           </button>
         )}
         {detected && (
           <div className="m-segmented" role="tablist" aria-label="Download type">
-            {([["media", "Media"], ["torrent", "Torrent"], ["direct", "Direct"]] as [AddKind, string][]).map(([k, label]) => (
+            {(IS_IOS_SAFE ? [["media", "Media"], ["direct", "Direct"]] as [AddKind, string][] : [["media", "Media"], ["torrent", "Torrent"], ["direct", "Direct"]] as [AddKind, string][]).map(([k, label]) => (
               <button key={k} type="button" role="tab" aria-selected={kind === k}
                 className={kind === k ? "m-seg m-seg-on" : "m-seg"}
                 onClick={() => { setOverride(k === detected.kind ? null : k); setError(""); }}>
@@ -2176,7 +2328,7 @@ function AddSheet({ initialUrl, initialFile, onClose, quick = QUICK_DEFAULTS, so
         </div>
       )}
 
-      {pageUrl && kind !== "torrent" && (
+      {!IS_IOS_SAFE && pageUrl && kind !== "torrent" && (
         <SiteGrabPanel key={pageUrl} url={pageUrl} assignParams={assignParams} onDone={done} />
       )}
       {kind && (
@@ -2230,25 +2382,56 @@ const MEDIA_ACTIVE = new Set(["queued", "extracting", "downloading_video", "down
 
 type MediaJobRow = ReturnType<typeof useStore.getState>["mediaJobs"][number];
 
-function MediaJobCard({ job, index = 0, showThumbs = true }: { job: MediaJobRow; index?: number; showThumbs?: boolean }) {
+function MediaJobCard({ job, index = 0, showThumbs = true, onOpen }: {
+  job: MediaJobRow; index?: number; showThumbs?: boolean;
+  onOpen?: (id: string) => void;
+}) {
   const online = useOnline();
   const refresh = useStore((s) => s.refreshMediaJobs);
   const p = job.progress;
-  const pct = p.downloaded_bytes !== null && p.total_bytes
-    ? Math.min(1, p.downloaded_bytes / p.total_bytes)
-    : p.fragment_index !== null && p.fragment_count
-      ? Math.min(1, p.fragment_index / p.fragment_count) : null;
-  const title = job.final_path?.split(/[\\/]/).pop() || p.filename || hostOf(job.url) || "Media";
+  // Weighted overall % from the core (video+audio+merge, monotonic);
+  // raw per-stream bytes jumped ~50% -> complete (1.0.4 fix).
+  const pct = job.state === "done" ? 1
+    : p.overall_percent != null ? Math.min(1, Math.max(0, p.overall_percent / 100))
+    : p.downloaded_bytes !== null && p.total_bytes
+      ? Math.min(1, p.downloaded_bytes / p.total_bytes)
+      : p.fragment_index !== null && p.fragment_count
+        ? Math.min(1, p.fragment_index / p.fragment_count) : null;
+  const fileName = job.final_path?.split(/[\\/]/).pop() || null;
+  const title = job.title || fileName || p.filename?.split(/[\\/]/).pop()
+    || hostOf(job.url) || "Media";
   const active = MEDIA_ACTIVE.has(job.state);
-  const thumb = showThumbs ? thumbFor(job.url, title) : null;
+  const remoteThumb = showThumbs ? (job.thumbnail ?? thumbFor(job.url, title)) : null;
+  const thumb = useFileThumb("media", job.id,
+    showThumbs && job.state === "done", remoteThumb, job.url);
+  useEffect(() => {
+    if (job.thumbnail) saveThumb(job.url, job.thumbnail, title);
+  }, [job.url, job.thumbnail, title]);
+  const longTimer = useRef<number | undefined>(undefined);
+  const longFired = useRef(false);
   const act = (cmd: string) => void getTransport().command(cmd, { id: job.id })
-    .catch((e: unknown) => toast.error(errText(e)))
+    .catch((e: unknown) => toast.error(plainErrorLine(e, "That didn't work")))
     .finally(() => void refresh());
+  const phase = p.phase ?? MEDIA_STAGE[job.state] ?? job.state;
   return (
     <article className="m-card m-card-static" style={{ "--m-delay": `${Math.min(index, 5) * 0.04}s` } as CSSProperties}
-      onClick={job.state === "done" ? () => openFinishedMedia(job) : undefined}
-      role={job.state === "done" ? "button" : undefined}
-      aria-label={job.state === "done" ? `Open ${title}` : undefined}>
+      onPointerDown={() => {
+        longFired.current = false;
+        longTimer.current = window.setTimeout(() => {
+          longFired.current = true;
+          onOpen?.(job.id);
+        }, 550);
+      }}
+      onPointerUp={() => { if (longTimer.current) window.clearTimeout(longTimer.current); }}
+      onPointerCancel={() => { if (longTimer.current) window.clearTimeout(longTimer.current); }}
+      onContextMenu={(e) => { e.preventDefault(); onOpen?.(job.id); }}
+      onClick={() => {
+        if (longFired.current) return;
+        if (job.state === "done") openFinishedMedia(job);
+        else onOpen?.(job.id);
+      }}
+      role="button"
+      aria-label={job.state === "done" ? `Open ${title}` : `Details for ${title}`}>
       <div className="m-card-top">
         {thumb
           ? <Thumb className="m-card-thumb" src={thumb} />
@@ -2263,22 +2446,27 @@ function MediaJobCard({ job, index = 0, showThumbs = true }: { job: MediaJobRow;
           <p className="m-card-sub">
             {(p.total_bytes ?? p.downloaded_bytes) !== null
               ? `${formatBytes(p.total_bytes ?? p.downloaded_bytes)} · ` : ""}
-            Media · {!online && (active || job.state === "paused") ? "Waiting for connection" : MEDIA_STAGE[job.state] ?? job.state}
+            {job.site_name ?? "Media"} · {!online && (active || job.state === "paused") ? "Waiting for connection" : phase}
             {hostOf(job.url) ? ` · ${hostOf(job.url)}` : ""}
           </p>
         </div>
-        <ProgressRing value={job.state === "done" ? 1 : pct} done={job.state === "done"} />
+        <ProgressRing value={pct} done={job.state === "done"} />
         {(active || job.state === "paused") && (
           <button type="button" className="m-card-toggle"
             aria-label={active ? `Pause ${title}` : `Resume ${title}`}
+            onPointerDown={(e) => e.stopPropagation()}
             onClick={(e) => { e.stopPropagation(); act(active ? "media_pause" : "media_resume"); }}>
             {active ? <PauseIcon width={15} height={15} /> : <PlayIcon width={15} height={15} />}
           </button>
         )}
+        <button type="button" className="m-icon-btn m-card-dots" aria-label={`Details for ${title}`}
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => { e.stopPropagation(); onOpen?.(job.id); }}>
+          <DotsIcon width={18} height={18} />
+        </button>
       </div>
       {(active || job.state === "paused" || job.state === "done") && (
-        <ProgressBar value={job.state === "done" ? 1 : pct}
-          label={`Progress: ${title}`} done={job.state === "done"} />
+        <ProgressBar value={pct} label={`Progress: ${title}`} done={job.state === "done"} />
       )}
       <p className="m-card-meta mono">
         {job.state === "done"
@@ -2289,16 +2477,124 @@ function MediaJobCard({ job, index = 0, showThumbs = true }: { job: MediaJobRow;
               {p.downloaded_bytes !== null && (
                 <span>{formatBytes(p.downloaded_bytes)}{p.total_bytes ? ` / ${formatBytes(p.total_bytes)}` : ""}</span>
               )}
-              {pct !== null && active && <span>{Math.round(pct * 100)}%</span>}
+              {pct !== null && (active || job.state === "paused") && <span>{Math.round(pct * 100)}%</span>}
+              {active && <span>{phase}</span>}
               {active && p.speed ? <span>{formatSpeed(p.speed)}</span> : null}
               {active && p.eta_seconds ? <span>ETA {formatEta(p.eta_seconds)}</span> : null}
             </>}
         {(active || job.state === "paused") && (
-          <button type="button" className="m-meta-action" onClick={(e) => { e.stopPropagation(); act("media_cancel"); }}>Cancel</button>
+          <button type="button" className="m-meta-action"
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => { e.stopPropagation(); act("media_cancel"); }}>Cancel</button>
+        )}
+        {(job.state === "failed" || job.state === "cancelled") && (
+          <button type="button" className="m-meta-action"
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              void getTransport().command("media_download",
+                { url: job.url, preset: "best", mode: "delegate",
+                  title: job.title ?? undefined, thumbnail: job.thumbnail ?? undefined })
+                .then(() => toast.success("Download started again"))
+                .catch((err: unknown) => toast.error(plainErrorLine(err, "Couldn't retry")))
+                .finally(() => void refresh());
+            }}>Retry</button>
         )}
       </p>
       {job.state === "failed" && job.error_message && <p className="m-card-error">{plainErrorLine({ code: job.error_kind ?? "media_failed", message: job.error_message.split("\n")[0] })}</p>}
     </article>
+  );
+}
+
+/** Media detail sheet: thumbnail, phase/progress, and every finished
+ *  file action (Open/Share/Rename/Delete/Remove/Copy/Re-download). */
+function MediaDetailSheet({ id, onClose }: { id: string; onClose: () => void }) {
+  const job = useStore((s) => s.mediaJobs.find((j) => j.id === id));
+  const refresh = useStore((s) => s.refreshMediaJobs);
+  const fileName = job?.final_path?.split(/[\\/]/).pop() ?? "";
+  const title = job?.title || fileName || "Media download";
+  const thumb = useFileThumb("media", id, job?.state === "done",
+    job?.thumbnail ?? (job ? thumbFor(job.url, title) : null), job?.url ?? id);
+  if (!job) {
+    return (
+      <Sheet title="Download" onClose={onClose}>
+        <p className="m-note">This download is no longer in the list.</p>
+      </Sheet>
+    );
+  }
+  const p = job.progress;
+  const active = MEDIA_ACTIVE.has(job.state);
+  const pct = job.state === "done" ? 1
+    : p.overall_percent != null ? p.overall_percent / 100 : null;
+  const act = (cmd: string) => void getTransport().command(cmd, { id: job.id })
+    .catch((e: unknown) => toast.error(plainErrorLine(e, "That didn't work")))
+    .finally(() => void refresh());
+  return (
+    <Sheet title="Details" onClose={onClose}>
+      {thumb && <Thumb className="m-thumb" src={thumb} />}
+      <p className="m-detail-name">{title}</p>
+      {job.state !== "done" && (
+        <ProgressBar value={pct} label={`Progress: ${title}`} />
+      )}
+      <dl className="m-detail-rows">
+        <div><dt>Status</dt><dd className="mono">{p.phase ?? MEDIA_STAGE[job.state] ?? job.state}
+          {pct !== null && active ? ` · ${Math.round(pct * 100)}%` : ""}</dd></div>
+        <div><dt>Website</dt><dd className="mono">{job.site_name ?? hostOf(job.url) ?? "—"}</dd></div>
+        <div><dt>Downloaded</dt><dd className="mono">
+          {p.downloaded_bytes !== null ? formatBytes(p.downloaded_bytes) : "—"}
+          {p.total_bytes ? ` of ${formatBytes(p.total_bytes)}` : ""}</dd></div>
+        <div><dt>Speed</dt><dd className="mono">{active && p.speed ? formatSpeed(p.speed) : "—"}</dd></div>
+        <div><dt>ETA</dt><dd className="mono">{active && p.eta_seconds ? formatEta(p.eta_seconds) : "—"}</dd></div>
+        <div><dt>Saved to</dt><dd className="mono">Downloads/Getrix</dd></div>
+        {fileName && <div><dt>File</dt><dd className="mono">{fileName}</dd></div>}
+      </dl>
+      {job.state === "failed" && job.error_message && (
+        <p className="m-card-error">{plainErrorLine({ code: job.error_kind ?? "media_failed", message: job.error_message.split("\n")[0] })}</p>
+      )}
+      <div className="m-btn-row">
+        {active && <button type="button" className="m-btn m-btn-primary" onClick={() => act("media_pause")}>Pause</button>}
+        {job.state === "paused" && <button type="button" className="m-btn m-btn-primary" onClick={() => act("media_resume")}>Resume</button>}
+        {job.state === "done" && (
+          <button type="button" className="m-btn m-btn-primary"
+            onClick={() => openFinishedMedia(job)}>Open file</button>
+        )}
+        <button type="button" className="m-btn"
+          onClick={() => void navigator.clipboard.writeText(job.url)
+            .then(() => toast.success("Link copied"))
+            .catch(() => toast.error("Could not copy the link"))}>
+          <CopyIcon width={14} height={14} /> Copy link
+        </button>
+      </div>
+      <FileActionsBlock kind="media" id={job.id} name={fileName || title}
+        url={job.url} finished={job.state === "done"} onClose={onClose}
+        onChanged={() => void refresh()} />
+      {(active || job.state === "paused") && (
+        <div className="m-btn-row">
+          <button type="button" className="m-btn" onClick={() => act("media_cancel")}>Cancel download</button>
+        </div>
+      )}
+      {(job.state === "failed" || job.state === "cancelled") && (
+        <div className="m-btn-row">
+          <button type="button" className="m-btn m-btn-primary"
+            onClick={() => {
+              void getTransport().command("media_download",
+                { url: job.url, preset: "best", mode: "delegate",
+                  title: job.title ?? undefined, thumbnail: job.thumbnail ?? undefined })
+                .then(() => { toast.success("Download started again"); onClose(); })
+                .catch((e: unknown) => toast.error(plainErrorLine(e, "Couldn't retry")))
+                .finally(() => void refresh());
+            }}>
+            <RetryIcon width={14} height={14} /> Retry download
+          </button>
+          <button type="button" className="m-btn"
+            onClick={() => {
+              onClose();
+              void getTransport().command("media_remove", { id: job.id })
+                .finally(() => void refresh());
+            }}>Remove from history</button>
+        </div>
+      )}
+    </Sheet>
   );
 }
 
@@ -2308,13 +2604,16 @@ type ListFilter = "all" | "media" | "torrents" | "direct" | "active" | "done";
  *  history (completed / failed / cancelled) below, compact totals.
  *  Direct files, media jobs and torrents share the list; adding
  *  happens only via the center + smart sheet. */
-function HomeTab({ onOpen, onAdd, showThumbs = true }: {
+function HomeTab({ onOpen, onOpenMedia, onAdd, showThumbs = true }: {
   onOpen: (id: string) => void;
+  onOpenMedia?: (id: string) => void;
   onAdd: (initial?: string, source?: AddSource) => void;
   showThumbs?: boolean;
 }) {
   const downloads = useStore((s) => s.downloads);
   const jobs = useStore((s) => s.mediaJobs);
+  const removeDownloads = useStore((s) => s.remove);
+  const askConfirmHome = useStore((s) => s.askConfirm);
   const jobsStatus = useStore((s) => s.mediaJobsStatus);
   const refreshJobs = useStore((s) => s.refreshMediaJobs);
   const ready = useStore((s) => s.ready);
@@ -2334,7 +2633,7 @@ function HomeTab({ onOpen, onAdd, showThumbs = true }: {
 
   useEffect(() => {
     void refreshJobs();
-    const t = window.setInterval(() => void refreshJobs(), 1000);
+    const t = window.setInterval(() => void refreshJobs(), 500);
     return () => window.clearInterval(t);
   }, [refreshJobs]);
 
@@ -2398,6 +2697,8 @@ function HomeTab({ onOpen, onAdd, showThumbs = true }: {
       : filter === "done" ? j.state === "done"
       : false)
       && (!q || j.url.toLowerCase().includes(q)
+          || (j.title ?? "").toLowerCase().includes(q)
+          || (j.site_name ?? "").toLowerCase().includes(q)
           || (j.final_path ?? "").toLowerCase().includes(q)
           || (j.progress.filename ?? "").toLowerCase().includes(q)));
     if (sort === "name") {
@@ -2460,10 +2761,10 @@ function HomeTab({ onOpen, onAdd, showThumbs = true }: {
       sub: `of ${downloads.length + jobs.length} total` },
   ];
 
-  const chips: [ListFilter, string][] = [
-    ["all", "All"], ["media", "Media"], ["torrents", "Torrents"],
-    ["direct", "Direct"], ["active", "Active"], ["done", "Done"],
-  ];
+  const chips: [ListFilter, string][] = IS_IOS_SAFE
+    ? [["all", "All"], ["media", "Media"], ["direct", "Direct"], ["active", "Active"], ["done", "Done"]]
+    : [["all", "All"], ["media", "Media"], ["torrents", "Torrents"],
+       ["direct", "Direct"], ["active", "Active"], ["done", "Done"]];
   const catChips: [CatFilter, string][] = [
     ["all", "All"], ["video", "Video"], ["music", "Music"], ["docs", "Docs"], ["images", "Images"],
   ];
@@ -2581,7 +2882,7 @@ function HomeTab({ onOpen, onAdd, showThumbs = true }: {
               : <span className="m-section-count mono">{activeTotal}</span>}
           </div>
           <div className="m-card-list">
-            {activeJobs.map((job, i) => <MediaJobCard key={job.id} job={job} index={i} showThumbs={showThumbs} />)}
+            {activeJobs.map((job, i) => <MediaJobCard key={job.id} job={job} index={i} showThumbs={showThumbs} onOpen={onOpenMedia} />)}
             {activeDownloads.map((d, i) => <DownloadCard key={d.id} d={d} index={i} onOpen={onOpen} showThumbs={showThumbs} />)}
           </div>
         </section>
@@ -2609,7 +2910,7 @@ function HomeTab({ onOpen, onAdd, showThumbs = true }: {
             : cat !== "all" ? `No ${catChips.find(([c]) => c === cat)?.[1].toLowerCase() ?? cat} downloads yet.`
             : orgFiltered ? "No downloads in this queue/category selection."
             : filter === "all" ? "No downloads yet." : `No ${filter} downloads.`}</p>
-          <p className="m-note">Tap Quick Add or the + button and paste any link — video, torrent or file — or share one to Getrix from another app.</p>
+          <p className="m-note">{IS_IOS_SAFE ? "Tap Quick Add or the + button and paste a direct link or public archive media — or share one to Getrix from another app." : "Tap Quick Add or the + button and paste any link — video, torrent or file — or share one to Getrix from another app."}</p>
           {anyFilter && (
             <button type="button" className="m-btn" onClick={resetFilters}>Clear filters</button>
           )}
@@ -2618,6 +2919,29 @@ function HomeTab({ onOpen, onAdd, showThumbs = true }: {
         <section aria-label="History">
           <div className="m-home-section-row">
             <h2 className="m-home-section">History <span className="mono">{historyTotal}</span></h2>
+            {(allFinishedD.length + allFinishedJ.length) > 0 && (
+              <button type="button" className="m-see-all"
+                onClick={() => askConfirmHome({
+                  title: "Clear all history?",
+                  body: "All finished entries are removed from this list. Your downloaded files stay on this device.",
+                  confirmLabel: "Clear history",
+                  onConfirm: () => {
+                    void (async () => {
+                      try {
+                        for (const d of allFinishedD) await removeDownloads([d.id], false);
+                        for (const j of allFinishedJ) {
+                          await getTransport().command("media_remove", { id: j.id });
+                        }
+                        toast.success("History cleared — files kept");
+                      } catch (e) {
+                        toast.error(plainErrorLine(e, "Couldn't clear all history"));
+                      } finally { void refreshJobs(); }
+                    })();
+                  },
+                })}>
+                Clear
+              </button>
+            )}
             <div className="m-chip-row" role="tablist" aria-label="Filter history">
               {([["all", "All"], ["completed", "Completed"], ["failed", "Failed"]] as const).map(([f, label]) => (
                 <button key={f} type="button" role="tab" aria-selected={historyFilter === f}
@@ -2632,7 +2956,7 @@ function HomeTab({ onOpen, onAdd, showThumbs = true }: {
             <p className="m-note">Nothing {historyFilter} here yet.</p>
           ) : (
             <div className="m-card-list">
-              {historyJobs.map((job, i) => <MediaJobCard key={job.id} job={job} index={i} showThumbs={showThumbs} />)}
+              {historyJobs.map((job, i) => <MediaJobCard key={job.id} job={job} index={i} showThumbs={showThumbs} onOpen={onOpenMedia} />)}
               {historyDownloads.map((d, i) => <DownloadCard key={d.id} d={d} index={i} onOpen={onOpen} showThumbs={showThumbs} />)}
             </div>
           )}
@@ -3210,14 +3534,14 @@ function SettingsTab({ quick, onQuick, onOpenPlatforms, category, onCategoryChan
   }[] = [
     { id: "downloads", label: "Downloads", sub: "Storage, folder, privacy, background", Icon: DownloadIcon, keywords: "storage folder save privacy background battery" },
     { id: "quick", label: "Quick download", sub: "Share sheet, quality, clipboard", Icon: LinkIcon, keywords: "share seal clipboard quality autostart" },
-    { id: "network", label: "Network", sub: "Speed, connections, proxy, remote", Icon: GlobeIcon, keywords: "wifi speed limit proxy remote parallel connections" },
-    { id: "media", label: "Media", sub: "Sign-in, media tools, quality", Icon: FilmIcon, keywords: "video audio sign in cookies yt-dlp ffmpeg subtitles" },
-    { id: "platforms", label: "Supported platforms", sub: "Sites that work in this version", Icon: GridIcon, keywords: "facebook instagram tiktok sites platforms social" },
-    { id: "torrents", label: "Torrents", sub: "Peer discovery", Icon: MagnetIcon, keywords: "dht peers magnet" },
+    { id: "network", label: "Network", sub: IS_IOS_SAFE ? "Speed and connections" : "Speed, connections, proxy, remote", Icon: GlobeIcon, keywords: IS_IOS_SAFE ? "wifi speed limit parallel connections" : "wifi speed limit proxy remote parallel connections" },
+    { id: "media", label: "Media", sub: IS_IOS_SAFE ? "Public archives and quality" : "Sign-in, media tools, quality", Icon: FilmIcon, keywords: IS_IOS_SAFE ? "video audio archive quality" : "video audio sign in cookies yt-dlp ffmpeg subtitles" },
+    { id: "platforms", label: IS_IOS_SAFE ? "Supported sources" : "Supported platforms", sub: IS_IOS_SAFE ? "Direct links and public archives" : "Sites that work in this version", Icon: GridIcon, keywords: IS_IOS_SAFE ? "archive commons direct sources" : "facebook instagram tiktok sites platforms social" },
+    ...(IS_IOS_SAFE ? [] : [{ id: "torrents" as const, label: "Torrents", sub: "Peer discovery", Icon: MagnetIcon, keywords: "dht peers magnet" }]),
     { id: "appearance", label: "Appearance", sub: "Theme and accent color", Icon: SlidersIcon, keywords: "theme dark light accent color" },
     { id: "organize", label: "Organize", sub: "Queues, schedule, categories, rules", Icon: LayersIcon, keywords: "queue schedule category rules" },
-    { id: "notifications", label: "Notifications", sub: "Download and update alerts", Icon: BellIcon, keywords: "alerts bell notify" },
-    { id: "updates", label: "Updates", sub: "App and media-tool updates", Icon: RetryIcon, keywords: "version upgrade yt-dlp" },
+    { id: "notifications", label: "Notifications", sub: IS_IOS_SAFE ? "Download alerts" : "Download and update alerts", Icon: BellIcon, keywords: "alerts bell notify" },
+    ...(IS_IOS_SAFE ? [] : [{ id: "updates" as const, label: "Updates", sub: "App and media-tool updates", Icon: RetryIcon, keywords: "version upgrade yt-dlp" }]),
     { id: "about", label: "About", sub: "Version and licenses", Icon: CheckCircleIcon, keywords: "version license copyright" },
   ];
   const menuQuery = settingsQuery.trim().toLowerCase();
@@ -3239,7 +3563,7 @@ function SettingsTab({ quick, onQuick, onOpenPlatforms, category, onCategoryChan
             <span>Search settings</span>
             <span className="m-input-row">
               <input value={settingsQuery} autoCapitalize="off" autoCorrect="off"
-                placeholder="Search — e.g. proxy, theme, folder"
+                placeholder={IS_IOS_SAFE ? "Search — e.g. theme, folder" : "Search — e.g. proxy, theme, folder"}
                 aria-label="Search settings"
                 onChange={(e) => setSettingsQuery(e.target.value)} />
             </span>
@@ -3355,10 +3679,10 @@ function SettingsTab({ quick, onQuick, onOpenPlatforms, category, onCategoryChan
           ))}
         </div>
         {switchRow("Auto-fetch formats & file list",
-          "Probe media quality, torrent files and direct file size as soon as a link arrives.",
+          IS_IOS_SAFE ? "Fetch archive thumbnail, title, formats and direct file size as soon as a link arrives." : "Probe media quality, torrent files and direct file size as soon as a link arrives.",
           quick.autoProbe, () => saveQuick({ autoProbe: !quick.autoProbe }))}
         {switchRow("Auto-start download",
-          "Shared or clipboard links start immediately with the default quality — no tap needed. Careful with torrents: peers see your IP.",
+          IS_IOS_SAFE ? "Shared or clipboard links start immediately with the default quality — no tap needed." : "Shared or clipboard links start immediately with the default quality — no tap needed. Careful with torrents: peers see your IP.",
           quick.autoStart, () => saveQuick({ autoStart: !quick.autoStart }))}
         {switchRow("Show thumbnail",
           "Video thumbnail in the quick sheet and download cards.",
@@ -3382,7 +3706,7 @@ function SettingsTab({ quick, onQuick, onOpenPlatforms, category, onCategoryChan
           wifiOnly, toggleWifiOnly,
         )}
         <p className="m-setting-label">Speed limit</p>
-        <p className="m-note">Shared limit for direct and torrent downloads; media downloads have their own limit below.</p>
+        <p className="m-note">{IS_IOS_SAFE ? "Shared limit for direct downloads; archive media has its own limit below." : "Shared limit for direct and torrent downloads; media downloads have their own limit below."}</p>
         {chipGroup("Global speed limit", settings?.global_speed_limit_bps, speedPresets,
           (bps) => save({ global_speed_limit_bps: bps }))}
         <p className="m-setting-label">Media speed limit</p>
@@ -3420,8 +3744,9 @@ function SettingsTab({ quick, onQuick, onOpenPlatforms, category, onCategoryChan
         )}
       </section>
 
-      <RemoteControlPanel />
+      {!IS_IOS_SAFE && <RemoteControlPanel />}
 
+      {!IS_IOS_SAFE && (
       <section className="m-panel" data-category="network">
         <h2 className="m-panel-title">Proxy</h2>
         <label className="m-field">
@@ -3455,19 +3780,23 @@ function SettingsTab({ quick, onQuick, onOpenPlatforms, category, onCategoryChan
           </button>
         ) : null}
       </section>
+      )}
 
       <section className="m-panel" data-category="media">
-        <h2 className="m-panel-title">Supported platforms</h2>
+        <h2 className="m-panel-title">{IS_IOS_SAFE ? "Supported sources" : "Supported platforms"}</h2>
         <p className="m-note">
-          {IS_PLAY_SAFE
-            ? `${SUPPORTED_PLATFORMS.length} media platforms work in this version, plus direct links and torrents.`
-            : "Featured platforms, plus the full yt-dlp site list in this Full version."}
+          {IS_IOS_SAFE
+            ? "Direct file links, plus media pages from Archive.org and Wikimedia Commons."
+            : IS_PLAY_SAFE
+              ? `${SUPPORTED_PLATFORMS.length} media platforms work in this version, plus direct links and torrents.`
+              : "Featured platforms, plus the full yt-dlp site list in this Full version."}
         </p>
         <button type="button" className="m-btn m-btn-block" onClick={onOpenPlatforms}>
-          <GridIcon width={16} height={16} /> View all platforms
+          <GridIcon width={16} height={16} /> {IS_IOS_SAFE ? "View supported sources" : "View all platforms"}
         </button>
       </section>
 
+      {!IS_IOS_SAFE && (
       <section className="m-panel" data-category="media">
         <h2 className="m-panel-title">Sign-in for downloads</h2>
         <p className="m-note">
@@ -3503,7 +3832,9 @@ function SettingsTab({ quick, onQuick, onOpenPlatforms, category, onCategoryChan
           </button>
         )}
       </section>
+      )}
 
+      {!IS_IOS_SAFE && (
       <section className="m-panel" data-category="torrents">
         <h2 className="m-panel-title">Torrents</h2>
         {switchRow(
@@ -3513,24 +3844,29 @@ function SettingsTab({ quick, onQuick, onOpenPlatforms, category, onCategoryChan
           () => save({ torrent_dht_enabled: !settings?.torrent_dht_enabled }),
         )}
       </section>
+      )}
 
       <section className="m-panel" data-category="downloads">
         <h2 className="m-panel-title">Background downloads</h2>
         <p className="m-note">
-          {sysStatus?.batteryOptimized
-            ? "Android battery optimisation is on for Getrix, so long downloads may be paused when the screen is off. Allow unrestricted battery use to keep them running."
-            : sysStatus
-              ? "Battery optimisation is off for Getrix — downloads can keep running with the screen off."
-              : "If downloads stall with the screen off, Android battery optimisation is the usual cause. Allow unrestricted battery use for Getrix to keep them running."}
+          {IS_IOS_SAFE
+            ? "iOS may pause transfers while Getrix is in the background. They resume automatically when you return to the app."
+            : sysStatus?.batteryOptimized
+              ? "Android battery optimisation is on for Getrix, so long downloads may be paused when the screen is off. Allow unrestricted battery use to keep them running."
+              : sysStatus
+                ? "Battery optimisation is off for Getrix — downloads can keep running with the screen off."
+                : "If downloads stall with the screen off, Android battery optimisation is the usual cause. Allow unrestricted battery use for Getrix to keep them running."}
         </p>
+        {!IS_IOS_SAFE && (
         <button type="button" className="m-btn" disabled={!isTauriRuntime()}
           onClick={() => void invoke("android_open_battery_settings")
             .catch((e: unknown) => toast.error(errText(e)))}>
           Open battery settings
         </button>
+        )}
         {sysStatus?.notifications === false && (
           <p className="m-note" role="status">
-            Notifications are turned off for Getrix in Android settings, so
+            Notifications are turned off for Getrix in system settings, so
             progress and finish alerts won't show. Downloads still run.
           </p>
         )}
@@ -3545,7 +3881,7 @@ function SettingsTab({ quick, onQuick, onOpenPlatforms, category, onCategoryChan
           () => void setNotifications(!notifications)
             .catch((e: unknown) => toast.error(errText(e))),
         )}
-        <p className="m-note">App and media-tool updates are checked automatically and appear under the bell at the top of Home.</p>
+        {!IS_IOS_SAFE && <p className="m-note">App and media-tool updates are checked automatically and appear under the bell at the top of Home.</p>}
       </section>
 
       <section className="m-panel" data-category="appearance">
@@ -3584,24 +3920,34 @@ function SettingsTab({ quick, onQuick, onOpenPlatforms, category, onCategoryChan
         <OrganizeView initialSection="queues" />
       </section>
 
-      <section className="m-panel" data-category="updates">
-        <h2 className="m-panel-title">Updates</h2>
-        <p className="m-note">Getrix and yt-dlp, kept current automatically.</p>
-        <AppUpdatePanel />
-      </section>
-
-      <MediaToolsPanel />
+      {!IS_IOS_SAFE && (
+        <>
+          <section className="m-panel" data-category="updates">
+            <h2 className="m-panel-title">Updates</h2>
+            <p className="m-note">Getrix and yt-dlp, kept current automatically.</p>
+            <AppUpdatePanel />
+          </section>
+          <MediaToolsPanel />
+        </>
+      )}
 
       <section className="m-panel m-about" data-category="about">
         <LogoMark size={34} />
         <p className="m-about-name">Getrix</p>
         <p className="m-note">
-          {IS_PLAY_SAFE ? "Google Play version" : "Full version"} · flavor: {GETRIX_FLAVOR}
+          {IS_IOS_SAFE ? "App Store version" : IS_PLAY_SAFE ? "Google Play version" : "Full version"} · flavor: {GETRIX_FLAVOR}
         </p>
         <p className="m-note">🍍 Made in Love with Pineapple</p>
         <p className="m-note">© 2026 Orin Developers</p>
         <div className="m-licenses">
           <p className="m-setting-label">Open-source licenses</p>
+          {IS_IOS_SAFE ? (
+            <p className="m-note">
+              Getrix is built with open-source libraries. Their license
+              texts are included with the app source at
+              github.com/orindevs/Getrix.
+            </p>
+          ) : (<>
           <p className="m-note">
             This app uses libraries from the FFmpeg project under the
             GNU Lesser General Public License (LGPL) version 2.1 or
@@ -3617,6 +3963,7 @@ function SettingsTab({ quick, onQuick, onOpenPlatforms, category, onCategoryChan
             runs on QuickJS, © Fabrice Bellard and Charlie Gordon,
             under the MIT License.
           </p>
+          </>)}
         </div>
       </section>
     </div>
@@ -3654,12 +4001,12 @@ function OnboardingSteps({ step, setStep, close, savePath }: {
     {
       Icon: DownloadIcon,
       title: "Welcome to Getrix",
-      body: "Fast, resumable downloads for direct links, media pages and torrents — all on this device, no account.",
+      body: IS_IOS_SAFE ? "Fast, resumable downloads for direct links and public archive media — all on this device, no account." : "Fast, resumable downloads for direct links, media pages and torrents — all on this device, no account.",
     },
     {
       Icon: LinkIcon,
       title: "Share to Getrix",
-      body: "In your browser or video app, tap Share and choose Getrix. The link lands here ready to download — pick a format and go.",
+      body: IS_IOS_SAFE ? "In Safari or another app, tap Share and choose Getrix. The link lands here ready to review — thumbnail and details fetch in the app before you start." : "In your browser or video app, tap Share and choose Getrix. The link lands here ready to download — pick a format and go.",
     },
     {
       Icon: FolderIcon,
@@ -3668,7 +4015,11 @@ function OnboardingSteps({ step, setStep, close, savePath }: {
         ? `Downloads are saved to ${savePath}. You can change the folder any time in Settings → Storage.`
         : "Downloads are saved to the folder shown in Settings → Storage, where you can also see how much space is free.",
     },
-    {
+    IS_IOS_SAFE ? {
+      Icon: ArchiveIcon,
+      title: "Public archives",
+      body: "Archive.org and Wikimedia Commons media pages resolve in the app with thumbnail and title. Only save content you own or have permission to keep.",
+    } : {
       Icon: MagnetIcon,
       title: "Torrents and your IP",
       body: "Torrents connect directly to other people: peers and trackers can see your IP address while a torrent runs. Direct and media downloads only talk to the site you're downloading from.",
@@ -3676,7 +4027,7 @@ function OnboardingSteps({ step, setStep, close, savePath }: {
     {
       Icon: CheckIcon,
       title: "Downloads keep going",
-      body: "Active downloads show in a notification with pause and resume, so you can leave the app while files finish. Android may ask permission to show notifications when your first download starts — if you decline, downloads still run and progress stays in the app.",
+      body: IS_IOS_SAFE ? "Downloads pause and resume in the app. iOS may pause transfers while Getrix is in the background — they resume when you return." : "Active downloads show in a notification with pause and resume, so you can leave the app while files finish. Android may ask permission to show notifications when your first download starts — if you decline, downloads still run and progress stays in the app.",
     },
   ];
   const last = step === steps.length - 1;
@@ -3724,7 +4075,7 @@ function OnboardingSteps({ step, setStep, close, savePath }: {
         <p className="m-onboard-count">Step {step + 1} of {steps.length}</p>
         <h2 id={titleId} tabIndex={-1} data-modal-heading>{current.title}</h2>
         <p>{current.body}</p>
-        {IS_PLAY_SAFE && step === 1 && (
+        {IS_PLAY_SAFE && !IS_IOS_SAFE && step === 1 && (
           <p className="m-note">Note: YouTube links can't be downloaded in the Google Play version.</p>
         )}
       </div>
@@ -3763,7 +4114,7 @@ const TITLES: Record<Tab, string> = {
   home: "Home", settings: "Settings",
 };
 const SUBTITLES: Record<Tab, string> = {
-  home: "Video, torrents and files — one list",
+  home: IS_IOS_SAFE ? "Direct links and public archives — one list" : "Video, torrents and files — one list",
   settings: "Make Getrix yours",
 };
 
@@ -3865,6 +4216,7 @@ export default function MobileApp() {
     return () => { alive = false; clearInterval(id); };
   }, []);
   const [detailId, setDetailId] = useState<string | null>(null);
+  const [mediaDetailId, setMediaDetailId] = useState<string | null>(null);
   // Animated splash: overlays the already-rendering app (never blocks
   // init), fades out <1s; skipped entirely for reduced-motion.
   const [splash, setSplash] = useState(() =>
@@ -3963,7 +4315,7 @@ export default function MobileApp() {
   // entry per open layer (onboarding > confirm > add/detail). Closing via
   // UI consumes its entry silently; Back (popstate) closes topmost-first.
   const layerDepth = (onboardingOpen ? 1 : 0) + (confirm ? 1 : 0)
-    + (platformsOpen ? 1 : 0) + (addOpen ? 1 : 0) + (detailId ? 1 : 0)
+    + (platformsOpen ? 1 : 0) + (addOpen ? 1 : 0) + (detailId ? 1 : 0) + (mediaDetailId ? 1 : 0)
     + (notifOpen ? 1 : 0) + (settingsSubOpen ? 1 : 0);
   const depthRef = useRef(0);
   const suppressPopRef = useRef(0);
@@ -3973,6 +4325,7 @@ export default function MobileApp() {
     else if (confirm) askConfirm(null);
     else if (platformsOpen) setPlatformsOpen(false);
     else if (addOpen) { setAddOpen(false); closeAdd(); }
+    else if (mediaDetailId) setMediaDetailId(null);
     else if (detailId) setDetailId(null);
     else if (notifOpen) setNotifOpen(false);
     else if (settingsSubOpen) setSettingsCategory("all");
@@ -4017,7 +4370,7 @@ export default function MobileApp() {
         <div className="m-brand-row">
           <span className="m-brand-logo" aria-hidden="true"><LogoMark size={26} /></span>
           <span className="m-brand-name">Getrix</span>
-          {IS_PLAY_SAFE && <span className="m-flavor-badge">Play</span>}
+          {IS_PLAY_SAFE && !IS_IOS_SAFE && <span className="m-flavor-badge">Play</span>}
           <span className="spacer" />
           <button type="button" className="m-bell"
             aria-label={notifUnread > 0 ? `Notifications, ${notifUnread} unread` : "Notifications"}
@@ -4080,7 +4433,7 @@ export default function MobileApp() {
           </div>
         )}
         {tab === "home" && (
-          <HomeTab onOpen={setDetailId}
+          <HomeTab onOpen={setDetailId} onOpenMedia={setMediaDetailId}
             onAdd={(initial = "", source = "manual") => openAdd(initial, source)}
             showThumbs={quick?.showThumbnail !== false} />
         )}
@@ -4120,6 +4473,7 @@ export default function MobileApp() {
         <PlatformsSheet onClose={() => setPlatformsOpen(false)} onPick={pickPlatform} />
       )}
       {detailId && <DetailSheet id={detailId} onClose={() => setDetailId(null)} />}
+      {mediaDetailId && <MediaDetailSheet id={mediaDetailId} onClose={() => setMediaDetailId(null)} />}
       {confirm && (
         <Sheet title={confirm.title} onClose={() => askConfirm(null)}>
           <p className="m-note">{confirm.body}</p>

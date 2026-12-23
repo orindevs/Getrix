@@ -7,14 +7,19 @@
 // check alone is not a policy boundary.
 import { isTauriRuntime } from "./transport";
 
-export type GetrixFlavor = "full" | "play";
+export type GetrixFlavor = "full" | "play" | "ios";
 
 const rawFlavor = (import.meta.env["VITE_GETRIX_FLAVOR"] as string | undefined)
   ?.trim()
   .toLowerCase();
 
-export const GETRIX_FLAVOR: GetrixFlavor = rawFlavor === "play" ? "play" : "full";
-export const IS_PLAY_SAFE = GETRIX_FLAVOR === "play";
+export const GETRIX_FLAVOR: GetrixFlavor =
+  rawFlavor === "play" ? "play" : rawFlavor === "ios" ? "ios" : "full";
+/** Play + iOS store flavors share the fail-closed allowlist UI. */
+export const IS_PLAY_SAFE = GETRIX_FLAVOR !== "full";
+/** iOS App Store flavor: no torrent, no social-media downloading
+ *  (Guideline 5.2.3) — direct links + public archives only. */
+export const IS_IOS_SAFE = GETRIX_FLAVOR === "ios";
 
 export const PLAY_YOUTUBE_MESSAGE =
   "YouTube downloads aren't available in the Google Play version of Getrix. " +
@@ -83,6 +88,12 @@ export type Platform = {
   category: "Social" | "Video" | "Photos & GIFs" | "Open & archive";
   blurb: string;
 };
+
+/** iOS: only public-archive sources (5.2.3-safe). */
+export const IOS_PLATFORMS: Platform[] = [
+  { name: "Archive.org", domain: "archive.org", category: "Open & archive", blurb: "Public archive media" },
+  { name: "Wikimedia Commons", domain: "commons.wikimedia.org", category: "Open & archive", blurb: "Free-licensed media" },
+];
 
 export const SUPPORTED_PLATFORMS: Platform[] = [
   { name: "Facebook", domain: "facebook.com", category: "Social", blurb: "Videos and reels" },

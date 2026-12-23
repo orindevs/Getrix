@@ -7,7 +7,9 @@ rust-version.workspace = true
 description = "Getrix internal API: envelope protocol, hardened loopback server, queue manager (docs/02 §7–8)"
 
 [features]
-default = ["media-ytdlp", "full"]
+default = ["media-ytdlp", "full", "torrent"]
+# BitTorrent engine; NOT enabled in ios-safe (App Store 5.2.3).
+torrent = ["dm-torrent/rqbit"]
 # docs/06 section 11: build flag that removes media support entirely
 # (e.g. for store channels that forbid it).
 media-ytdlp = ["dep:dm-media"]
@@ -17,12 +19,13 @@ media-ytdlp = ["dep:dm-media"]
 # enabled by feature unification, play-safe wins (fail closed).
 full = ["dm-media?/full"]
 play-safe = ["dm-media?/play-safe"]
+ios-safe = ["dm-media?/ios-safe"]
 # Test-only integration: does not enable automatic proof-based recovery.
 experimental-publication-proof = ["dm-engine/experimental-publication-proof"]
 
 [dependencies]
 dm-core = { path = "../dm-core" }
-dm-torrent = { path = "../dm-torrent" }
+dm-torrent = { path = "../dm-torrent", default-features = false }
 base64 = "0.22"
 getrandom = "0.3"
 subtle = "2"

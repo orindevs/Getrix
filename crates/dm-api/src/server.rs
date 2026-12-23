@@ -1203,6 +1203,28 @@ fn dispatch_inner(
     cmd: &str,
     p: &Value,
 ) -> Result<Value, DmError> {
+    // iOS App Store flavor (5.2.3/4.2): LAN remote, site grabber and
+    // proxy are removed features, not just hidden UI — reject at the
+    // command boundary so no caller can reach them.
+    #[cfg(feature = "ios-safe")]
+    {
+        if cmd == "site_grab" || cmd.starts_with("remote_") || cmd.starts_with("proxy_") {
+            return Err(DmError::new(
+                "unsupported",
+                "This feature is not available in the App Store version of Getrix.",
+            ));
+        }
+        if cmd == "set_settings"
+            && p.get("values")
+                .and_then(Value::as_object)
+                .is_some_and(|v| v.contains_key("proxy_url"))
+        {
+            return Err(DmError::new(
+                "unsupported",
+                "Proxy settings are not available in the App Store version of Getrix.",
+            ));
+        }
+    }
     // Media/component commands are served by the dm-media manager
     // (docs/06); they do not touch the download queue manager.
     if cmd.starts_with("media_") || cmd.starts_with("components_") {
@@ -1213,6 +1235,9 @@ fn dispatch_inner(
         // the user's own proxy/login, which is the point of both.
         let (proxy, media_speed_limit_bps, ui_private_mode) = {
             let store = manager.store().lock().unwrap_or_else(|e| e.into_inner());
+            #[cfg(feature = "ios-safe")]
+            let proxy = None;
+            #[cfg(not(feature = "ios-safe"))]
             let proxy = crate::configured_proxy(&store).map_err(|e| {
                 DmError::new("invalid_proxy", format!("invalid proxy setting: {e}"))
             })?;

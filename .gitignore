@@ -10,7 +10,12 @@ app/ui/dist/*
 /components/
 .DS_Store
 .hallmark/
-app/src-tauri/gen/
+app/src-tauri/gen/*
+!app/src-tauri/gen/apple-share-extension
+!app/src-tauri/gen/apple-share-extension/**
+!app/src-tauri/gen/apple
+app/src-tauri/gen/apple/*
+!app/src-tauri/gen/apple/PrivacyInfo.xcprivacy
 extensions/chrome/key.pem
 extensions/dist/
 extensions/dist-zips/

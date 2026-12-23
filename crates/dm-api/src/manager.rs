@@ -2155,6 +2155,16 @@ impl DownloadManager {
         source: TorrentSource,
         params: &AddParams,
     ) -> Result<DownloadRow, DmError> {
+        // iOS App Store flavor: torrent removed (Guideline 5.2.3
+        // illegal file sharing). Compile-time gate, no UI toggle.
+        #[cfg(feature = "ios-safe")]
+        {
+            let _ = (&source, params);
+            return Err(DmError::new(
+                "unsupported",
+                "Torrents aren't available in the iOS version of Getrix. Direct file links still work.",
+            ));
+        }
         if self.stopped.load(Ordering::SeqCst) {
             return Err(DmError::new("stopped", "Manager is shutting down"));
         }

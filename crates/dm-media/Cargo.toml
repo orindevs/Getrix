@@ -20,6 +20,9 @@ description = "Getrix yt-dlp media engine: probe parsing and progress streaming 
 default = ["full"]
 full = []
 play-safe = []
+# iOS App Store flavor: play-safe allowlist + native extractor only
+# (no yt-dlp/Python/self-update). See deliverables iOS policy doc.
+ios-safe = ["play-safe"]
 
 [dependencies]
 dm-engine = { path = "../dm-engine" }
