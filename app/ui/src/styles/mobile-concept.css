@@ -721,3 +721,16 @@ html.getrix-mobile { scroll-behavior: auto; }
   .m-app .m-onboard { padding-left: 16px; padding-right: 16px; }
   .m-app .m-onboard-card { padding: 20px; }
 }
+
+/* No text selection / long-press callout (Qasim phone, 2026-12-23):
+   long-pressing a card selected "456 GB" and popped Map/Copy/Share.
+   Selection is off everywhere in the mobile app except real text
+   inputs; long-press on a card opens details as designed. */
+.m-app, .m-app * {
+  -webkit-user-select: none; user-select: none;
+  -webkit-touch-callout: none;
+}
+.m-app input, .m-app textarea, .m-app [contenteditable="true"] {
+  -webkit-user-select: text; user-select: text;
+  -webkit-touch-callout: default;
+}

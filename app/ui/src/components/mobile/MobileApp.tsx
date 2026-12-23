@@ -1308,7 +1308,7 @@ function MediaForm({ initialUrl, onDone, embedded = false, quick = QUICK_DEFAULT
     // Share-sheet quick download: probe immediately so formats/thumbnail
     // are ready without extra taps.
     setPreset(quick.defaultQuality);
-    if (initialUrl.trim() && !playBlocksUrl(initialUrl) && quick.enabled && quick.autoProbe) {
+    if (initialUrl.trim() && !playBlocksUrl(initialUrl) && quick.autoProbe) {
       void fetchFormatsRef.current(initialUrl.trim());
     }
     // Auto-start (share/clipboard only): start with the default quality
@@ -1439,6 +1439,12 @@ function MediaForm({ initialUrl, onDone, embedded = false, quick = QUICK_DEFAULT
         </span>
       </label>)}
       {blocked && <p className="m-error" role="alert">{PLAY_YOUTUBE_MESSAGE}</p>}
+      {probe && (probe.thumbnail || probe.title) && (
+        <div className="m-probe-hero">
+          {quick.showThumbnail && probe.thumbnail && <Thumb className="m-thumb" src={probe.thumbnail} />}
+          {probe.title && <p className="m-format-title">{probe.title}</p>}
+        </div>
+      )}
       <p className="m-label">Quality</p>
       <div className="m-quality-grid" role="radiogroup" aria-label="Quality preset">
         {mediaPresets(ffmpegAvailable).map((p) => (
@@ -1458,10 +1464,6 @@ function MediaForm({ initialUrl, onDone, embedded = false, quick = QUICK_DEFAULT
       {busy === "probe" && <ProbeSkeleton />}
       {probe && (
         <div className="m-format-list" role="radiogroup" aria-label="Available formats">
-          <div className="m-probe-hero">
-            {quick.showThumbnail && probe.thumbnail && <Thumb className="m-thumb" src={probe.thumbnail} />}
-            <p className="m-format-title">{probe.title ?? "Choose a format"}</p>
-          </div>
           <p className="m-label">Exact format</p>
           {formats.length === 0 && <p className="m-note">No downloadable formats were reported for this page.</p>}
           {formats.map((f) => (

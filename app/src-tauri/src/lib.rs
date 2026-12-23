@@ -1444,6 +1444,83 @@ fn open_add_dialog_window(
     open_add_dialog(&app, url.as_deref(), true)
 }
 
+/// Quick-download sheet Start (Android): execute in the Rust core
+/// directly, NOT via the WebView store. The old path queued the
+/// request for the UI and backgrounded the app 1.8 s later; on a
+/// cold start the WebView often had not loaded/subscribed yet (and
+/// JS is throttled once backgrounded), so Start silently did
+/// nothing on Qasim's phone. Returns false only when the manager is
+/// not ready yet, so the poller retries instead of dropping it.
+#[cfg(target_os = "android")]
+fn execute_quick_start(app: &tauri::AppHandle, raw: &str) -> bool {
+    let Some(state) = app.try_state::<AppState>() else { return false };
+    let manager = match state.manager() {
+        Ok(m) => m,
+        Err(_) => return false, // still booting: retry next poll
+    };
+    let parsed: Value = match serde_json::from_str(raw.trim_start_matches("getrixquick:")) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("getrix: quick-start bad payload: {e}");
+            dm_media::android::notify_failed("Quick download couldn't start", "");
+            return true;
+        }
+    };
+    let kind = parsed.get("kind").and_then(Value::as_str).unwrap_or("media");
+    let url = parsed.get("url").and_then(Value::as_str).unwrap_or("");
+    let preset = parsed.get("preset").and_then(Value::as_str).unwrap_or("best");
+    if url.is_empty() {
+        dm_media::android::notify_failed("Quick download couldn't start", "");
+        return true;
+    }
+    // FGS first, while we may still be foreground: Android 12+
+    // blocks background FGS starts, and without it OriginOS can
+    // kill the process once the sheet returns to the previous app.
+    dm_media::android::fgs_update("Downloading", -1, false, "Starting…");
+    let mut results: Vec<Result<Value, DmError>> = Vec::new();
+    match kind {
+        "media" => {
+            let entries: Vec<String> = parsed
+                .get("entries")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+                .filter(|v: &Vec<String>| !v.is_empty())
+                .unwrap_or_else(|| vec![url.to_owned()]);
+            for u in entries {
+                let mut payload = json!({"url": u, "preset": preset, "mode": "delegate"});
+                if matches!(preset, "1080p" | "720p") {
+                    payload["merge_output_format"] = json!("mp4");
+                }
+                results.push(dispatch_command(&manager, "media_download", &payload));
+            }
+        }
+        "torrent" => {
+            let (cmd, payload) = if url.starts_with("magnet:") {
+                ("torrent_add_magnet", json!({"magnet": url}))
+            } else {
+                ("torrent_add_url", json!({"url": url}))
+            };
+            results.push(dispatch_command(&manager, cmd, &payload));
+        }
+        _ => results.push(dispatch_command(&manager, "add_download", &json!({"url": url}))),
+    }
+    let failed = results.iter().filter(|r| r.is_err()).count();
+    for r in &results {
+        match r {
+            Ok(v) => eprintln!("getrix: quick-start started: {v}"),
+            Err(e) => eprintln!("getrix: quick-start failed: {} {}", e.code, e.message),
+        }
+    }
+    if failed > 0 && failed == results.len() {
+        // Never silent: visible failure notification, tap opens app
+        // where the user can retry from Add.
+        dm_media::android::notify_failed("Quick download couldn't start — tap to retry in Getrix", "");
+        dm_media::android::fgs_stop();
+    }
+    let _ = app.emit_to("main", "deep_link_available", ());
+    true
+}
+
 #[tauri::command]
 fn take_pending_deep_links(window: tauri::WebviewWindow, state: State<'_, AppState>) -> Result<Value, Value> {
     require_main_window(&window)?;
@@ -1453,7 +1530,15 @@ fn take_pending_deep_links(window: tauri::WebviewWindow, state: State<'_, AppSta
     {
         let app = window.app_handle().clone();
         for link in dm_media::android::drain_incoming_links() {
-            if link.starts_with("magnet:?") || link.ends_with(".torrent") {
+            if link.starts_with("getrixquick:") {
+                // Core executes it; never hand to the (possibly
+                // backgrounded) WebView. Not-ready is retried by
+                // the poller via requeue below.
+                if !execute_quick_start(&app, &link) {
+                    let mut pending = state.pending_deep_links.lock().unwrap();
+                    if pending.links.len() < 16 { pending.links.push(link); }
+                }
+            } else if link.starts_with("magnet:?") || link.ends_with(".torrent") {
                 handle_external_torrent(&app, &link, None);
             } else if link.starts_with("getrix://") {
                 handle_deep_link(&app, &link);
@@ -1464,8 +1549,14 @@ fn take_pending_deep_links(window: tauri::WebviewWindow, state: State<'_, AppSta
         }
     }
     let mut pending = state.pending_deep_links.lock().unwrap();
+    // getrixquick: entries are core-executed (poller retries until
+    // the manager is ready); never leak them to the WebView store.
+    let (quick, links): (Vec<String>, Vec<String>) = std::mem::take(&mut pending.links)
+        .into_iter()
+        .partition(|l| l.starts_with("getrixquick:"));
+    pending.links = quick;
     Ok(json!({
-        "links": std::mem::take(&mut pending.links),
+        "links": links,
         "dropped": std::mem::take(&mut pending.dropped),
     }))
 }
@@ -3513,7 +3604,35 @@ pub fn run() {
             {
                 let poll_handle = handle.clone();
                 std::thread::spawn(move || loop {
+                    // Retry quick-starts queued while the manager was
+                    // still booting (cold start from the sheet).
+                    if let Some(state) = poll_handle.try_state::<AppState>() {
+                        let queued: Vec<String> = {
+                            let mut pending = state.pending_deep_links.lock().unwrap();
+                            let (quick, rest): (Vec<String>, Vec<String>) =
+                                std::mem::take(&mut pending.links)
+                                    .into_iter()
+                                    .partition(|l| l.starts_with("getrixquick:"));
+                            pending.links = rest;
+                            quick
+                        };
+                        for link in queued {
+                            if !execute_quick_start(&poll_handle, &link) {
+                                let mut pending = state.pending_deep_links.lock().unwrap();
+                                if pending.links.len() < 16 { pending.links.push(link); }
+                            }
+                        }
+                    }
                     for link in dm_media::android::drain_incoming_links() {
+                        if link.starts_with("getrixquick:") {
+                            if !execute_quick_start(&poll_handle, &link) {
+                                if let Some(state) = poll_handle.try_state::<AppState>() {
+                                    let mut pending = state.pending_deep_links.lock().unwrap();
+                                    if pending.links.len() < 16 { pending.links.push(link); }
+                                }
+                            }
+                            continue;
+                        }
                         if link.starts_with("magnet:?") || link.ends_with(".torrent") {
                             handle_external_torrent(&poll_handle, &link, None);
                         } else if link.starts_with("getrix://") {

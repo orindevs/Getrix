@@ -746,6 +746,41 @@ export const useStore = create<State>()((set, get) => ({
         break;
       }
       case "deep_link_add": {
+        // Seal-style quick sheet (native QuickShareActivity) confirmed
+        // a download: start it directly, no add sheet / main UI review.
+        if (e.url.startsWith("getrixquick:")) {
+          try {
+            const q = JSON.parse(e.url.slice("getrixquick:".length)) as {
+              kind?: string; url?: string; preset?: string; entries?: string[];
+            };
+            const preset = q.preset ?? "best";
+            void (async () => {
+              try {
+                if (q.kind === "media" && q.url) {
+                  const urls = q.entries?.length ? q.entries : [q.url];
+                  for (const u of urls) {
+                    await getTransport().command("media_download", {
+                      url: u, preset,
+                      ...(preset === "1080p" || preset === "720p" ? { merge_output_format: "mp4" } : {}),
+                      mode: "delegate",
+                    });
+                  }
+                  toast.success(urls.length > 1 ? `${urls.length} downloads added` : "Download added");
+                } else if (q.kind === "torrent" && q.url) {
+                  await getTransport().command(
+                    q.url.startsWith("magnet:") ? "torrent_add_magnet" : "torrent_add_url",
+                    q.url.startsWith("magnet:") ? { magnet: q.url } : { url: q.url });
+                  toast.success("Torrent added");
+                } else if (q.url) {
+                  await get().addDownload({ url: q.url });
+                  toast.success("Download added");
+                }
+                void get().refreshMediaJobs?.();
+              } catch (err) { toast.error(errText(err)); }
+            })();
+          } catch { toast.error("Couldn't start that download"); }
+          break;
+        }
         // In-app routes from the extension/browser (getrix://media,
         // getrix://settings/…) navigate instead of offering a download.
         let url = e.url;

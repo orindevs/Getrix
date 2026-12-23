@@ -68,7 +68,7 @@ class MainActivity : TauriActivity() {
     // GPU raster is safe again and scrolls at display rate.
     // Cold-start share/view intent; queued in GetrixBridge until the
     // Rust side registers its listener.
-    GetrixBridge.handleIntent(this, intent)
+    if (!handleQuickStart(intent)) GetrixBridge.handleIntent(this, intent)
   }
 
   // No visible scrollbar anywhere (Qasim, 2026-12-22): the native
@@ -115,8 +115,58 @@ class MainActivity : TauriActivity() {
     return null
   }
 
+  // Seal-style quick sheet confirmed a download: queue it for the UI
+  // store (starts directly, no add sheet), then move Getrix to the
+  // back so the user lands back in the app they shared from.
+  private fun handleQuickStart(intent: Intent?): Boolean {
+    // Intent extra first; persisted copy covers process death
+    // between sheet Start and here.
+    val prefs = getSharedPreferences("getrix_quick", MODE_PRIVATE)
+    val req = intent?.getStringExtra(QuickShareActivity.EXTRA_QUICK_START)
+      ?: prefs.getString("pendingQuickStart", null)
+      ?: return false
+    prefs.edit().remove("pendingQuickStart").apply()
+    android.util.Log.i("GetrixQuick", "MainActivity quick-start received")
+    // FGS while foreground so the background download (executed by
+    // the Rust core poller, not the WebView) survives moveTaskToBack.
+    runCatching {
+      GetrixDownloadService.update(this, "Downloading", -1, false, "Starting…")
+    }.onFailure { android.util.Log.w("GetrixQuick", "FGS start failed", it) }
+    GetrixBridge.emitLink(req, "quick-share")
+    findViewById<android.view.View>(android.R.id.content)?.postDelayed({
+      moveTaskToBack(true)
+    }, 4000)
+    return true
+  }
+
+  // Mirror Quick download settings (WebView localStorage) into prefs
+  // the native QuickShareActivity sheet can read before the app opens.
+  private fun syncQuickSettings() {
+    val root = findViewById<android.view.View>(android.R.id.content) ?: return
+    root.postDelayed({
+      findWebView(root)?.evaluateJavascript(
+        "localStorage.getItem('getrix-quick-settings')",
+      ) { raw ->
+        try {
+          val json = org.json.JSONObject(
+            org.json.JSONTokener(raw).nextValue() as? String ?: return@evaluateJavascript,
+          )
+          getSharedPreferences("getrix_quick", MODE_PRIVATE).edit()
+            .putBoolean("enabled", json.optBoolean("enabled", true))
+            .putString("defaultQuality", json.optString("defaultQuality", "best"))
+            .putBoolean("autoStart", json.optBoolean("autoStart", false))
+            .putBoolean("autoProbe", json.optBoolean("autoProbe", true))
+            .putBoolean("showThumbnail", json.optBoolean("showThumbnail", true))
+            .putBoolean("closeAfterStart", json.optBoolean("closeAfterStart", true))
+            .apply()
+        } catch (t: Throwable) { /* defaults stay */ }
+      }
+    }, 600)
+  }
+
   override fun onResume() {
     super.onResume()
+    syncQuickSettings()
     // Re-apply insets after resume (nav mode / rotation changes).
     findViewById<android.view.View>(android.R.id.content)?.let {
       ViewCompat.requestApplyInsets(it)
@@ -131,6 +181,6 @@ class MainActivity : TauriActivity() {
   override fun onNewIntent(intent: Intent) {
     super.onNewIntent(intent)
     setIntent(intent)
-    GetrixBridge.handleIntent(this, intent)
+    if (!handleQuickStart(intent)) GetrixBridge.handleIntent(this, intent)
   }
 }
