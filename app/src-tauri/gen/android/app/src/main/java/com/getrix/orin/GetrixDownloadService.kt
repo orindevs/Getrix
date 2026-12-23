@@ -13,6 +13,10 @@ import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import java.net.HttpURLConnection
+import java.net.URL
 
 /**
  * Foreground service (dataSync) keeping the Rust engine alive while
@@ -26,6 +30,32 @@ import androidx.core.content.ContextCompat
  */
 class GetrixDownloadService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
+
+    /** Download the real thumbnail once; re-post with large icon. */
+    private fun fetchThumb(url: String) {
+        cachedThumbUrl = url
+        Thread {
+            val bmp = runCatching {
+                val conn = URL(url).openConnection() as HttpURLConnection
+                conn.connectTimeout = 8000; conn.readTimeout = 8000
+                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Android) Getrix")
+                conn.inputStream.use { BitmapFactory.decodeStream(it) }
+            }.getOrNull()
+            if (bmp != null) {
+                cachedThumb = FileActions.scaleDown(bmp, 256)
+                // Refresh the ongoing notification with the large icon.
+                val manager = getSystemService(NotificationManager::class.java)
+                lastTitle?.let { title ->
+                    runCatching {
+                        manager.notify(
+                            NOTIF_ID,
+                            buildNotification(title, lastPercent, lastPaused, lastDetail),
+                        )
+                    }
+                }
+            }
+        }.start()
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -51,6 +81,10 @@ class GetrixDownloadService : Service() {
         val percent = intent?.getIntExtra(EXTRA_PERCENT, -1) ?: -1
         val paused = intent?.getBooleanExtra(EXTRA_PAUSED, false) ?: false
         val detail = intent?.getStringExtra(EXTRA_DETAIL) ?: ""
+        val thumbUrl = intent?.getStringExtra(EXTRA_THUMB) ?: ""
+        if (thumbUrl.startsWith("http") && thumbUrl != cachedThumbUrl) {
+            fetchThumb(thumbUrl)
+        }
         val notification = buildNotification(title, percent, paused, detail)
         if (Build.VERSION.SDK_INT >= 34) {
             startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
@@ -118,7 +152,8 @@ class GetrixDownloadService : Service() {
         val text = detail.ifEmpty {
             if (paused) "Paused" else if (percent in 0..100) "$percent%" else "Downloading\u2026"
         }
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        lastTitle = title; lastPercent = percent; lastPaused = paused; lastDetail = detail
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle(title)
             .setContentText(text)
@@ -131,7 +166,8 @@ class GetrixDownloadService : Service() {
                 actionIntent(if (paused) ACTION_RESUME else ACTION_PAUSE, 1),
             )
             .addAction(0, "Cancel", actionIntent(ACTION_CANCEL, 2))
-            .build()
+        cachedThumb?.let { builder.setLargeIcon(it) }
+        return builder.build()
     }
 
     companion object {
@@ -147,6 +183,13 @@ class GetrixDownloadService : Service() {
         const val EXTRA_PAUSED = "paused"
         const val EXTRA_DETAIL = "detail"
         const val EXTRA_ID = "download_id"
+        const val EXTRA_THUMB = "thumbnail_url"
+        @Volatile private var cachedThumb: Bitmap? = null
+        @Volatile private var cachedThumbUrl: String = ""
+        @Volatile private var lastTitle: String? = null
+        @Volatile private var lastPercent: Int = -1
+        @Volatile private var lastPaused: Boolean = false
+        @Volatile private var lastDetail: String = ""
 
         /** Start/update the FGS notification. Call on progress (throttled by caller). */
         fun update(
@@ -155,12 +198,14 @@ class GetrixDownloadService : Service() {
             percent: Int,
             paused: Boolean = false,
             detail: String = "",
+            thumbnailUrl: String = "",
         ) {
             val intent = Intent(context, GetrixDownloadService::class.java)
                 .putExtra(EXTRA_TITLE, title)
                 .putExtra(EXTRA_PERCENT, percent)
                 .putExtra(EXTRA_PAUSED, paused)
                 .putExtra(EXTRA_DETAIL, detail)
+                .putExtra(EXTRA_THUMB, thumbnailUrl)
             ContextCompat.startForegroundService(context, intent)
         }
 

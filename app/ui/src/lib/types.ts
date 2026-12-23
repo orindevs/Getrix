@@ -325,6 +325,8 @@ export interface MediaJobProgress {
   fragment_count: number | null;
   filename: string | null;
   status: string | null;
+  overall_percent?: number | null;
+  phase?: string | null;
 }
 
 export interface MediaJob {
@@ -341,6 +343,9 @@ export interface MediaJob {
   format_selector: string;
   cookies_mode: string;
   output_dir: string;
+  title?: string | null;
+  thumbnail?: string | null;
+  site_name?: string | null;
 }
 
 export interface ComponentInfo {

@@ -149,6 +149,22 @@ impl AcceleratedJob {
 
     pub fn snapshot(&self) -> crate::delegate::JobSnapshot {
         let g = lock(&self.inner);
+        let mut progress = g.progress.clone();
+        progress.overall_percent = Some(match g.stage {
+            Stage::Done => 100.0,
+            Stage::Merging => 97.0,
+            Stage::PostProcessing => 99.0,
+            _ => progress.overall_percent.unwrap_or(0.0),
+        });
+        progress.phase = Some(match g.stage {
+            Stage::Merging => "Merging".to_string(),
+            Stage::PostProcessing => "Finishing".to_string(),
+            Stage::DownloadingAudio => "Downloading audio".to_string(),
+            Stage::DownloadingVideo => "Downloading video".to_string(),
+            Stage::Done => "Done".to_string(),
+            Stage::Paused => "Paused".to_string(),
+            _ => progress.phase.clone().unwrap_or_else(|| "Checking link".to_string()),
+        });
         let (error_kind, error_message, error_action) = match &g.error {
             Some(kind) => (
                 Some(kind.code().to_string()),
@@ -162,7 +178,7 @@ impl AcceleratedJob {
             id: g.id.clone(),
             url: g.spec.url.clone(),
             state: g.stage.as_str().to_string(),
-            progress: g.progress.clone(),
+            progress,
             final_path: g.final_path.clone(),
             error_kind,
             error_message,
@@ -176,6 +192,10 @@ impl AcceleratedJob {
             warnings: g.spec.warnings(),
             private: g.spec.private,
             speed_limit_bps: g.spec.speed_limit_bps,
+            title: g.spec.title.clone(),
+            thumbnail: g.spec.thumbnail.clone(),
+            site_name: g.spec.site_name.clone()
+                .or_else(|| Some(crate::model::site_name_for_url(&g.spec.url))),
         }
     }
 }
@@ -557,6 +577,18 @@ fn download_format(
                     fragment_count: None,
                     filename: Some(filename.clone()),
                     status: Some("downloading".to_string()),
+                    overall_percent: match total_bytes {
+                        Some(total) if total > 0 => Some(
+                            ((completed_bytes.saturating_add(progress.downloaded)) as f64
+                                / total as f64 * 95.0).min(95.0),
+                        ),
+                        _ => None,
+                    },
+                    phase: Some(if format.has_video() {
+                        "Downloading video".to_string()
+                    } else {
+                        "Downloading audio".to_string()
+                    }),
                 };
             }
             if is_cancelled(cancelled) {

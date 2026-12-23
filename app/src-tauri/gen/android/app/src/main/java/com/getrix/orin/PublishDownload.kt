@@ -424,8 +424,22 @@ object PublishDownload {
         }
         val relativePath = Environment.DIRECTORY_DOWNLOADS + "/Getrix" +
             if (relDir.isEmpty()) "" else "/$relDir"
+        // Dedupe (1.0.4): same title again -> "Title - TikTok (1).mp4"
+        // instead of MediaStore silently renaming or overwriting.
+        val existing = mutableSetOf<String>()
+        runCatching {
+            context.contentResolver.query(
+                collection,
+                arrayOf(MediaStore.MediaColumns.DISPLAY_NAME),
+                "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?",
+                arrayOf("$relativePath%"), null,
+            )?.use { c ->
+                while (c.moveToNext()) c.getString(0)?.let { existing.add(it) }
+            }
+        }
+        val displayName = StorageNames.uniqueName(file.name, existing)
         val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
+            put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
             put(MediaStore.MediaColumns.MIME_TYPE, mime)
             put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
             put(MediaStore.MediaColumns.IS_PENDING, 1)

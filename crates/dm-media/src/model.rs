@@ -298,6 +298,61 @@ pub struct Progress {
     /// yt-dlp status word (`downloading`, `finished`, …).
     #[serde(default)]
     pub status: Option<String>,
+    /// Weighted overall percent (0..=100) across video+audio+merge
+    /// phases, monotonic — never jumps backwards when the second
+    /// stream starts or an estimate changes (1.0.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overall_percent: Option<f64>,
+    /// Human phase: "Downloading video" / "Downloading audio" /
+    /// "Merging" / "Finishing".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+}
+
+/// Friendly website name for filenames ("Title - TikTok.mp4").
+/// Host-based so it works before/without a probe; unknown hosts use
+/// their registrable label, capitalised ("example.com" -> "Example").
+pub fn site_name_for_url(url: &str) -> String {
+    let host = url.split("://").nth(1).unwrap_or(url)
+        .split(['/', '?', '#', ':']).next().unwrap_or("")
+        .to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    const MAP: &[(&str, &str)] = &[
+        ("tiktok.com", "TikTok"), ("instagram.com", "Instagram"),
+        ("facebook.com", "Facebook"), ("fb.watch", "Facebook"), ("fb.com", "Facebook"),
+        ("youtube.com", "YouTube"), ("youtu.be", "YouTube"),
+        ("x.com", "X"), ("twitter.com", "X"), ("t.co", "X"),
+        ("reddit.com", "Reddit"), ("redd.it", "Reddit"),
+        ("pinterest.com", "Pinterest"), ("pin.it", "Pinterest"),
+        ("vimeo.com", "Vimeo"), ("tumblr.com", "Tumblr"),
+        ("imgur.com", "Imgur"), ("flickr.com", "Flickr"), ("flic.kr", "Flickr"),
+        ("streamable.com", "Streamable"), ("archive.org", "Archive.org"),
+        ("wikimedia.org", "Wikimedia"), ("rumble.com", "Rumble"),
+        ("odysee.com", "Odysee"), ("lbry.tv", "Odysee"),
+        ("linkedin.com", "LinkedIn"), ("lnkd.in", "LinkedIn"),
+        ("snapchat.com", "Snapchat"), ("bsky.app", "Bluesky"),
+        ("mastodon.social", "Mastodon"), ("mastodon.online", "Mastodon"),
+        ("pixelfed.social", "Pixelfed"), ("giphy.com", "Giphy"),
+        ("tenor.com", "Tenor"), ("9gag.com", "9GAG"), ("ifunny.co", "iFunny"),
+        ("coub.com", "Coub"), ("likee.video", "Likee"), ("vk.com", "VK"),
+        ("vkvideo.ru", "VK"), ("weibo.com", "Weibo"), ("douyin.com", "Douyin"),
+        ("audius.co", "Audius"), ("threads.net", "Threads"), ("threads.com", "Threads"),
+        ("soundcloud.com", "SoundCloud"), ("twitch.tv", "Twitch"),
+        ("dailymotion.com", "Dailymotion"), ("bilibili.com", "Bilibili"),
+    ];
+    for (domain, name) in MAP {
+        if host == *domain || host.ends_with(&format!(".{domain}")) {
+            return (*name).to_string();
+        }
+    }
+    let label = host.split('.').rev().nth(1).unwrap_or(host);
+    let clean: String = label.chars().filter(|c| c.is_alphanumeric() || *c == '-').collect();
+    if clean.is_empty() { return "Web".to_string(); }
+    let mut chars = clean.chars();
+    match chars.next() {
+        Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+        None => "Web".to_string(),
+    }
 }
 
 /// Some extractors report `format_id` as a bare number.

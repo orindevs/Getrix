@@ -665,7 +665,7 @@ fn snapshot_thread(app: tauri::AppHandle) {
     let mut granted_asset_files: HashSet<PathBuf> = HashSet::new();
     let mut prev_states: HashMap<String, String> = HashMap::new();
     #[cfg(target_os = "android")]
-    let mut fgs_last: Option<(String, i32, bool)> = None;
+    let mut fgs_last: Option<(String, i32, bool, String)> = None;
     #[cfg(target_os = "android")]
     let mut fgs_at = Instant::now() - Duration::from_secs(10);
     #[cfg(target_os = "android")]
@@ -677,8 +677,9 @@ fn snapshot_thread(app: tauri::AppHandle) {
     #[cfg(target_os = "android")]
     let mut media_check_at = Instant::now() - Duration::from_secs(2);
     // Active media (yt-dlp) summary for the FGS notification:
-    // (count, downloaded, total, title, detail).
-    let mut media_fgs: (usize, u64, u64, String, String) = (0, 0, 0, String::new(), String::new());
+    // (count, downloaded, total, title, detail, percent, thumb, paused).
+    let mut media_fgs: (usize, u64, u64, String, String, i32, String, usize) =
+        (0, 0, 0, String::new(), String::new(), -1, String::new(), 0);
     #[cfg(desktop)]
     let mut last_failure = Instant::now() - Duration::from_secs(3600);
     #[cfg(desktop)]
@@ -1017,13 +1018,44 @@ fn snapshot_thread(app: tauri::AppHandle) {
                         .filter(|r| matches!(r["state"].as_str(), Some("downloading" | "probing" | "queued" | "paused" | "merging" | "verifying")))
                         .filter_map(|r| r["id"].as_str().map(str::to_owned))
                         .collect()
-                } else { vec![id] };
-                for t in targets {
+                } else { vec![id.clone()] };
+                for t in &targets {
                     match action.as_str() {
-                        "pause" => { let _ = manager.pause(&t); }
-                        "resume" | "retry" => { let _ = manager.resume(&t); }
-                        "cancel" => { let _ = manager.cancel(&t); }
+                        "pause" => { let _ = manager.pause(t); }
+                        "resume" | "retry" => { let _ = manager.resume(t); }
+                        "cancel" => { let _ = manager.cancel(t); }
                         _ => {}
+                    }
+                }
+                // Media jobs too (1.0.4): notification Pause/Resume/
+                // Cancel previously only touched direct downloads, so
+                // a TikTok download ignored the notification buttons.
+                if let Ok(media) = dispatch_command(&manager, "media_jobs", &json!({})) {
+                    if let Some(items) = media["items"].as_array() {
+                        for job in items {
+                            let (Some(jid), Some(jstate)) =
+                                (job["id"].as_str(), job["state"].as_str()) else { continue };
+                            if !id.is_empty() && id != jid { continue; }
+                            match action.as_str() {
+                                "pause" if matches!(jstate, "extracting" | "downloading_video" | "downloading_audio" | "merging" | "post_processing") => {
+                                    let _ = dispatch_command(&manager, "media_pause", &json!({"id": jid}));
+                                }
+                                "resume" if jstate == "paused" => {
+                                    let _ = dispatch_command(&manager, "media_resume", &json!({"id": jid}));
+                                }
+                                "retry" if jstate == "failed" => {
+                                    if let Some(u) = job["url"].as_str() {
+                                        let _ = dispatch_command(&manager, "media_download",
+                                            &json!({"url": u, "preset": "best", "mode": "delegate",
+                                                    "title": job["title"], "thumbnail": job["thumbnail"]}));
+                                    }
+                                }
+                                "cancel" if matches!(jstate, "queued" | "extracting" | "downloading_video" | "downloading_audio" | "merging" | "post_processing" | "paused") => {
+                                    let _ = dispatch_command(&manager, "media_cancel", &json!({"id": jid}));
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                 }
             }
@@ -1123,7 +1155,7 @@ fn snapshot_thread(app: tauri::AppHandle) {
             // publish on the transition to done. Jobs are in-memory
             // only, so a first-sight "done" is a job that started and
             // finished between checks, never old history.
-            if media_check_at.elapsed() >= Duration::from_secs(1) {
+            if media_check_at.elapsed() >= Duration::from_millis(500) {
                 media_check_at = Instant::now();
                 if let Ok(media) = dispatch_command(&manager, "media_jobs", &json!({})) {
                     let mut seen_media: HashSet<String> = HashSet::new();
@@ -1137,6 +1169,13 @@ fn snapshot_thread(app: tauri::AppHandle) {
                             seen_media.insert(id.to_owned());
                             let was_done =
                                 prev_media_states.get(id).is_some_and(|p| p == "done");
+                            let was_failed =
+                                prev_media_states.get(id).is_some_and(|p| p == "failed");
+                            if state == "failed" && !was_failed && notifications_on {
+                                let name = job["title"].as_str()
+                                    .unwrap_or("Media download").to_string();
+                                dm_media::android::notify_failed(&name, id);
+                            }
                             if state == "done" && !was_done {
                                 if let Some(final_path) = job["final_path"].as_str() {
                                     let root = PathBuf::from(final_path);
@@ -1160,9 +1199,13 @@ fn snapshot_thread(app: tauri::AppHandle) {
                     let (mut count, mut dl, mut total) = (0usize, 0u64, 0u64);
                     let mut title = String::new();
                     let mut detail = String::new();
+                    let mut percent: i32 = -1;
+                    let mut thumb = String::new();
+                    let mut paused_media = 0usize;
                     if let Some(items) = media["items"].as_array() {
                         for job in items {
                             let state = job["state"].as_str().unwrap_or("");
+                            if state == "paused" { paused_media += 1; }
                             if !matches!(state, "queued" | "extracting" | "downloading_video"
                                 | "downloading_audio" | "merging" | "post_processing") { continue; }
                             count += 1;
@@ -1171,32 +1214,51 @@ fn snapshot_thread(app: tauri::AppHandle) {
                             total += p["total_bytes"].as_u64()
                                 .or_else(|| p["total_bytes_estimate"].as_u64()).unwrap_or(0);
                             if title.is_empty() {
-                                title = p["filename"].as_str()
-                                    .and_then(|s| s.rsplit(['/', '\\']).next())
-                                    .unwrap_or("Media download").to_owned();
-                                let stage = match state {
-                                    "extracting" => "Extracting info",
+                                title = job["title"].as_str()
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_owned)
+                                    .or_else(|| p["filename"].as_str()
+                                        .and_then(|s| s.rsplit(['/', '\\']).next())
+                                        .map(str::to_owned))
+                                    .unwrap_or_else(|| "Media download".to_owned());
+                                thumb = job["thumbnail"].as_str().unwrap_or_default().to_owned();
+                                // Weighted overall % (video+audio+merge),
+                                // never the raw per-stream ratio.
+                                if let Some(o) = p["overall_percent"].as_f64() {
+                                    percent = o.round().clamp(0.0, 100.0) as i32;
+                                }
+                                let stage = p["phase"].as_str().unwrap_or(match state {
+                                    "extracting" => "Checking link",
                                     "downloading_audio" => "Downloading audio",
                                     "merging" => "Merging",
                                     "post_processing" => "Finishing",
                                     "queued" => "Queued",
                                     _ => "Downloading video",
-                                };
-                                detail = match p["speed"].as_f64() {
-                                    Some(s) if s > 0.0 => format!("{stage} · {:.1} MB/s", s / 1_000_000.0),
+                                });
+                                let speed = p["speed"].as_f64().filter(|s| *s > 0.0);
+                                let eta = p["eta_seconds"].as_f64().filter(|e| *e > 0.0);
+                                detail = match (speed, eta) {
+                                    (Some(s), Some(e)) => format!(
+                                        "{stage} · {:.1} MB/s · {} left",
+                                        s / 1_000_000.0,
+                                        if e >= 60.0 { format!("{}m {:02}s", (e / 60.0) as u64, (e % 60.0) as u64) }
+                                        else { format!("{}s", e.round() as u64) },
+                                    ),
+                                    (Some(s), None) => format!("{stage} · {:.1} MB/s", s / 1_000_000.0),
                                     _ => stage.to_owned(),
                                 };
                             }
                         }
                     }
-                    media_fgs = (count, dl, total, title, detail);
+                    media_fgs = (count, dl, total, title, detail, percent, thumb, paused_media);
                 }
             }
             let active_rows: Vec<&Value> = rows.iter()
                 .filter(|r| matches!(r["state"].as_str(), Some("downloading" | "probing" | "queued" | "merging" | "verifying")))
                 .collect();
             let paused_rows = rows.iter()
-                .filter(|r| r["state"].as_str() == Some("paused")).count();
+                .filter(|r| r["state"].as_str() == Some("paused")).count()
+                + media_fgs.7;
             if active_rows.is_empty() && paused_rows == 0 && media_fgs.0 == 0 {
                 if fgs_last.is_some() {
                     dm_media::android::fgs_stop();
@@ -1209,7 +1271,12 @@ fn snapshot_thread(app: tauri::AppHandle) {
                     dl += r["downloaded"].as_u64().unwrap_or(0);
                     total += r["size"].as_u64().unwrap_or(0);
                 }
-                let percent = if total > 0 {
+                // Single media job: its weighted overall %. Mixed/
+                // direct: byte ratio. (Raw media bytes jump when the
+                // audio stream starts — the 1.0.4 progress bug.)
+                let percent = if media_fgs.0 == 1 && active_rows.is_empty() && media_fgs.5 >= 0 {
+                    media_fgs.5
+                } else if total > 0 {
                     ((dl * 100) / total).min(100) as i32
                 } else { -1 };
                 let title = if paused {
@@ -1223,15 +1290,17 @@ fn snapshot_thread(app: tauri::AppHandle) {
                 } else {
                     format!("{} downloads", active_rows.len() + media_fgs.0)
                 };
-                let key = (title.clone(), percent, paused);
+                let detail = if percent >= 0 && !media_fgs.4.is_empty() {
+                    format!("{percent}% · {}", media_fgs.4)
+                } else if percent >= 0 {
+                    format!("{percent}%")
+                } else { media_fgs.4.clone() };
+                let key = (title.clone(), percent, paused, detail.clone());
                 if fgs_last.as_ref() != Some(&key)
-                    && fgs_at.elapsed() >= Duration::from_secs(1) {
-                    let detail = if percent >= 0 && !media_fgs.4.is_empty() {
-                        format!("{percent}% · {}", media_fgs.4)
-                    } else if percent >= 0 {
-                        format!("{percent}%")
-                    } else { media_fgs.4.clone() };
-                    dm_media::android::fgs_update(&title, percent, paused, &detail);
+                    && fgs_at.elapsed() >= Duration::from_millis(500) {
+                    dm_media::android::fgs_update_thumb(
+                        &title, percent, paused, &detail, &media_fgs.6,
+                    );
                     fgs_last = Some(key);
                     fgs_at = Instant::now();
                 }
@@ -1250,7 +1319,7 @@ fn snapshot_thread(app: tauri::AppHandle) {
         // is transferring or a countdown is live. Idle-but-visible polls
         // at 2 Hz so external adds still appear promptly; hidden to tray
         // backs off to 0.5 Hz (completion still wakes via any_active).
-        next_sleep = if any_active || Instant::now() < fast_until {
+        next_sleep = if any_active || media_fgs.0 > 0 || Instant::now() < fast_until {
             Duration::from_millis(100)
         } else if ["main", "tray"].iter().any(|label| {
             app.get_webview_window(label)
@@ -1488,6 +1557,12 @@ fn execute_quick_start(app: &tauri::AppHandle, raw: &str) -> bool {
                 .unwrap_or_else(|| vec![url.to_owned()]);
             for u in entries {
                 let mut payload = json!({"url": u, "preset": preset, "mode": "delegate"});
+                if let Some(title) = parsed.get("title").and_then(Value::as_str) {
+                    payload["title"] = json!(title);
+                }
+                if let Some(thumb) = parsed.get("thumbnail").and_then(Value::as_str) {
+                    payload["thumbnail"] = json!(thumb);
+                }
                 if matches!(preset, "1080p" | "720p") {
                     payload["merge_output_format"] = json!("mp4");
                 }
@@ -2475,6 +2550,215 @@ fn open_media_file(
                 "No app on this device can open this file",
             ))
         })
+}
+
+/// Finished-file actions (1.0.4), unified for direct downloads and
+/// media jobs: share / rename / delete_file / remove_history /
+/// open_location / details / thumbnail. Rename and delete act on
+/// the real file AND the published MediaStore/SAF copy AND the
+/// history record. Errors are plain-language.
+#[tauri::command]
+fn file_action(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    kind: String,
+    id: String,
+    action: String,
+    new_name: Option<String>,
+) -> Result<Value, Value> {
+    require_window(&window, &["main"])?;
+    check_id(&id)?;
+    let manager = state.manager().map_err(dm_err_value)?;
+    let plain = |code: &str, msg: &str| dm_err_value(DmError::new(code, msg.to_string()));
+
+    // Resolve (path, url) for either record kind.
+    let mut is_torrent = false;
+    let (path, url): (Option<PathBuf>, String) = if kind == "media" {
+        let media = dispatch_command(&manager, "media_jobs", &json!({})).map_err(dm_err_value)?;
+        let job = media["items"].as_array().and_then(|items| {
+            items.iter().find(|j| j["id"].as_str() == Some(id.as_str())).cloned()
+        });
+        match job {
+            Some(job) => (
+                job["final_path"].as_str().map(PathBuf::from),
+                job["url"].as_str().unwrap_or_default().to_string(),
+            ),
+            None => (None, String::new()),
+        }
+    } else {
+        match manager.get_row(&id) {
+            Ok(row) => {
+                is_torrent = row.source == "torrent";
+                (
+                row.filename.as_ref().and_then(|f| {
+                    contained_download_file(&row.save_path, f).ok()
+                        .or_else(|| Some(PathBuf::from(&row.save_path).join(f)))
+                }),
+                row.url.clone(),
+                )
+            }
+            Err(_) => (None, String::new()),
+        }
+    };
+    let file_name = path.as_ref()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    match action.as_str() {
+        "details" => {
+            let (size, exists) = match &path {
+                Some(p) => (std::fs::metadata(p).map(|m| m.len()).ok(), p.is_file()),
+                None => (None, false),
+            };
+            Ok(json!({
+                "name": file_name,
+                "path": path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                "location": "Downloads/Getrix",
+                "size": size,
+                "exists": exists,
+                "url": url,
+            }))
+        }
+        "thumbnail" => {
+            #[cfg(target_os = "android")]
+            {
+                if let Some(p) = &path {
+                    let uri = dm_media::android::file_thumbnail(&p.to_string_lossy());
+                    if !uri.is_empty() {
+                        return Ok(json!({"thumbnail": uri}));
+                    }
+                }
+            }
+            Ok(json!({"thumbnail": Value::Null}))
+        }
+        "share" => {
+            let Some(p) = &path else {
+                return Err(plain("file_missing", "This file is no longer on your device"));
+            };
+            #[cfg(target_os = "android")]
+            {
+                if dm_media::android::share_file_path(&p.to_string_lossy()) {
+                    return Ok(json!({"shared": true}));
+                }
+                return Err(plain("no_app", "No app on this device can share this file"));
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                let _ = p;
+                Err(plain("unsupported", "Sharing is available in the Android app"))
+            }
+        }
+        "open_location" => {
+            #[cfg(target_os = "android")]
+            {
+                let opened = dm_media::android::open_downloads_folder();
+                return Ok(json!({
+                    "opened": opened,
+                    "location": "Downloads/Getrix",
+                    "path": path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                }));
+            }
+            #[cfg(not(target_os = "android"))]
+            Ok(json!({"opened": false, "location": "Downloads/Getrix"}))
+        }
+        "rename" => {
+            if is_torrent {
+                return Err(plain("unsupported",
+                    "Torrent files can't be renamed — remove the torrent first"));
+            }
+            let Some(p) = &path else {
+                return Err(plain("file_missing", "This file is no longer on your device"));
+            };
+            if !p.is_file() {
+                return Err(plain("file_missing", "This file is no longer on your device"));
+            }
+            let raw = new_name.unwrap_or_default();
+            let cleaned = sanitize_rename(&raw, &file_name)
+                .ok_or_else(|| plain("invalid", "That name can't be used — try a different name"))?;
+            if cleaned == file_name {
+                return Ok(json!({"name": cleaned}));
+            }
+            let dest = p.with_file_name(&cleaned);
+            if dest.exists() {
+                return Err(plain("exists", "A file with that name already exists here"));
+            }
+            let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            std::fs::rename(p, &dest)
+                .map_err(|_| plain("rename_failed", "Couldn't rename this file"))?;
+            // Published copy + history record follow the rename.
+            // Size disambiguates a deduped "(1)" published copy.
+            #[cfg(target_os = "android")]
+            {
+                let _ = dm_media::android::rename_published(&file_name, &cleaned, size);
+            }
+            if kind == "media" {
+                let _ = dispatch_command(&manager, "media_rename_final",
+                    &json!({"id": id, "path": dest.to_string_lossy()}));
+            } else {
+                let store = manager.store().lock().unwrap_or_else(|e| e.into_inner());
+                let _ = store.set_meta(&id, None, Some(&cleaned), None, None, None);
+            }
+            Ok(json!({"name": cleaned, "path": dest.to_string_lossy()}))
+        }
+        "delete_file" => {
+            // Delete real file + published copy, then the record.
+            let size = path.as_ref()
+                .and_then(|p| std::fs::metadata(p).ok())
+                .map(|m| m.len()).unwrap_or(0);
+            if let Some(p) = &path {
+                let _ = std::fs::remove_file(p);
+            }
+            #[cfg(target_os = "android")]
+            {
+                if !file_name.is_empty() {
+                    let _ = dm_media::android::delete_published(&file_name, size);
+                }
+            }
+            if kind == "media" {
+                let _ = dispatch_command(&manager, "media_remove", &json!({"id": id}));
+            } else {
+                // delete_file=true also stops torrent seeding/removes
+                // its files through the backend.
+                let _ = manager.remove(&id, true);
+            }
+            Ok(json!({"deleted": true}))
+        }
+        "remove_history" => {
+            // Keep the file, drop only the history entry.
+            if kind == "media" {
+                let _ = dispatch_command(&manager, "media_remove", &json!({"id": id}));
+            } else {
+                manager.remove(&id, false).map_err(dm_err_value)?;
+            }
+            Ok(json!({"removed": true}))
+        }
+        _ => Err(plain("invalid", "Unknown action")),
+    }
+}
+
+/// Validate a rename: single component, no separators/control/reserved
+/// chars, extension preserved when the user omitted it, bounded.
+fn sanitize_rename(raw: &str, current: &str) -> Option<String> {
+    let mut name = raw.trim().to_string();
+    if name.is_empty() || name.len() > 180 {
+        return None;
+    }
+    if name.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*')) {
+        return None;
+    }
+    if name == "." || name == ".." || name.starts_with('.') {
+        return None;
+    }
+    // Keep the original extension when none was typed.
+    let cur_ext = current.rsplit('.').next().filter(|e| *e != current);
+    if !name.contains('.') {
+        if let Some(ext) = cur_ext {
+            name = format!("{name}.{ext}");
+        }
+    }
+    Some(name.trim_end_matches([' ', '.']).to_string())
+        .filter(|n| !n.is_empty())
 }
 
 #[tauri::command]
@@ -3645,7 +3929,7 @@ pub fn run() {
                             let _ = poll_handle.emit_to("main", "deep_link_available", ());
                         }
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                    std::thread::sleep(std::time::Duration::from_millis(400));
                 });
             }
             // Register completion-notice actions; the plugin only shows
@@ -3817,6 +4101,7 @@ pub fn run() {
             app_info,
             open_file,
             open_media_file,
+            file_action,
             reveal_in_folder,
             reveal_extension_files,
             set_autostart,

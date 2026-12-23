@@ -15,6 +15,20 @@ import org.json.JSONObject
  * An empty action id means "all downloads" on the Rust side.
  */
 object GetrixBridge {
+    /**
+     * True once MainActivity has booted the Rust core in this
+     * process (1.0.4). Quick-sheet Start then hands the request
+     * straight to the core poller via [emitLink] and returns to the
+     * previous app — MainActivity is never brought to the
+     * foreground. Process death resets it (static), and the cold
+     * path boots MainActivity invisibly instead.
+     */
+    @Volatile
+    var coreRunning: Boolean = false
+
+    /** App context for clearing the persisted quick-start on drain. */
+    @Volatile
+    var appContext: android.content.Context? = null
     interface Listener {
         fun onIncomingLink(link: String, source: String)
         fun onDownloadAction(action: String, downloadId: String)
@@ -55,7 +69,16 @@ object GetrixBridge {
     @Synchronized
     fun drainLinksJson(): String {
         val out = JSONArray(pendingLinks)
+        val hadQuick = pendingLinks.any { it.startsWith("getrixquick:") }
         pendingLinks.clear()
+        if (hadQuick) {
+            // The core has the request now; the persisted copy must
+            // not re-execute on the next app open.
+            runCatching {
+                appContext?.getSharedPreferences("getrix_quick", android.content.Context.MODE_PRIVATE)
+                    ?.edit()?.remove("pendingQuickStart")?.apply()
+            }
+        }
         return out.toString()
     }
 

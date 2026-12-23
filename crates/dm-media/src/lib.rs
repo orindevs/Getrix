@@ -21,6 +21,7 @@ pub mod delegate;
 pub mod error;
 pub mod ffmpeg;
 pub mod model;
+pub mod native_extract;
 pub mod probe;
 pub mod proc;
 pub mod publish_plan;
@@ -39,7 +40,7 @@ pub use delegate::{
 pub use error::{classify, redact, ErrorKind, MediaError};
 pub use ffmpeg::{bundled_ffmpeg_in, bundled_ffmpeg_pair_in};
 pub use model::{
-    parse_progress_line, preset_audio_format, preset_labels, preset_selector, Chapter, EntryInfo,
+    parse_progress_line, preset_audio_format, site_name_for_url, preset_labels, preset_selector, Chapter, EntryInfo,
     Format, MediaInfo, PresetLabel, Progress, Subtitle,
 };
 pub use probe::{

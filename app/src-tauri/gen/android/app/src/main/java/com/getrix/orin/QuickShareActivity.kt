@@ -48,6 +48,8 @@ class QuickShareActivity : Activity() {
     private var downloadType: String = "video" // video | audio | playlist
     private var entryUrls: List<String> = emptyList()
     private var blocked: Boolean = false
+    private var probedTitle: String = ""
+    private var probedThumb: String = ""
 
     private lateinit var titleView: TextView
     private lateinit var subView: TextView
@@ -113,10 +115,29 @@ class QuickShareActivity : Activity() {
             if (stroke != null) setStroke(dp(1), stroke)
         }
 
-    private fun chip(label: String, selected: Boolean, onClick: () -> Unit): Button =
+    /** Lucide vector icon (res/drawable/ic_lucide_*), tinted, sized. */
+    private fun lucide(res: Int, tint: Int, sizeDp: Int = 18): android.graphics.drawable.Drawable? =
+        runCatching {
+            val d = androidx.core.content.ContextCompat.getDrawable(this, res)?.mutate()
+            d?.setTint(tint)
+            d?.setBounds(0, 0, dp(sizeDp), dp(sizeDp))
+            d
+        }.getOrNull()
+
+    private fun TextView.withIcon(res: Int, tint: Int, sizeDp: Int = 18) {
+        setCompoundDrawables(lucide(res, tint, sizeDp), null, null, null)
+        compoundDrawablePadding = dp(7)
+        gravity = Gravity.CENTER_VERTICAL
+    }
+
+    private fun chip(
+        label: String, selected: Boolean, icon: Int? = null, onClick: () -> Unit,
+    ): Button =
         Button(this).apply {
             text = label; isAllCaps = false; textSize = 14f
-            setTextColor(if (selected) Color.rgb(0x20, 0x15, 0x03) else ink)
+            val fg = if (selected) Color.rgb(0x20, 0x15, 0x03) else ink
+            setTextColor(fg)
+            if (icon != null) withIcon(icon, fg, 17)
             background = rounded(
                 if (selected) amber else if (night) Color.rgb(0x26, 0x23, 0x20) else Color.rgb(0xEF, 0xE6, 0xD8),
                 14, if (selected) null else Color.argb(70, 0xF5, 0xA5, 0x24),
@@ -128,9 +149,10 @@ class QuickShareActivity : Activity() {
             setOnClickListener { onClick() }
         }
 
-    private fun label(text: String): TextView = TextView(this).apply {
+    private fun label(text: String, icon: Int? = null): TextView = TextView(this).apply {
         this.text = text; textSize = 13f; setTextColor(muted)
         setPadding(0, dp(14), 0, dp(6))
+        if (icon != null) withIcon(icon, muted, 15)
     }
 
     private fun buildSheet() {
@@ -155,9 +177,23 @@ class QuickShareActivity : Activity() {
                 gravity = Gravity.CENTER_HORIZONTAL; bottomMargin = dp(12)
             }
         })
-        sheet.addView(TextView(this).apply {
-            text = "Configure before download"; textSize = 20f
-            typeface = Typeface.DEFAULT_BOLD; setTextColor(ink)
+        sheet.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(TextView(this@QuickShareActivity).apply {
+                text = "Configure before download"; textSize = 20f
+                typeface = Typeface.DEFAULT_BOLD; setTextColor(ink)
+                layoutParams = LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
+                )
+            })
+            addView(android.widget.ImageButton(this@QuickShareActivity).apply {
+                setImageDrawable(lucide(R.drawable.ic_lucide_x, muted, 20))
+                background = null
+                contentDescription = "Close"
+                setPadding(dp(8), dp(8), dp(8), dp(8))
+                setOnClickListener { finish() }
+            })
         })
         thumbView = ImageView(this).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
@@ -177,6 +213,14 @@ class QuickShareActivity : Activity() {
         subView = TextView(this).apply {
             text = platformLabel(); textSize = 13f; setTextColor(muted)
             setPadding(0, dp(3), 0, 0)
+            withIcon(
+                when (kind) {
+                    "torrent" -> R.drawable.ic_lucide_magnet
+                    "direct" -> R.drawable.ic_lucide_file
+                    else -> R.drawable.ic_lucide_globe
+                },
+                muted, 15,
+            )
         }
         sheet.addView(subView)
         statusView = TextView(this).apply {
@@ -186,26 +230,28 @@ class QuickShareActivity : Activity() {
         sheet.addView(statusView)
 
         if (kind == "media") {
-            sheet.addView(label("•  Download type"))
+            sheet.addView(label("Download type", R.drawable.ic_lucide_sliders))
             typeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             sheet.addView(typeRow)
             renderTypeRow()
-            sheet.addView(label("Quality"))
+            sheet.addView(label("Quality", R.drawable.ic_lucide_gauge))
             qualityRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             sheet.addView(qualityRow)
             renderQualityRow()
         }
         val saveName = getSharedPreferences("getrix_storage", MODE_PRIVATE)
             .getString("tree_name", null)
-        sheet.addView(label("Save to"))
+        sheet.addView(label("Save to", R.drawable.ic_lucide_folder))
         sheet.addView(TextView(this).apply {
             text = saveName ?: "Downloads/Getrix"; textSize = 14f; setTextColor(ink)
+            withIcon(R.drawable.ic_lucide_folder, amber, 17)
         })
 
         startButton = Button(this).apply {
             text = "Start download"; isAllCaps = false; textSize = 16f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.rgb(0x20, 0x15, 0x03))
+            withIcon(R.drawable.ic_lucide_download, Color.rgb(0x20, 0x15, 0x03), 19)
             background = rounded(amber, 16)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(54),
@@ -215,6 +261,7 @@ class QuickShareActivity : Activity() {
         sheet.addView(startButton)
         sheet.addView(Button(this).apply {
             text = "Cancel"; isAllCaps = false; textSize = 15f; setTextColor(muted)
+            withIcon(R.drawable.ic_lucide_x, muted, 16)
             background = null
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(48),
@@ -240,15 +287,15 @@ class QuickShareActivity : Activity() {
     private fun renderTypeRow() {
         if (!::typeRow.isInitialized) return
         typeRow.removeAllViews()
-        typeRow.addView(chip("🎵  Audio", downloadType == "audio") {
+        typeRow.addView(chip("Audio", downloadType == "audio", R.drawable.ic_lucide_music) {
             downloadType = "audio"; renderTypeRow(); renderQualityRow()
         })
-        typeRow.addView(chip("🎬  Video", downloadType == "video") {
+        typeRow.addView(chip("Video", downloadType == "video", R.drawable.ic_lucide_film) {
             downloadType = "video"; if (preset == "audio") preset = "best"
             renderTypeRow(); renderQualityRow()
         })
         if (entryUrls.size > 1) {
-            typeRow.addView(chip("☰  Playlist (${entryUrls.size})", downloadType == "playlist") {
+            typeRow.addView(chip("Playlist (${entryUrls.size})", downloadType == "playlist", R.drawable.ic_lucide_list) {
                 downloadType = "playlist"; if (preset == "audio") preset = "best"
                 renderTypeRow(); renderQualityRow()
             })
@@ -259,11 +306,14 @@ class QuickShareActivity : Activity() {
         if (!::qualityRow.isInitialized) return
         qualityRow.removeAllViews()
         if (downloadType == "audio") {
-            qualityRow.addView(chip("Best audio", true) {})
+            qualityRow.addView(chip("Best audio", true, R.drawable.ic_lucide_music) {})
             return
         }
         for ((id, text) in listOf("best" to "Best", "1080p" to "1080p", "720p" to "720p")) {
-            qualityRow.addView(chip(text, preset == id) { preset = id; renderQualityRow() })
+            qualityRow.addView(chip(
+                text, preset == id,
+                if (preset == id) R.drawable.ic_lucide_check else R.drawable.ic_lucide_film,
+            ) { preset = id; renderQualityRow() })
         }
     }
 
@@ -322,7 +372,9 @@ class QuickShareActivity : Activity() {
                             .takeIf { it.startsWith("http") }
                     }
                 }
-                json.optString("title").takeIf { it.isNotEmpty() }?.let { titleView.text = it }
+                json.optString("title").takeIf { it.isNotEmpty() }?.let {
+                    titleView.text = it; probedTitle = it
+                }
                 val extractor = json.optString("extractor_key")
                 val duration = json.optLong("duration", 0)
                 subView.text = listOf(
@@ -342,8 +394,9 @@ class QuickShareActivity : Activity() {
                     .ifEmpty { json.optJSONArray("thumbnails")?.let {
                         it.optJSONObject(it.length() - 1)?.optString("url") ?: ""
                     } ?: "" }
-                if (thumb.startsWith("http") && prefs.getBoolean("showThumbnail", true)) {
-                    loadThumbnail(thumb)
+                if (thumb.startsWith("http")) {
+                    probedThumb = thumb
+                    if (prefs.getBoolean("showThumbnail", true)) loadThumbnail(thumb)
                 }
             }
         }.start()
@@ -371,6 +424,10 @@ class QuickShareActivity : Activity() {
             .put("kind", kind)
             .put("url", link)
             .put("preset", effectivePreset)
+        // Real title/thumbnail ride along so Home card, history and
+        // the notification show them from the first second.
+        if (probedTitle.isNotEmpty()) req.put("title", probedTitle)
+        if (probedThumb.isNotEmpty()) req.put("thumbnail", probedThumb)
         if (downloadType == "playlist" && entryUrls.size > 1) {
             req.put("entries", JSONArray(entryUrls))
         }
@@ -391,17 +448,36 @@ class QuickShareActivity : Activity() {
                 startButton.text = "Starting…"
             }
             prefs.edit().putString("pendingQuickStart", "getrixquick:$req").apply()
+            GetrixBridge.appContext = applicationContext
             android.util.Log.i("GetrixQuick", "start kind=$kind preset=$effectivePreset url=$link")
             runCatching {
-                GetrixDownloadService.update(this, "Downloading", -1, false, "Starting…")
+                GetrixDownloadService.update(
+                    this, probedTitle.ifEmpty { "Downloading" }, -1, false,
+                    "Starting…", probedThumb,
+                )
             }.onFailure { android.util.Log.w("GetrixQuick", "FGS start failed", it) }
-            val intent = Intent(this, MainActivity::class.java).apply {
-                action = Intent.ACTION_MAIN
-                putExtra(EXTRA_QUICK_START, "getrixquick:$req")
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            if (GetrixBridge.coreRunning) {
+                // WARM (1.0.4): Rust core already running in this
+                // process — hand the request to its poller directly.
+                // MainActivity is never launched, so finishing this
+                // sheet returns straight to TikTok / the previous app.
+                GetrixBridge.emitLink("getrixquick:$req", "quick-share")
+            } else {
+                // COLD: MainActivity must boot the Tauri/Rust core.
+                // It detects the quick extra before first paint,
+                // stays transparent and moveTaskToBack immediately.
+                val intent = Intent(this, MainActivity::class.java).apply {
+                    action = Intent.ACTION_MAIN
+                    putExtra(EXTRA_QUICK_START, "getrixquick:$req")
+                    addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                            Intent.FLAG_ACTIVITY_NO_ANIMATION,
+                    )
+                }
+                startActivity(intent)
             }
-            startActivity(intent)
-            Toast.makeText(this, "Download started in Getrix 🍍", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Download started in Getrix", Toast.LENGTH_LONG).show()
             finish()
         } catch (t: Throwable) {
             android.util.Log.e("GetrixQuick", "start failed", t)

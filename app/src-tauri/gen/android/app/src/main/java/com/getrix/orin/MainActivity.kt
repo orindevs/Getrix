@@ -18,7 +18,30 @@ class MainActivity : TauriActivity() {
       StorageFolder.onPicked(this, uri)
     }
 
+  // True while this launch is a cold quick-sheet Start: the window
+  // stays invisible and the task goes straight to the back so the
+  // user remains in the app they shared from (1.0.4). Restored on
+  // the next normal resume.
+  private var quickHidden: Boolean = false
+
   override fun onCreate(savedInstanceState: Bundle?) {
+    GetrixBridge.coreRunning = true
+    GetrixBridge.appContext = applicationContext
+    val quickCold = intent?.getStringExtra(QuickShareActivity.EXTRA_QUICK_START) != null
+    if (quickCold) {
+      // BEFORE super.onCreate / first paint: transparent window and
+      // move the task behind the previous app immediately. The
+      // Rust core still boots (setup + poller) in the background
+      // under the foreground service.
+      quickHidden = true
+      runCatching {
+        window.setBackgroundDrawable(
+          android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT),
+        )
+        window.decorView.alpha = 0f
+      }
+      moveTaskToBack(true)
+    }
     enableEdgeToEdge()
     YtDlpBridge.init(this)
     // Silent GitHub release check on every app open + periodic job.
@@ -133,9 +156,12 @@ class MainActivity : TauriActivity() {
       GetrixDownloadService.update(this, "Downloading", -1, false, "Starting…")
     }.onFailure { android.util.Log.w("GetrixQuick", "FGS start failed", it) }
     GetrixBridge.emitLink(req, "quick-share")
-    findViewById<android.view.View>(android.R.id.content)?.postDelayed({
-      moveTaskToBack(true)
-    }, 4000)
+    // Immediately to the back — the old 4 s delay landed the user
+    // inside Getrix (1.0.4 root cause). Core poller executes the
+    // request in the background under the FGS.
+    quickHidden = true
+    runCatching { window.decorView.alpha = 0f }
+    moveTaskToBack(true)
     return true
   }
 
@@ -166,6 +192,20 @@ class MainActivity : TauriActivity() {
 
   override fun onResume() {
     super.onResume()
+    if (quickHidden) {
+      // A later normal open: restore visibility. (The quick launch
+      // itself resumes once before moveTaskToBack settles; only
+      // restore when the intent no longer carries a quick start.)
+      if (intent?.getStringExtra(QuickShareActivity.EXTRA_QUICK_START) == null) {
+        quickHidden = false
+        runCatching { window.decorView.alpha = 1f }
+      } else {
+        // Consume the extra so the next resume restores, and stay
+        // in the back.
+        intent?.removeExtra(QuickShareActivity.EXTRA_QUICK_START)
+        moveTaskToBack(true)
+      }
+    }
     syncQuickSettings()
     // Re-apply insets after resume (nav mode / rotation changes).
     findViewById<android.view.View>(android.R.id.content)?.let {

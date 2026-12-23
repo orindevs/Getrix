@@ -206,6 +206,9 @@ mod inner {
     /// True when every component the background bootstrap can install
     /// has a usable managed binary (ffmpeg is Windows-only remotely).
     pub fn media_components_ready() -> bool {
+        if cfg!(target_os = "ios") {
+            return true; // native extractor, no components
+        }
         if cfg!(target_os = "android") {
             return true;
         } // bundled Chaquopy yt-dlp
@@ -309,6 +312,9 @@ mod inner {
     }
 
     fn resolve_ytdlp() -> Result<PathBuf, DmError> {
+        if cfg!(target_os = "ios") {
+            return Ok(PathBuf::from("native-extractor"));
+        }
         if cfg!(target_os = "android") {
             // Sentinel: execution goes through the Chaquopy JNI bridge.
             return Ok(PathBuf::from("chaquopy-yt-dlp"));
@@ -403,12 +409,25 @@ mod inner {
             .unwrap_or(false);
         // Filename template: preset ids only, never a raw template
         // from the caller (path-traversal safe by construction).
+        // Default (1.0.4): "Title - TikTok.mp4" — title + website.
+        let site = dm_media::site_name_for_url(url);
+        spec.site_name = Some(site.clone());
         spec.output_template = match opt_str(p, "output_template").as_deref() {
             Some("title") => "%(title)s.%(ext)s".into(),
             Some("channel_title") => "%(channel,uploader)s - %(title)s.%(ext)s".into(),
             Some("date_title") => "%(upload_date)s - %(title)s.%(ext)s".into(),
-            _ => "%(title)s [%(id)s].%(ext)s".into(),
+            Some("title_id") => "%(title)s [%(id)s].%(ext)s".into(),
+            _ => format!("%(title)s - {site}.%(ext)s"),
         };
+        // Title/thumbnail: explicit payload (quick sheet / in-app
+        // probe) wins, else a cached probe of the same URL.
+        let cached = mgr.cached_probe_meta(url);
+        spec.title = opt_str(p, "title")
+            .filter(|s| !s.trim().is_empty() && s.len() <= 512)
+            .or_else(|| cached.as_ref().and_then(|(title, _)| title.clone()));
+        spec.thumbnail = opt_str(p, "thumbnail")
+            .filter(|s| s.len() <= 4096 && (s.starts_with("https://") || s.starts_with("http://")))
+            .or_else(|| cached.as_ref().and_then(|(_, thumb)| thumb.clone()));
         spec.embed_subtitles = p
             .get("embed_subtitles")
             .and_then(Value::as_bool)
@@ -445,6 +464,10 @@ mod inner {
         fn scrub(value: &mut Value, keep_url: bool) {
             match value {
                 Value::Object(map) => {
+                    // NOTE (1.0.4): "thumbnail" is KEPT — scrubbing it
+                    // was why cards/quick sheet showed an MP4 icon
+                    // instead of the real thumbnail. It is a public
+                    // image URL, not a media credential.
                     for key in [
                         "manifest_url",
                         "http_headers",
@@ -453,9 +476,18 @@ mod inner {
                         "requested_subtitles",
                         "webpage_url",
                         "original_url",
-                        "thumbnail",
                     ] {
                         map.remove(key);
+                    }
+                    if !map.contains_key("thumbnail") {
+                        if let Some(best) = map.get("thumbnails")
+                            .and_then(Value::as_array)
+                            .and_then(|a| a.last())
+                            .and_then(|e| e.get("url"))
+                            .cloned()
+                        {
+                            map.insert("thumbnail".into(), best);
+                        }
                     }
                     if !keep_url {
                         map.remove("url");
@@ -770,7 +802,7 @@ mod inner {
                 // metadata, then start the job immediately (Delegate
                 // by default, Accelerated when mode requests it).
                 if let Some(selector) = preset.as_deref().and_then(preset_selector) {
-                    let accelerated = opt_str(p, "mode").as_deref() == Some("accelerated");
+                    let accelerated = cfg!(target_os = "ios") || opt_str(p, "mode").as_deref() == Some("accelerated");
                     let started = if accelerated {
                         match try_start_accelerated(p, &url, selector, defaults) {
                             Some(res) => res,
@@ -812,7 +844,7 @@ mod inner {
                     })
                     .unwrap_or_else(|| "bv*+ba/b".to_string());
                 let binary = resolve_ytdlp()?;
-                let accelerated = opt_str(p, "mode").as_deref() == Some("accelerated");
+                let accelerated = cfg!(target_os = "ios") || opt_str(p, "mode").as_deref() == Some("accelerated");
                 let job_id = if accelerated {
                     match try_start_accelerated(p, &url, &selector, defaults) {
                         Some(res) => res?,
@@ -852,6 +884,15 @@ mod inner {
             "media_jobs" => {
                 let items: Vec<Value> = mgr.snapshots().iter().map(snapshot_json).collect();
                 Ok(json!({"items": items}))
+            }
+            "media_remove" => {
+                let id = req_str(p, "id")?;
+                Ok(json!({"removed": mgr.remove(&id)}))
+            }
+            "media_rename_final" => {
+                let id = req_str(p, "id")?;
+                let path = req_str(p, "path")?;
+                Ok(json!({"renamed": mgr.rename_final(&id, PathBuf::from(path))}))
             }
             "components_list" => {
                 let items = mgr.components.list_all_checked().map_err(map_err)?;

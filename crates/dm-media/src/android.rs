@@ -583,3 +583,79 @@ pub fn login_clear_webview() {
     });
 }
 
+
+/// FGS update carrying the real thumbnail URL for the large icon.
+pub fn fgs_update_thumb(title: &str, percent: i32, paused: bool, detail: &str, thumb: &str) {
+    with_env(|env, ctx| {
+        let class = load_app_class(env, "com.getrix.orin.AndroidSystem").ok()?;
+        let (t, d, th) = (jstr(env, title)?, jstr(env, detail)?, jstr(env, thumb)?);
+        env.call_static_method(
+            &class,
+            "updateDownloadServiceThumb",
+            "(Landroid/content/Context;Ljava/lang/String;IZLjava/lang/String;Ljava/lang/String;)V",
+            &[
+                JValue::Object(ctx),
+                JValue::Object(&t),
+                JValue::Int(percent),
+                JValue::Bool(paused as u8),
+                JValue::Object(&d),
+                JValue::Object(&th),
+            ],
+        )
+        .ok()?;
+        Some(())
+    });
+}
+
+/// Share sheet for a finished file (FileProvider/published URI).
+pub fn share_file_path(path: &str) -> bool {
+    let path = path.to_owned();
+    with_env(|env, ctx| {
+        let class = load_app_class(env, "com.getrix.orin.AndroidSystem").ok()?;
+        let jpath = jstr(env, &path)?;
+        let result = env.call_static_method(
+            &class, "shareFile",
+            "(Landroid/content/Context;Ljava/lang/String;)Z",
+            &[JValue::Object(ctx), JValue::Object(&jpath)],
+        ).ok()?;
+        result.z().ok()
+    }).unwrap_or(false)
+}
+
+/// Open the system Downloads folder (Downloads/Getrix lives there).
+pub fn open_downloads_folder() -> bool {
+    with_env(|env, ctx| {
+        let class = load_app_class(env, "com.getrix.orin.AndroidSystem").ok()?;
+        let result = env.call_static_method(
+            &class, "openDownloadsFolder",
+            "(Landroid/content/Context;)Z",
+            &[JValue::Object(ctx)],
+        ).ok()?;
+        result.z().ok()
+    }).unwrap_or(false)
+}
+
+/// Rename the published copy (MediaStore/SAF). JSON {ok,found,error}.
+pub fn rename_published(old_name: &str, new_name: &str, size: u64) -> String {
+    let size = size.to_string();
+    call_string_method(
+        "com.getrix.orin.AndroidSystem",
+        "renamePublishedJson",
+        &[old_name, new_name, &size],
+    )
+}
+
+/// Delete the published copy (MediaStore/SAF). JSON {ok,found,error}.
+pub fn delete_published(name: &str, size: u64) -> String {
+    let size = size.to_string();
+    call_string_method(
+        "com.getrix.orin.AndroidSystem",
+        "deletePublishedJson",
+        &[name, &size],
+    )
+}
+
+/// JPEG data-URI thumbnail (video frame/image), "" when none.
+pub fn file_thumbnail(path: &str) -> String {
+    call_string_method("com.getrix.orin.AndroidSystem", "fileThumbnail", &[path])
+}

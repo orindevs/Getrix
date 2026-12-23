@@ -113,6 +113,13 @@ pub struct JobSpec {
     pub private: bool,
     /// Extra child environment (tests use it for fake-binary modes).
     pub env_extra: Vec<(String, String)>,
+    /// Video title from probe/quick sheet, for card + notification.
+    pub title: Option<String>,
+    /// Thumbnail URL from probe/quick sheet, persisted on the job so
+    /// Home/history/notification show the real thumbnail (1.0.4).
+    pub thumbnail: Option<String>,
+    /// Friendly website name ("TikTok") for display + filename.
+    pub site_name: Option<String>,
 }
 
 impl JobSpec {
@@ -145,6 +152,9 @@ impl JobSpec {
             speed_limit_bps: 0,
             private: false,
             env_extra: Vec::new(),
+            title: None,
+            thumbnail: None,
+            site_name: None,
         }
     }
 
@@ -326,6 +336,15 @@ impl JobSpec {
             full_template,
             "--progress-template".into(),
             DOWNLOAD_TEMPLATE.into(),
+            // Continuous progress (1.0.4): emit at most every 0.5 s
+            // instead of yt-dlp's coarse default bursts.
+            "--progress-delta".into(),
+            "0.5".into(),
+            // Sanitized, bounded filenames: "Title - TikTok.mp4"
+            // with <>:"/\\|?* stripped by yt-dlp itself.
+            "--windows-filenames".into(),
+            "--trim-filenames".into(),
+            "180".into(),
             "--print".into(),
             "after_move:filepath".into(),
             "--concurrent-fragments".into(),
@@ -654,6 +673,12 @@ pub struct JobSnapshot {
     pub private: bool,
     /// Applied `--limit-rate` bytes/sec; 0 = unlimited.
     pub speed_limit_bps: u64,
+    /// Video title when known (probe/quick sheet/final filename).
+    pub title: Option<String>,
+    /// Real thumbnail URL when known.
+    pub thumbnail: Option<String>,
+    /// Friendly website name ("TikTok").
+    pub site_name: Option<String>,
 }
 
 /// One running/paused Delegate job.
@@ -681,6 +706,16 @@ pub struct DelegateJob {
     readers: Vec<std::thread::JoinHandle<()>>,
     final_path: Option<PathBuf>,
     error: Option<(ErrorKind, String)>,
+    /// Bytes of finished streams (video before audio starts).
+    completed_bytes: u64,
+    completed_total: u64,
+    /// Peak fraction (0..=1) of the current stream; estimates that
+    /// grow mid-stream must not move progress backwards.
+    stream_peak: f64,
+    /// Peak weighted overall percent (0..=100), monotonic.
+    overall_peak: f64,
+    seen_destinations: Vec<String>,
+    current_is_audio: bool,
 }
 
 impl DelegateJob {
@@ -702,6 +737,12 @@ impl DelegateJob {
             readers: Vec::new(),
             final_path: None,
             error: None,
+            completed_bytes: 0,
+            completed_total: 0,
+            stream_peak: 0.0,
+            overall_peak: 0.0,
+            seen_destinations: Vec::new(),
+            current_is_audio: false,
         }
     }
 
@@ -1039,6 +1080,45 @@ impl DelegateJob {
         let _ = rx.recv_timeout(Duration::from_secs(2));
     }
 
+    fn expects_two_streams(&self) -> bool {
+        self.spec.format_selector.contains('+') && !self.spec.without_ffmpeg()
+    }
+
+    /// Weighted, monotonic overall percent: video 0-85, audio
+    /// 85-95, merging 97, finishing 99, done 100. Single-stream
+    /// jobs use 0-95 then merge/finish. Never goes backwards.
+    fn refresh_overall(&mut self) {
+        let two = self.expects_two_streams();
+        let overall = match self.stage {
+            Stage::Done => 100.0,
+            Stage::Merging => 97.0,
+            Stage::PostProcessing => 99.0,
+            Stage::DownloadingAudio if two && self.completed_bytes > 0 => {
+                85.0 + self.stream_peak * 10.0
+            }
+            Stage::DownloadingVideo if two => self.stream_peak * 85.0,
+            Stage::Queued | Stage::Extracting => self.overall_peak,
+            _ => self.stream_peak * 95.0,
+        };
+        let capped = if self.stage == Stage::Done { 100.0 } else { overall.min(99.0) };
+        self.overall_peak = self.overall_peak.max(capped);
+    }
+
+    fn phase_label(&self) -> &'static str {
+        match self.stage {
+            Stage::Queued => "Queued",
+            Stage::Extracting => "Checking link",
+            Stage::DownloadingVideo => "Downloading video",
+            Stage::DownloadingAudio => "Downloading audio",
+            Stage::Merging => "Merging",
+            Stage::PostProcessing => "Finishing",
+            Stage::Done => "Done",
+            Stage::Failed => "Failed",
+            Stage::Paused => "Paused",
+            Stage::Cancelled => "Cancelled",
+        }
+    }
+
     fn note_line(&mut self, stdout: bool, line: &str) {
         let clean = redact(line);
         self.log.push_back(clean);
@@ -1055,36 +1135,85 @@ impl DelegateJob {
         // output is settled when the writer exits.
         let stage_locked = self.stage.is_terminal() || self.stage == Stage::Paused;
         if let Some(progress) = parse_progress_line(line) {
+            // The template carries no filename: keep the Destination
+            // name instead of wiping it every progress line (that
+            // also broke audio/video stage detection, 1.0.4).
+            let filename = self.progress.filename.clone();
             self.progress = progress;
-            if !stage_locked && matches!(self.stage, Stage::Queued | Stage::Extracting) {
-                self.stage = if is_audio_filename(self.progress.filename.as_deref()) {
+            if self.progress.filename.is_none() {
+                self.progress.filename = filename;
+            }
+            if let Some(frac) = stream_fraction(&self.progress) {
+                self.stream_peak = self.stream_peak.max(frac);
+            }
+            if self.progress.status.as_deref() == Some("finished") {
+                self.stream_peak = 1.0;
+            }
+            if !stage_locked
+                && matches!(
+                    self.stage,
+                    Stage::Queued | Stage::Extracting | Stage::DownloadingVideo
+                        | Stage::DownloadingAudio
+                )
+            {
+                self.stage = if self.current_is_audio
+                    || is_audio_filename(self.progress.filename.as_deref())
+                {
                     Stage::DownloadingAudio
                 } else {
                     Stage::DownloadingVideo
                 };
             }
+            self.refresh_overall();
             return;
         }
-        if line.contains("[Merger]") {
+        if line.contains("[Merger]") || line.contains("Merging formats") {
             if !stage_locked {
                 self.stage = Stage::Merging;
             }
-        } else if line.contains("[ExtractAudio]") || line.contains("Post-processing") {
+            self.refresh_overall();
+        } else if line.contains("[ExtractAudio]") || line.contains("Post-processing")
+            || line.contains("[VideoConvertor]") || line.contains("[EmbedThumbnail]")
+        {
             if !stage_locked {
                 self.stage = Stage::PostProcessing;
             }
+            self.refresh_overall();
         } else if let Some(dest) = destination_candidate(line) {
-            // `[download] Destination: <path>` — the progress template
-            // carries no filename, so this drives the audio/video
-            // stage label, including the second (audio) file (C5).
+            // `[download] Destination: <path>` — a NEW destination is
+            // the second stream (audio): bank the finished stream's
+            // bytes and reset per-stream progress so overall percent
+            // is weighted, never restarting near 0 (1.0.4 root cause
+            // of "~50% then complete": raw per-stream bytes replaced
+            // the video totals when audio started).
+            if !self.seen_destinations.contains(&dest) {
+                if !self.seen_destinations.is_empty() {
+                    let banked = self.progress.total_bytes
+                        .or(self.progress.total_bytes_estimate)
+                        .unwrap_or_else(|| self.progress.downloaded_bytes.unwrap_or(0));
+                    self.completed_bytes = self.completed_bytes.saturating_add(banked);
+                    self.completed_total = self.completed_total.saturating_add(banked);
+                    self.stream_peak = 0.0;
+                    self.progress.downloaded_bytes = Some(0);
+                    self.progress.total_bytes = None;
+                    self.progress.total_bytes_estimate = None;
+                    self.progress.speed = None;
+                    self.progress.eta_seconds = None;
+                    self.progress.fragment_index = None;
+                    self.progress.fragment_count = None;
+                }
+                self.seen_destinations.push(dest.clone());
+            }
+            self.current_is_audio = is_audio_filename(Some(&dest));
             self.progress.filename = Some(dest.clone());
             if !stage_locked {
-                self.stage = if is_audio_filename(Some(&dest)) {
+                self.stage = if self.current_is_audio {
                     Stage::DownloadingAudio
                 } else {
                     Stage::DownloadingVideo
                 };
             }
+            self.refresh_overall();
         } else if let Some(path) = final_path_candidate(line, &self.spec.output_dir) {
             // `after_move:filepath` prints the finished file's path.
             self.final_path = Some(path);
@@ -1206,12 +1335,43 @@ impl DelegateJob {
             ),
             None => (None, None, None),
         };
+        let mut progress = self.progress.clone();
+        // Aggregate bytes across streams; hide the total while a
+        // second stream is still to come (it would read 100% of the
+        // video alone). Overall percent is the weighted peak.
+        let current_dl = progress.downloaded_bytes.unwrap_or(0);
+        if self.completed_bytes > 0 || progress.downloaded_bytes.is_some() {
+            progress.downloaded_bytes =
+                Some(self.completed_bytes.saturating_add(current_dl));
+        }
+        let awaiting_second = self.expects_two_streams()
+            && self.seen_destinations.len() < 2
+            && self.stage == Stage::DownloadingVideo;
+        progress.total_bytes = if awaiting_second {
+            None
+        } else {
+            match (self.completed_total, progress.total_bytes) {
+                (0, t) => t,
+                (done, Some(t)) => Some(done.saturating_add(t)),
+                (done, None) => Some(done),
+            }
+        };
+        if self.stage == Stage::DownloadingVideo && self.expects_two_streams() {
+            // ETA covers audio + merge too, not just the video stream.
+            progress.eta_seconds = progress.eta_seconds.map(|e| e * 1.18 + 2.0);
+        }
+        progress.overall_percent = Some(if self.stage == Stage::Done {
+            100.0
+        } else {
+            self.overall_peak
+        });
+        progress.phase = Some(self.phase_label().to_string());
         JobSnapshot {
             mode: "delegate".to_string(),
             id: self.id.clone(),
             url: self.spec.url.clone(),
             state: self.stage.as_str().to_string(),
-            progress: self.progress.clone(),
+            progress,
             final_path: self.final_path.clone(),
             error_kind,
             error_message,
@@ -1225,6 +1385,14 @@ impl DelegateJob {
             warnings: self.spec.warnings(),
             private: self.spec.private,
             speed_limit_bps: self.spec.speed_limit_bps,
+            title: self.spec.title.clone().or_else(|| {
+                self.final_path.as_ref()
+                    .and_then(|p| p.file_stem())
+                    .map(|s| s.to_string_lossy().into_owned())
+            }),
+            thumbnail: self.spec.thumbnail.clone(),
+            site_name: self.spec.site_name.clone()
+                .or_else(|| Some(crate::model::site_name_for_url(&self.spec.url))),
         }
     }
 }
@@ -1275,6 +1443,22 @@ fn spawn_reader<R: Read + Send + 'static>(
 }
 
 /// `[download] Destination: <path>` target, when present.
+/// Fraction of the current stream from bytes (exact or estimate)
+/// or fragments, whichever yt-dlp reported.
+fn stream_fraction(p: &Progress) -> Option<f64> {
+    if let (Some(dl), Some(total)) = (p.downloaded_bytes, p.total_bytes.or(p.total_bytes_estimate)) {
+        if total > 0 {
+            return Some((dl as f64 / total as f64).clamp(0.0, 1.0));
+        }
+    }
+    if let (Some(i), Some(n)) = (p.fragment_index, p.fragment_count) {
+        if n > 0 {
+            return Some((i as f64 / n as f64).clamp(0.0, 1.0));
+        }
+    }
+    None
+}
+
 fn destination_candidate(line: &str) -> Option<String> {
     let rest = line.trim().strip_prefix("[download] Destination:")?;
     let dest = rest.trim();
@@ -1436,7 +1620,8 @@ impl MediaManager {
 
     /// Start a Delegate download. Returns the job id. Fails with
     /// `Busy` when 2 jobs are already running (docs/06 section 6).
-    pub fn start_download(&self, binary: &Path, spec: JobSpec) -> Result<String, MediaError> {
+    #[allow(unused_mut)] // mut used on Android (per-job output dir)
+    pub fn start_download(&self, binary: &Path, mut spec: JobSpec) -> Result<String, MediaError> {
         spec.validate()?;
         let _guard = lock(&self.start_lock);
         if self.active_count() >= MAX_PARALLEL_JOBS {
@@ -1445,6 +1630,13 @@ impl MediaManager {
         self.prune_terminal();
         let n = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
         let id = format!("media-{n}");
+        // Android: per-job output folder so two videos with the same
+        // title never overwrite / "already downloaded"-skip each
+        // other; publishing dedupes the visible copy as (1), (2)…
+        #[cfg(target_os = "android")]
+        {
+            spec.output_dir = spec.output_dir.join(".jobs").join(&id);
+        }
         let mut job = DelegateJob::new(id.clone(), spec);
         job.start(binary, false)?;
         lock(&self.jobs).insert(id.clone(), Arc::new(Mutex::new(job)));
@@ -1621,6 +1813,45 @@ impl MediaManager {
         out
     }
 
+    /// Remove a job from history (file handling is the caller's).
+    /// Active jobs are cancelled first. False when unknown.
+    pub fn remove(&self, id: &str) -> bool {
+        let accel = lock(&self.accelerated).remove(id);
+        if let Some(job) = accel {
+            job.cancel();
+            return true;
+        }
+        let job = lock(&self.jobs).remove(id);
+        if let Some(job) = job {
+            lock_arc(&job).cancel();
+            return true;
+        }
+        false
+    }
+
+    /// Point a finished job at its renamed file (history record).
+    pub fn rename_final(&self, id: &str, new_path: PathBuf) -> bool {
+        if let Ok(job) = self.job_arc(id) {
+            let mut job = lock_arc(&job);
+            if job.final_path.is_some() {
+                job.final_path = Some(new_path);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Title/thumbnail from a cached probe of this URL, when the
+    /// download request itself did not carry them.
+    pub fn cached_probe_meta(&self, url: &str) -> Option<(Option<String>, Option<String>)> {
+        let cache = lock(&self.cache);
+        cache.values().find_map(|(_, info)| {
+            let matches = info.webpage_url.as_deref() == Some(url)
+                || info.extra.get("original_url").and_then(|v| v.as_str()) == Some(url);
+            matches.then(|| (info.title.clone(), info.thumbnail.clone()))
+        })
+    }
+
     /// Start an Accelerated job (docs/06 section 1): yt-dlp already
     /// probed; the engine downloads the chosen formats directly.
     /// `binary` is the managed yt-dlp used only for the automatic
@@ -1782,6 +2013,45 @@ mod tests {
         assert!(s.validate().is_ok());
         s.speed_limit_bps = 1_000_000_000_001;
         assert!(s.validate().is_err());
+    }
+
+    #[test]
+    fn overall_progress_weighted_and_monotonic_across_streams() {
+        // 1.0.4: video 0-85%, audio 85-95%, merge 97% — never the
+        // old "~50% then complete" per-stream jump.
+        let mut job = DelegateJob::new("media-t".into(), spec());
+        job.note_line(true, "[download] Destination: /tmp/out/Title - TikTok.f137.mp4");
+        job.note_line(true, r#"download:{"downloaded_bytes":500,"total_bytes":1000,"total_bytes_estimate":null,"speed":100.0,"eta_seconds":5,"fragment_index":null,"fragment_count":null,"status":"downloading"}"#);
+        let snap = job.snapshot();
+        assert_eq!(snap.progress.overall_percent, Some(42.5));
+        assert_eq!(snap.progress.phase.as_deref(), Some("Downloading video"));
+        assert_eq!(snap.progress.total_bytes, None, "total hidden until audio known");
+        job.note_line(true, r#"download:{"downloaded_bytes":1000,"total_bytes":1000,"total_bytes_estimate":null,"speed":100.0,"eta_seconds":0,"fragment_index":null,"fragment_count":null,"status":"finished"}"#);
+        assert_eq!(job.snapshot().progress.overall_percent, Some(85.0));
+        // Audio stream starts: raw bytes reset, overall must not.
+        job.note_line(true, "[download] Destination: /tmp/out/Title - TikTok.f140.m4a");
+        job.note_line(true, r#"download:{"downloaded_bytes":50,"total_bytes":100,"total_bytes_estimate":null,"speed":50.0,"eta_seconds":1,"fragment_index":null,"fragment_count":null,"status":"downloading"}"#);
+        let snap = job.snapshot();
+        assert_eq!(snap.progress.overall_percent, Some(90.0));
+        assert_eq!(snap.progress.phase.as_deref(), Some("Downloading audio"));
+        assert_eq!(snap.progress.downloaded_bytes, Some(1050));
+        assert_eq!(snap.progress.total_bytes, Some(1100));
+        // Estimate grows: percent must not go backwards.
+        job.note_line(true, r#"download:{"downloaded_bytes":50,"total_bytes":null,"total_bytes_estimate":10000,"speed":50.0,"eta_seconds":9,"fragment_index":null,"fragment_count":null,"status":"downloading"}"#);
+        assert_eq!(job.snapshot().progress.overall_percent, Some(90.0));
+        job.note_line(true, "[Merger] Merging formats into \"/tmp/out/Title - TikTok.mp4\"");
+        let snap = job.snapshot();
+        assert_eq!(snap.progress.overall_percent, Some(97.0));
+        assert_eq!(snap.progress.phase.as_deref(), Some("Merging"));
+    }
+
+    #[test]
+    fn site_names_for_filenames() {
+        use crate::model::site_name_for_url;
+        assert_eq!(site_name_for_url("https://www.tiktok.com/@a/video/1"), "TikTok");
+        assert_eq!(site_name_for_url("https://vm.tiktok.com/x"), "TikTok");
+        assert_eq!(site_name_for_url("https://www.instagram.com/reel/x"), "Instagram");
+        assert_eq!(site_name_for_url("https://example.com/v"), "Example");
     }
 
     #[test]

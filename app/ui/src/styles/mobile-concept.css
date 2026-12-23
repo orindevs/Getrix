@@ -734,3 +734,37 @@ html.getrix-mobile { scroll-behavior: auto; }
   -webkit-user-select: text; user-select: text;
   -webkit-touch-callout: default;
 }
+
+/* iOS: WKWebView safe-area env can report 0; guarantee Dynamic Island clearance */
+@supports (-webkit-touch-callout: none) {
+  .m-header { padding-top: max(calc(14px + env(safe-area-inset-top)), 58px); }
+  .m-onboard { padding-top: max(calc(14px + env(safe-area-inset-top)), 58px); }
+}
+
+/* ── Slim stats strip (1.0.4): Speed · Storage · Active, one row ── */
+.m-app .m-stats-strip {
+  display: flex; align-items: center; gap: 4px;
+  margin-top: 10px; padding: 7px 6px; border-radius: 14px;
+  background: var(--m-surface);
+  border: 1px solid var(--m-line);
+  box-shadow: var(--m-card-shadow);
+}
+.m-app .m-stat-item {
+  flex: 1 1 0; min-width: 0;
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  font-size: 12.5px; line-height: 1.2; white-space: nowrap;
+  color: var(--m-amber);
+}
+.m-app .m-stat-item + .m-stat-item {
+  border-left: 1px solid var(--m-line);
+}
+.m-app .m-stat-item strong {
+  color: var(--m-text); font-weight: 650; letter-spacing: -0.01em;
+  overflow: hidden; text-overflow: ellipsis;
+}
+.m-app .m-stat-item .m-stat-unit { font-size: 11px; font-weight: 550; color: var(--m-muted); }
+.m-app .m-stat-item .m-stat-label { font-size: 11.5px; font-weight: 550; color: var(--m-muted); }
+@media (max-width: 360px) {
+  .m-app .m-stat-item { font-size: 11.5px; gap: 4px; }
+  .m-app .m-stat-item .m-stat-label { font-size: 10.5px; }
+}

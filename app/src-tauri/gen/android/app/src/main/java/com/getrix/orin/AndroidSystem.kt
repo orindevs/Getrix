@@ -40,6 +40,44 @@ object AndroidSystem {
         GetrixDownloadService.update(context, title, percent, paused, detail)
     }
 
+    /** FGS update with the real thumbnail as notification large icon. */
+    @JvmStatic
+    fun updateDownloadServiceThumb(
+        context: Context,
+        title: String,
+        percent: Int,
+        paused: Boolean,
+        detail: String,
+        thumbnailUrl: String,
+    ) {
+        YtDlpBridge.init(context)
+        GetrixDownloadService.update(context, title, percent, paused, detail, thumbnailUrl)
+    }
+
+    @JvmStatic
+    fun shareFile(context: Context, path: String): Boolean =
+        FileActions.share(context, path)
+
+    @JvmStatic
+    fun openDownloadsFolder(context: Context): Boolean =
+        FileActions.openDownloads(context)
+
+    @JvmStatic
+    fun renamePublishedJson(
+        context: Context, oldName: String, newName: String, size: String,
+    ): String = FileActions.renamePublishedJson(
+        context, oldName, newName, size.toLongOrNull() ?: 0L,
+    )
+
+    @JvmStatic
+    fun deletePublishedJson(context: Context, name: String, size: String): String =
+        FileActions.deletePublishedJson(context, name, size.toLongOrNull() ?: 0L)
+
+    /** JPEG data URI thumbnail (video frame/image), "" when none. */
+    @JvmStatic
+    fun fileThumbnail(context: Context, path: String): String =
+        FileActions.thumbnailDataUri(context, path)
+
     @JvmStatic
     fun stopDownloadService(context: Context) {
         GetrixDownloadService.stop(context)
@@ -92,13 +130,26 @@ object AndroidSystem {
             openIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val notification = NotificationCompat.Builder(context, CHANNEL_DONE)
+        val builder = NotificationCompat.Builder(context, CHANNEL_DONE)
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
             .setContentTitle(title.ifEmpty { "Download complete" })
             .setContentText("Download complete — tap to open")
             .setAutoCancel(true)
             .setContentIntent(pending)
-            .build()
+        // Real thumbnail as large icon when we can make one.
+        runCatching {
+            val bmp = when {
+                file != null && file.isFile ->
+                    FileActions.thumbnailBitmap(context, file.absolutePath)
+                published != null && android.os.Build.VERSION.SDK_INT >= 29 ->
+                    context.contentResolver.loadThumbnail(
+                        published, android.util.Size(256, 256), null,
+                    )
+                else -> null
+            }
+            if (bmp != null) builder.setLargeIcon(FileActions.scaleDown(bmp, 256))
+        }
+        val notification = builder.build()
         notify(context, 2000 + (title.hashCode() and 0x3FF), notification)
     }
 

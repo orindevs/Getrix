@@ -393,13 +393,6 @@ function ProgressRing({ value, done = false }: { value: number | null; done?: bo
   );
 }
 
-/** Time-of-day greeting, no name — Getrix has no account/profile. */
-function greeting(): string {
-  const h = new Date().getHours();
-  if (h >= 5 && h < 12) return "Good morning";
-  if (h >= 12 && h < 17) return "Good afternoon";
-  return "Good evening";
-}
 
 /** Concept category chips, classified from the real filename/URL
  *  extension (media jobs without a filename yet count as Video, or
@@ -2775,11 +2768,6 @@ function HomeTab({ onOpen, onOpenMedia, onAdd, showThumbs = true }: {
     setFilter("all"); setSort("newest"); setCat("all"); setQuery("");
     setQueueFilter("__all__"); setCategoryFilter("__all__");
   };
-  const quickAdd = async () => {
-    const pasted = await pasteFromClipboard();
-    if (pasted) onAdd(pasted, "clipboard");
-    else onAdd();
-  };
   return (
     <>
       <div className="m-search-wrap">
@@ -2800,14 +2788,13 @@ function HomeTab({ onOpen, onOpenMedia, onAdd, showThumbs = true }: {
           {filtersActive && <span className="m-filter-dot" aria-hidden="true" />}
         </button>
       </div>
-      <div className="m-stat-cards" aria-label="Download statistics">
+      <div className="m-stats-strip" aria-label="Download statistics">
         {statCards.map(({ id, label, Icon, value, unit, sub }) => (
-          <div key={id} className="m-stat-card">
-            <span className="m-stat-icon" aria-hidden="true"><Icon width={17} height={17} /></span>
+          <span key={id} className="m-stat-item" title={`${label}: ${value}${unit ? ` ${unit}` : ""} — ${sub}`}>
+            <Icon width={14} height={14} aria-hidden="true" />
+            <strong>{value}{unit && <span className="m-stat-unit"> {unit}</span>}</strong>
             <span className="m-stat-label">{label}</span>
-            <strong className="m-stat-value">{value}{unit && <span className="m-stat-unit"> {unit}</span>}</strong>
-            <span className="m-stat-sub">{sub}</span>
-          </div>
+          </span>
         ))}
       </div>
       {filterOpen && (
@@ -2887,14 +2874,6 @@ function HomeTab({ onOpen, onOpenMedia, onAdd, showThumbs = true }: {
           </div>
         </section>
       ) : null}
-      <button type="button" className="m-quick-add" onClick={() => void quickAdd()}>
-        <span className="m-quick-add-icon" aria-hidden="true"><LinkIcon width={17} height={17} /></span>
-        <span className="m-quick-add-main">
-          <span className="m-quick-add-title">Quick Add</span>
-          <span className="m-quick-add-sub">Paste a link to download</span>
-        </span>
-        <span className="m-quick-add-arrow" aria-hidden="true"><ChevronRightIcon width={17} height={17} /></span>
-      </button>
       <div className="m-chip-row m-chip-scroll m-cat-chips" role="group" aria-label="Filter by category">
         {catChips.map(([c, label]) => (
           <button key={c} type="button" aria-pressed={cat === c}
@@ -2910,7 +2889,7 @@ function HomeTab({ onOpen, onOpenMedia, onAdd, showThumbs = true }: {
             : cat !== "all" ? `No ${catChips.find(([c]) => c === cat)?.[1].toLowerCase() ?? cat} downloads yet.`
             : orgFiltered ? "No downloads in this queue/category selection."
             : filter === "all" ? "No downloads yet." : `No ${filter} downloads.`}</p>
-          <p className="m-note">{IS_IOS_SAFE ? "Tap Quick Add or the + button and paste a direct link or public archive media — or share one to Getrix from another app." : "Tap Quick Add or the + button and paste any link — video, torrent or file — or share one to Getrix from another app."}</p>
+          <p className="m-note">{IS_IOS_SAFE ? "Tap the + button and paste a direct link or public archive media — or share one to Getrix from another app." : "Tap the + button and paste any link — video, torrent or file — or share one to Getrix from another app."}</p>
           {anyFilter && (
             <button type="button" className="m-btn" onClick={resetFilters}>Clear filters</button>
           )}
@@ -4144,10 +4123,6 @@ export default function MobileApp() {
   const clipDismissedRef = useRef<string | null>(
     (() => { try { return localStorage.getItem("getrix-clip-dismissed"); } catch { return null; } })(),
   );
-  const activeCount = useStore((s) =>
-    s.downloads.filter((d) => ACTIVE.has(d.state)).length
-    + s.mediaJobs.filter((j) => MEDIA_ACTIVE.has(j.state)).length);
-
   const online = useOnline();
   const [tab, setTab] = useState<Tab>("home");
   const [settingsCategory, setSettingsCategory] = useState<SettingsCategory>("all");
@@ -4172,7 +4147,7 @@ export default function MobileApp() {
     const onDown = (e: PointerEvent) => {
       if (e.pointerType !== "touch") return;
       const el = (e.target as HTMLElement | null)?.closest?.(
-        "button:not(:disabled), .m-card, .m-platform-row, .m-quick-add",
+        "button:not(:disabled), .m-card, .m-platform-row",
       );
       if (!el) return;
       const now = performance.now();
@@ -4379,22 +4354,12 @@ export default function MobileApp() {
             {notifUnread > 0 && <span className="m-bell-badge" aria-hidden="true">{notifUnread > 9 ? "9+" : notifUnread}</span>}
           </button>
         </div>
-        <div className="m-header-text">
-          <h1>{tab === "home" ? greeting() : TITLES[tab]}</h1>
-          <p className="m-header-sub">{tab === "home" && !online
-            ? "You're offline — finished downloads still open"
-            : tab === "home"
-            ? activeCount === 1 ? "1 download in progress"
-              : activeCount > 1 ? `${activeCount} downloads in progress`
-              : "No downloads in progress"
-            : SUBTITLES[tab]}</p>
-          {tab === "home" && (
-            <svg className="m-header-wave" viewBox="0 0 160 56" aria-hidden="true" focusable="false">
-              <path d="M2 44 C 34 44, 44 12, 74 12 C 104 12, 112 38, 158 30" />
-              <path className="m-header-wave-2" d="M2 52 C 40 52, 54 24, 86 24 C 116 24, 126 46, 158 42" />
-            </svg>
-          )}
-        </div>
+        {tab !== "home" && (
+          <div className="m-header-text">
+            <h1>{TITLES[tab]}</h1>
+            <p className="m-header-sub">{SUBTITLES[tab]}</p>
+          </div>
+        )}
       </header>)}
 
       <main className="m-main">

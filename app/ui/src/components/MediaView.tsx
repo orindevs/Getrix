@@ -497,13 +497,17 @@ function MediaJobRow({ job, stale, onChanged }: { job: MediaJob; stale: boolean;
     }
   };
 
-  const stage = STAGE_LABELS[job.state] ?? job.state;
   const p = job.progress;
-  const pct =
-    p.downloaded_bytes !== null && p.total_bytes !== null && p.total_bytes > 0
+  const stage = p.phase ?? STAGE_LABELS[job.state] ?? job.state;
+  // Weighted overall % (video+audio+merge), monotonic — raw
+  // per-stream bytes jump when the audio stream starts.
+  const pct = p.overall_percent != null
+    ? Math.min(100, Math.round(p.overall_percent))
+    : p.downloaded_bytes !== null && p.total_bytes !== null && p.total_bytes > 0
       ? Math.min(100, Math.round((p.downloaded_bytes / p.total_bytes) * 100))
       : null;
-  const title = job.final_path ? job.final_path.split(/[\\/]/).pop() ?? job.final_path : hostOf(job.url);
+  const title = job.title
+    ?? (job.final_path ? job.final_path.split(/[\\/]/).pop() ?? job.final_path : hostOf(job.url));
   const progressText = [
     p.downloaded_bytes !== null
       ? `${formatBytes(p.downloaded_bytes)}${p.total_bytes !== null ? ` of ${formatBytes(p.total_bytes)}` : ""}`
