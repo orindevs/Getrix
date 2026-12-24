@@ -26,7 +26,7 @@ experimental-publication-proof = ["dm-engine/experimental-publication-proof"]
 [dependencies]
 dm-core = { path = "../dm-core" }
 dm-torrent = { path = "../dm-torrent", default-features = false }
-base64 = "0.22"
+base64 = "0.23"
 getrandom = "0.3"
 subtle = "2"
 url = "2"

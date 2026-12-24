@@ -677,9 +677,9 @@ dependencies = [
 
 [[package]]
 name = "dm-api"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "dm-core",
  "dm-engine",
  "dm-grabber",
@@ -703,7 +703,7 @@ dependencies = [
 
 [[package]]
 name = "dm-cli"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "dm-api",
  "dm-core",
@@ -717,7 +717,7 @@ dependencies = [
 
 [[package]]
 name = "dm-core"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "fs_at",
  "rustix",
@@ -730,7 +730,7 @@ dependencies = [
 
 [[package]]
 name = "dm-engine"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "dm-core",
  "libc",
@@ -744,7 +744,7 @@ dependencies = [
 
 [[package]]
 name = "dm-grabber"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "dm-core",
  "reqwest 0.12.28",
@@ -756,7 +756,7 @@ dependencies = [
 
 [[package]]
 name = "dm-media"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "dm-engine",
  "jni 0.21.1",
@@ -772,7 +772,7 @@ dependencies = [
 
 [[package]]
 name = "dm-nmhost"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "dm-api",
  "dm-store",
@@ -782,7 +782,7 @@ dependencies = [
 
 [[package]]
 name = "dm-store"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "dm-core",
  "rusqlite",
@@ -793,7 +793,7 @@ dependencies = [
 
 [[package]]
 name = "dm-torrent"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "anyhow",
  "dm-core",
