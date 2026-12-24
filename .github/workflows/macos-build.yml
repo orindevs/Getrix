@@ -72,7 +72,7 @@ jobs:
             --config '{"bundle":{"macOS":{"signingIdentity":"-"}}}'
 
       - name: Upload macOS artifacts (unsigned)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: getrix-macos-unsigned
           if-no-files-found: error
