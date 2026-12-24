@@ -479,6 +479,11 @@ impl ExternalPlayer {
 fn find_on_path(names: &[&str]) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
+        // Empty/relative PATH entries resolve against the current
+        // directory: a planted vlc/mpv there must never launch.
+        if !dir.is_absolute() {
+            continue;
+        }
         for name in names {
             let candidate = dir.join(name);
             if candidate.is_file() {

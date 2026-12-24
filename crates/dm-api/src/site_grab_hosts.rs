@@ -47,21 +47,34 @@ fn fetch(
     body: Option<(String, &'static str)>, // (payload, content-type)
 ) -> Result<Fetched, DmError> {
     check_not_private_host(url)?;
-    let mut req = client
-        .request(method, url)
-        .header("User-Agent", RESOLVER_UA)
-        .header("Accept", "text/html,application/json,*/*;q=0.8")
-        .header("Accept-Language", "en-GB,en;q=0.9");
-    for (name, value) in headers {
-        req = req.header(name.as_str(), value.as_str());
-    }
-    if let Some((payload, content_type)) = body {
-        req = req.header("Content-Type", content_type).body(payload);
-    }
-    let mut resp = req.send().map_err(|e| {
+    // Manual redirect handling: https downgrade and private
+    // redirect targets are refused, and caller headers (GoFile
+    // Authorization, WeTransfer Cookie/CSRF) are confined to the
+    // original host instead of replaying to every redirect hop.
+    // The client itself is built with the public-only DNS
+    // resolver, so rebinding names fail closed too.
+    let mut all_headers: Vec<(String, String)> = vec![
+        ("User-Agent".into(), RESOLVER_UA.into()),
+        (
+            "Accept".into(),
+            "text/html,application/json,*/*;q=0.8".into(),
+        ),
+        ("Accept-Language".into(), "en-GB,en;q=0.9".into()),
+    ];
+    all_headers.extend(headers.iter().cloned());
+    let mut resp = dm_engine::probe::send_following_redirects_body(
+        client,
+        method,
+        url,
+        &all_headers,
+        &[],
+        true,
+        body,
+    )
+    .map_err(|e| {
         err(
             "fetch_failed",
-            format!("could not reach the file host: {}", e.without_url()),
+            format!("could not reach the file host: {e}"),
         )
     })?;
     let status = resp.status().as_u16();
@@ -143,7 +156,7 @@ pub(crate) fn resolve_host_link(
     url: &Url,
 ) -> Option<Result<Vec<ResolvedFile>, DmError>> {
     let host = resolvers::detect(url)?;
-    Some(match host {
+    let resolved = match host {
         Host::Mega => Err(resolve_err(resolvers::mega_unsupported())),
         Host::Dropbox => resolvers::dropbox_direct(url)
             .map(|f| vec![f])
@@ -156,7 +169,17 @@ pub(crate) fn resolve_host_link(
         Host::WeTransfer => wetransfer(client, url),
         Host::OneFichier => fichier(client, url),
         Host::Uptobox => uptobox(client, url),
-    })
+    };
+    // Central gate: every resolved file, whatever parser produced
+    // it, must pass host/scheme/credential validation before it
+    // can become a download (and before any token header on it
+    // is ever sent).
+    Some(resolved.and_then(|files| {
+        for file in &files {
+            resolvers::validate_resolved_file(file).map_err(resolve_err)?;
+        }
+        Ok(files)
+    }))
 }
 
 fn drive(client: &reqwest::blocking::Client, url: &Url) -> Result<Vec<ResolvedFile>, DmError> {

@@ -1,4 +1,5 @@
 import { useState, type CSSProperties } from "react";
+import { safeThumbnailUrl } from "../../lib/urlPrivacy";
 
 /** Skeleton loading placeholders shaped like the real content they
  *  replace (cards, format/file rows, settings rows, thumbnails), so
@@ -125,14 +126,16 @@ export function SettingsSkeleton({ label = "Loading settings", rows = 3 }: {
 /** Thumbnail with skeleton until the image actually paints, then a
  *  soft fade-in. Broken images fall back to the skeleton tile shape
  *  (never a broken-image glyph). */
-export function Thumb({ src, className }: { src: string; className: string }) {
+export function Thumb({ src: rawSrc, className }: { src: string; className: string }) {
+  const src = safeThumbnailUrl(rawSrc);
   const [state, setState] = useState<"loading" | "ready" | "error">("loading");
   return (
     <span className={`m-thumb-wrap ${className}`} aria-hidden="true">
       {state !== "ready" && <span className="m-skel m-skel-fill" />}
-      {state !== "error" && (
+      {src && state !== "error" && (
         <img
           src={src} alt="" loading="lazy" decoding="async" width={116} height={96}
+          referrerPolicy="no-referrer"
           className={state === "ready" ? "m-thumb-img m-thumb-ready" : "m-thumb-img"}
           onLoad={() => setState("ready")}
           onError={() => setState("error")}

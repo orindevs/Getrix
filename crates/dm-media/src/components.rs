@@ -112,6 +112,58 @@ fn valid_version(version: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
+/// Compare dotted version strings numerically where possible
+/// (`2026.12.24` yt-dlp dates, `v2.1.0` Deno, `7.1` ffmpeg).
+/// Non-numeric segments compare lexically; a leading `v` is ignored.
+/// Returns None when either side has no comparable segment (the
+/// ffmpeg `release` placeholder), meaning "cannot prove ordering".
+pub fn compare_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    fn segments(v: &str) -> Vec<String> {
+        v.trim()
+            .trim_start_matches('v')
+            .split(['.', '-', '_'])
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+    let (sa, sb) = (segments(a), segments(b));
+    if sa.is_empty() || sb.is_empty() {
+        return None;
+    }
+    // A purely alphabetic placeholder ("release") proves nothing.
+    if sa.iter().all(|s| s.parse::<u64>().is_err()) || sb.iter().all(|s| s.parse::<u64>().is_err())
+    {
+        return None;
+    }
+    for i in 0..sa.len().max(sb.len()) {
+        let (x, y) = (
+            sa.get(i).map(String::as_str).unwrap_or("0"),
+            sb.get(i).map(String::as_str).unwrap_or("0"),
+        );
+        let ord = match (x.parse::<u64>(), y.parse::<u64>()) {
+            (Ok(xn), Ok(yn)) => xn.cmp(&yn),
+            _ => x.cmp(y),
+        };
+        if ord != std::cmp::Ordering::Equal {
+            return Some(ord);
+        }
+    }
+    Some(std::cmp::Ordering::Equal)
+}
+
+/// True when `latest` is provably newer than `current` (or current
+/// is absent/unorderable, e.g. first install / ffmpeg `release`).
+pub fn is_newer_version(latest: &str, current: Option<&str>) -> bool {
+    match current {
+        None => true,
+        Some(current) => match compare_versions(latest, current) {
+            Some(std::cmp::Ordering::Greater) => true,
+            Some(_) => false,
+            None => latest != current,
+        },
+    }
+}
+
 fn prepare_component_binary(path: &Path) -> Result<(), MediaError> {
     #[cfg(unix)]
     {
@@ -783,7 +835,10 @@ impl ComponentManager {
         self.save(&registry)?;
         Ok(UpdateStatus {
             name: kind.name().into(),
-            update_available: current.as_deref() != Some(latest.as_str()),
+            // A downgrade is never an "update" (Medium-26): a
+            // compromised/rolled-back publisher response must not
+            // silently replace a newer managed binary.
+            update_available: is_newer_version(&latest, current.as_deref()),
             current,
             latest: Some(latest),
             checked: true,
@@ -898,6 +953,17 @@ impl ComponentManager {
             self.load_checked()?;
             let (version, asset, download_url, checksum_url) =
                 self.latest_release(kind, channel)?;
+            // Refuse downgrades on the network install path (explicit
+            // rollback to an already-installed version is separate).
+            // Same-version reinstall stays allowed as a repair.
+            if let Some(current) = self.installed(kind).and_then(|i| i.version) {
+                if compare_versions(&version, &current) == Some(std::cmp::Ordering::Less) {
+                    return Err(MediaError::InvalidSpec(format!(
+                        "{} {version} is older than the installed {current}; refusing to downgrade",
+                        kind.name()
+                    )));
+                }
+            }
             let bytes = http_get_bytes(&download_url)?;
             let checksum_text = http_get_text(&checksum_url)?;
             let expected = parse_checksum(&checksum_text, &asset)
@@ -1579,8 +1645,32 @@ fn http_err_text(e: reqwest::Error) -> String {
     text
 }
 
+/// Component downloads/checksums only ever come from the pinned
+/// publisher hosts over https (Medium-26). Redirects to signed CDN
+/// URLs are followed by reqwest, but the initial URL we construct
+/// must be one of these.
+#[cfg(not(feature = "play-safe"))]
+fn validate_component_url(url: &str) -> Result<(), MediaError> {
+    let parsed =
+        reqwest::Url::parse(url).map_err(|_| MediaError::Http("invalid component URL".into()))?;
+    let host = parsed.host_str().unwrap_or_default();
+    let allowed = parsed.scheme() == "https"
+        && matches!(
+            host,
+            "github.com" | "dl.deno.land" | "www.gyan.dev" | "gyan.dev"
+        );
+    if allowed {
+        Ok(())
+    } else {
+        Err(MediaError::Http(format!(
+            "refusing component download from unpinned host {host}"
+        )))
+    }
+}
+
 #[cfg(not(feature = "play-safe"))]
 fn http_get_bytes(url: &str) -> Result<Vec<u8>, MediaError> {
+    validate_component_url(url)?;
     let response = http_client()?
         .get(url)
         .send()
@@ -1609,6 +1699,7 @@ fn http_get_bytes(url: &str) -> Result<Vec<u8>, MediaError> {
 
 #[cfg(not(feature = "play-safe"))]
 fn http_get_text(url: &str) -> Result<String, MediaError> {
+    validate_component_url(url)?;
     let resp = http_client_with_timeout(std::time::Duration::from_secs(60))?
         .get(url)
         .send()
@@ -1713,7 +1804,9 @@ mod tests {
         assert!(!status.update_available && !status.checked);
         assert!(mgr.auto_update_all().is_empty());
         assert!(mgr.install(ComponentKind::YtDlp, "stable").is_err());
-        assert!(mgr.install_if_missing(ComponentKind::YtDlp, "stable").is_err());
+        assert!(mgr
+            .install_if_missing(ComponentKind::YtDlp, "stable")
+            .is_err());
         assert!(mgr.latest_release(ComponentKind::YtDlp, "stable").is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1751,6 +1844,20 @@ mod tests {
         // Same-second installs: rollback goes to 1.0 by sequence (C33).
         assert_eq!(mgr.rollback(ComponentKind::YtDlp).unwrap(), "1.0");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn version_ordering_refuses_downgrades() {
+        use std::cmp::Ordering::*;
+        assert_eq!(compare_versions("2026.12.24", "2026.12.01"), Some(Greater));
+        assert_eq!(compare_versions("2026.11.30", "2026.12.01"), Some(Less));
+        assert_eq!(compare_versions("v2.1.0", "2.0.9"), Some(Greater));
+        assert_eq!(compare_versions("7.1", "7.1.0"), Some(Equal));
+        assert_eq!(compare_versions("release", "7.1"), None);
+        assert!(is_newer_version("2026.12.24", Some("2026.12.01")));
+        assert!(!is_newer_version("2026.11.01", Some("2026.12.01")));
+        assert!(!is_newer_version("2026.12.01", Some("2026.12.01")));
+        assert!(is_newer_version("2026.12.01", None));
     }
 
     #[test]

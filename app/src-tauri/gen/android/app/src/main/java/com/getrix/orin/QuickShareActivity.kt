@@ -3,7 +3,6 @@ package com.getrix.orin
 import android.app.Activity
 import android.content.Intent
 import android.content.res.Configuration
-import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -82,7 +81,17 @@ class QuickShareActivity : Activity() {
         night = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
             Configuration.UI_MODE_NIGHT_YES
         link = ShareIntake.extract(this, intent) ?: ""
-        if (link.isEmpty()) { finish(); return }
+        // Exported activity: any app can send here. Only links the
+        // sheet can honestly present are accepted, and nothing
+        // starts without the user's Start tap below (audit High 1:
+        // the old autoStart branch let an arbitrary caller start a
+        // download with no gesture at all).
+        if (link.isEmpty() || !isSheetLink(this, link)) {
+            if (link.isNotEmpty()) {
+                Toast.makeText(this, "That link can't be downloaded in Getrix", Toast.LENGTH_SHORT).show()
+            }
+            finish(); return
+        }
         kind = classify(link)
         preset = prefs.getString("defaultQuality", "best") ?: "best"
         if (preset == "audio") { downloadType = "audio" }
@@ -93,7 +102,10 @@ class QuickShareActivity : Activity() {
         // Play: only YouTube stays blocked; any other unsupported
         // link classified as direct above and downloads as a file.
         blocked = kind == "media" && BuildConfig.FLAVOR_NAME == "play" && !playAllowed(link)
-        if (!blocked && prefs.getBoolean("autoStart", false)) { startDownload(); return }
+        // No auto-start: the sheet is the consent surface. The
+        // "autoStart" quick setting no longer bypasses it, because
+        // an explicit SEND from any app is indistinguishable from
+        // the user sharing.
 
         buildSheet()
         if (blocked) {
@@ -593,8 +605,13 @@ class QuickShareActivity : Activity() {
                     entryUrls = (0 until entries.length()).mapNotNull { i ->
                         val e = entries.optJSONObject(i) ?: return@mapNotNull null
                         e.optString("webpage_url").ifEmpty { e.optString("url") }
-                            .takeIf { it.startsWith("http") }
-                    }
+                            .takeIf { isHttpUrl(it) }
+                            // Play: playlist entries get the same
+                            // allowlist as the shared link itself.
+                            ?.takeIf {
+                                BuildConfig.FLAVOR_NAME != "play" || playAllowed(it)
+                            }
+                    }.take(MAX_ENTRIES)
                 }
                 json.optString("title").takeIf { it.isNotEmpty() }?.let {
                     titleView.text = it; probedTitle = it
@@ -632,17 +649,14 @@ class QuickShareActivity : Activity() {
 
     private fun loadThumbnail(url: String) {
         Thread {
-            try {
-                val conn = URL(url).openConnection() as HttpURLConnection
-                conn.connectTimeout = 8000; conn.readTimeout = 8000
-                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Android) Getrix")
-                val bmp = conn.inputStream.use { BitmapFactory.decodeStream(it) }
-                if (bmp != null) runOnUiThread {
-                    if (!isFinishing && !isDestroyed) {
-                        thumbView.setImageBitmap(bmp); thumbView.visibility = View.VISIBLE
-                    }
+            // Bounded fetch+decode (audit Android low: unbounded
+            // decodeStream of a remote thumbnail is an OOM vector).
+            val bmp = FileActions.fetchBoundedBitmap(url, 720)
+            if (bmp != null) runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    thumbView.setImageBitmap(bmp); thumbView.visibility = View.VISIBLE
                 }
-            } catch (t: Throwable) { /* preview is optional */ }
+            }
         }.start()
     }
 
@@ -683,9 +697,24 @@ class QuickShareActivity : Activity() {
                 startButton.isEnabled = false
                 startButton.text = "Starting…"
             }
-            prefs.edit().putString("pendingQuickStart", "getrixquick:$req").apply()
+            var request = "getrixquick:$req"
+            if (!isValidQuickRequest(this, request)) {
+                // A probed format id outside the safe charset must
+                // not dead-end Start: drop the selector and let the
+                // preset choose, then re-validate.
+                req.remove("format_selector")
+                req.remove("format_ids")
+                req.remove("merge_output_format")
+                request = "getrixquick:$req"
+            }
+            check(isValidQuickRequest(this, request)) { "invalid quick request" }
+            prefs.edit()
+                .putString("pendingQuickStart", request)
+                .putLong("pendingQuickStartAt", System.currentTimeMillis())
+                .apply()
             GetrixBridge.appContext = applicationContext
-            android.util.Log.i("GetrixQuick", "start kind=$kind preset=$effectivePreset url=$link")
+            // Never log the URL (signed/private links) to logcat.
+            android.util.Log.i("GetrixQuick", "start kind=$kind preset=$effectivePreset")
             runCatching {
                 GetrixDownloadService.update(
                     this, probedTitle.ifEmpty { "Downloading" }, -1, false,
@@ -697,14 +726,16 @@ class QuickShareActivity : Activity() {
                 // process — hand the request to its poller directly.
                 // MainActivity is never launched, so finishing this
                 // sheet returns straight to TikTok / the previous app.
-                GetrixBridge.emitLink("getrixquick:$req", "quick-share")
+                GetrixBridge.emitLink(request, "quick-share")
             } else {
                 // COLD: MainActivity must boot the Tauri/Rust core.
                 // It detects the quick extra before first paint,
                 // stays transparent and moveTaskToBack immediately.
+                // No request in the intent extra: MainActivity is
+                // exported, so an extra would let any app forge a
+                // quick-start. It reads the private-prefs copy.
                 val intent = Intent(this, MainActivity::class.java).apply {
                     action = Intent.ACTION_MAIN
-                    putExtra(EXTRA_QUICK_START, "getrixquick:$req")
                     addFlags(
                         Intent.FLAG_ACTIVITY_NEW_TASK or
                             Intent.FLAG_ACTIVITY_CLEAR_TOP or
@@ -730,16 +761,103 @@ class QuickShareActivity : Activity() {
     }
 
     private fun openMain(l: String) {
+        // Hand the link over via private prefs: an ACTION_SEND extra
+        // to the exported MainActivity would be forgeable by any
+        // app, and MainActivity now forwards unconsented SEND text
+        // back to this sheet.
+        prefs.edit()
+            .putString("pendingOpenLink", l)
+            .putLong("pendingOpenLinkAt", System.currentTimeMillis())
+            .apply()
         val intent = Intent(this, MainActivity::class.java).apply {
-            action = Intent.ACTION_SEND; type = "text/plain"
-            putExtra(Intent.EXTRA_TEXT, l)
+            action = Intent.ACTION_MAIN
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
         }
         startActivity(intent)
     }
 
     companion object {
-        const val EXTRA_QUICK_START = "getrix_quick_start"
+        private const val MAX_ENTRIES = 100
+        private const val MAX_URL_CHARS = 4096
+        private val PRESET = Regex("^[a-z0-9]{1,16}$")
+        private val FORMAT_ID = Regex("^[A-Za-z0-9._+\\-/]{1,128}$")
+
+        internal fun isHttpUrl(l: String): Boolean {
+            if (l.length > MAX_URL_CHARS) return false
+            val uri = runCatching { Uri.parse(l) }.getOrNull() ?: return false
+            val scheme = uri.scheme?.lowercase()
+            return (scheme == "http" || scheme == "https") && !uri.host.isNullOrEmpty()
+        }
+
+        /** Links the sheet may present: http(s), magnet, or a
+         *  .torrent copy our own intake just made. */
+        internal fun isSheetLink(context: android.content.Context, l: String): Boolean =
+            isHttpUrl(l) ||
+                (l.startsWith("magnet:?", ignoreCase = true) && l.length <= MAX_URL_CHARS) ||
+                ShareIntake.isIncomingTorrentPath(context, l)
+
+        /**
+         * Validate a `getrixquick:{json}` request before it is
+         * executed by the core. Re-checked in MainActivity when it
+         * consumes the persisted copy, so a tampered/forged request
+         * (scheme injection, Play-blocked media host, unbounded
+         * playlist, hostile format selector) never reaches Rust.
+         */
+        internal fun isValidQuickRequest(
+            context: android.content.Context,
+            request: String,
+        ): Boolean {
+            if (!request.startsWith("getrixquick:") || request.length > 64 * 1024) {
+                return false
+            }
+            val req = runCatching {
+                JSONObject(request.removePrefix("getrixquick:"))
+            }.getOrNull() ?: return false
+            val kind = req.optString("kind")
+            if (kind !in setOf("media", "direct", "torrent")) return false
+            val url = req.optString("url")
+            if (!isSheetLink(context, url)) return false
+            if (kind == "media" && !isHttpUrl(url)) return false
+            if (!PRESET.matches(req.optString("preset", "best"))) return false
+            val isPlay = BuildConfig.FLAVOR_NAME == "play"
+            if (isPlay && kind == "media") {
+                val host = (Uri.parse(url).host ?: "").lowercase().removePrefix("www.")
+                if (PLAY_ALLOWED_HOSTS.none { host == it || host.endsWith(".$it") }) {
+                    return false
+                }
+            }
+            req.optJSONArray("entries")?.let { entries ->
+                if (entries.length() > MAX_ENTRIES) return false
+                for (i in 0 until entries.length()) {
+                    val entry = entries.optString(i)
+                    if (!isHttpUrl(entry)) return false
+                    if (isPlay) {
+                        val host = (Uri.parse(entry).host ?: "")
+                            .lowercase().removePrefix("www.")
+                        if (PLAY_ALLOWED_HOSTS.none {
+                                host == it || host.endsWith(".$it")
+                            }
+                        ) {
+                            return false
+                        }
+                    }
+                }
+            }
+            val selector = req.optString("format_selector")
+            if (selector.isNotEmpty() && !FORMAT_ID.matches(selector)) return false
+            req.optJSONArray("format_ids")?.let { ids ->
+                if (ids.length() > 4) return false
+                for (i in 0 until ids.length()) {
+                    if (!FORMAT_ID.matches(ids.optString(i))) return false
+                }
+            }
+            val merge = req.optString("merge_output_format")
+            if (merge.isNotEmpty() && merge != "mp4") return false
+            if (req.optString("title").length > 500) return false
+            val thumb = req.optString("thumbnail")
+            if (thumb.isNotEmpty() && !isHttpUrl(thumb)) return false
+            return true
+        }
         private val DIRECT_EXT = Regex(
             """\.(zip|rar|7z|tar|gz|bz2|xz|iso|img|dmg|pkg|exe|msi|apk|aab|deb|rpm|appimage|pdf|epub|mobi|docx?|xlsx?|pptx?|csv|txt|mp3|flac|wav|ogg|m4a|mp4|mkv|webm|mov|avi|jpg|jpeg|png|gif|webp|svg|bin|dat|ova|vmdk|qcow2)$""",
             RegexOption.IGNORE_CASE,

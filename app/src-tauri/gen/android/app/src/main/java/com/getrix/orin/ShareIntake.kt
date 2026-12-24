@@ -11,13 +11,32 @@ import java.io.File
  * Share/view intent intake. Manifest filters (gen/android):
  *  - ACTION_SEND text/plain (browser/YouTube share sheet) and
  *    ACTION_SEND application/x-bittorrent via EXTRA_STREAM
- *  - ACTION_VIEW magnet:/getrix:///.torrent (content/file)
+ *  - ACTION_VIEW magnet:/getrix:///.torrent (content)
  * .torrent content URIs are copied into cacheDir/incoming and the
  * absolute file path is queued for Rust (it cannot read content://).
+ *
+ * Security (audit 2026-12-24 High 1 / Medium 14): exported
+ * activities receive intents from ANY app, so intake is an
+ * allowlist, never a pass-through:
+ *  - `getrixquick:` (the core-executed quick-start request) is
+ *    never accepted from an intent; it only travels via private
+ *    prefs written by QuickShareActivity after the user taps Start.
+ *  - `file://` is rejected outright (confused-deputy read of
+ *    app-private files, e.g. login cookies, as a "torrent").
+ *  - content:// URIs from our own FileProvider are rejected for
+ *    the same reason; other providers require a URI grant from
+ *    the sender, which is the legitimate share path.
+ *  - Copied torrents are size-capped, must look like bencode,
+ *    and the incoming cache is pruned (count + age).
  */
 object ShareIntake {
     private val linkRegex = Regex("""https?://\S+|magnet:\?\S+|getrix://\S+""")
     private const val MAX_TORRENT_BYTES = 1024 * 1024
+    private const val MAX_LINK_CHARS = 4096
+    private const val MAX_TEXT_SCAN = 8192
+    private const val MAX_STREAM_URIS = 20
+    private const val MAX_CACHED_TORRENTS = 20
+    private const val CACHE_MAX_AGE_MS = 24L * 60 * 60 * 1000
 
     fun extract(context: Context, intent: Intent?): String? {
         if (intent == null) return null
@@ -28,7 +47,9 @@ object ShareIntake {
                 }
                 if (intent.type?.startsWith("text/") != true) return null
                 val text = intent.getStringExtra(Intent.EXTRA_TEXT) ?: return null
-                linkRegex.find(text)?.value?.trimEnd('.', ',', ')', ']')
+                linkRegex.find(text.take(MAX_TEXT_SCAN))?.value
+                    ?.trimEnd('.', ',', ')', ']')
+                    ?.takeIf { it.length <= MAX_LINK_CHARS }
             }
             Intent.ACTION_SEND_MULTIPLE -> {
                 val uris: ArrayList<Uri>? = if (Build.VERSION.SDK_INT >= 33) {
@@ -37,13 +58,21 @@ object ShareIntake {
                     @Suppress("DEPRECATION")
                     intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
                 }
-                uris?.firstOrNull { isTorrent(intent, it) }
+                uris?.take(MAX_STREAM_URIS)
+                    ?.firstOrNull { isTorrent(intent, it) }
                     ?.let { copyTorrent(context, it) }
             }
             Intent.ACTION_VIEW, Intent.ACTION_SENDTO -> {
                 val uri = intent.data ?: return null
-                if (isTorrent(intent, uri)) copyTorrent(context, uri)
-                else intent.dataString
+                when (uri.scheme?.lowercase()) {
+                    // Remote .torrent URL: hand the URL on, do not fetch.
+                    "http", "https", "magnet", "getrix" ->
+                        intent.dataString?.takeIf { it.length <= MAX_LINK_CHARS }
+                    "content" ->
+                        if (isTorrent(intent, uri)) copyTorrent(context, uri) else null
+                    // file://, getrixquick:, javascript:, intent:, ...
+                    else -> null
+                }
             }
             else -> null
         }
@@ -64,23 +93,39 @@ object ShareIntake {
         return s.endsWith(".torrent") || s.contains(".torrent?")
     }
 
-    /** Copy a .torrent content/file URI to cache; returns its path or null. */
+    /** True for a path this intake itself produced (cacheDir/incoming). */
+    fun isIncomingTorrentPath(context: Context, path: String): Boolean {
+        val dir = File(context.cacheDir, "incoming")
+        return runCatching {
+            val canonicalDir = dir.canonicalPath
+            val canonical = File(path).canonicalPath
+            canonical.startsWith(canonicalDir + File.separator) &&
+                canonical.endsWith(".torrent", ignoreCase = true)
+        }.getOrDefault(false)
+    }
+
+    /** Copy a .torrent content URI to cache; returns its path or null. */
     fun copyTorrent(context: Context, uri: Uri): String? {
-        if (uri.scheme == "file") {
-            val path = uri.path ?: return null
-            return if (File(path).isFile) path else null
-        }
+        // Only content:// with a sender grant. file:// and our own
+        // FileProvider would let any app make Getrix read its own
+        // private files (login cookies, state) as a "torrent".
+        if (uri.scheme?.lowercase() != "content") return null
+        val authority = uri.authority?.lowercase() ?: return null
+        if (authority == "${context.packageName}.fileprovider") return null
         val name = displayName(context, uri)
             ?.replace(Regex("[^A-Za-z0-9._-]"), "_")
-            ?.takeIf { it.isNotEmpty() }
+            ?.take(120)
+            ?.takeIf { it.isNotEmpty() && it != "." && it != ".." }
             ?: "shared.torrent"
         val safeName = if (name.endsWith(".torrent", ignoreCase = true)) name else "$name.torrent"
         val dir = File(context.cacheDir, "incoming").apply { mkdirs() }
+        pruneCache(dir)
         var dest = File(dir, safeName)
         var n = 1
         while (dest.exists()) {
             dest = File(dir, safeName.removeSuffix(".torrent") + "-${n++}.torrent")
         }
+        if (!isIncomingTorrentPath(context, dest.absolutePath)) return null
         return try {
             val input = context.contentResolver.openInputStream(uri) ?: return null
             input.use { stream ->
@@ -91,14 +136,42 @@ object ShareIntake {
                         val read = stream.read(buf)
                         if (read < 0) break
                         total += read
-                        if (total > MAX_TORRENT_BYTES) return null
+                        if (total > MAX_TORRENT_BYTES) {
+                            dest.delete()
+                            return null
+                        }
                         out.write(buf, 0, read)
                     }
                 }
             }
-            if (dest.length() == 0L) null else dest.absolutePath
+            // A torrent is a bencoded dict: first byte 'd'. Anything
+            // else (e.g. a cookies file renamed .torrent) is dropped
+            // and never queued for the core.
+            val looksLikeTorrent = dest.length() in 1..MAX_TORRENT_BYTES.toLong() &&
+                dest.inputStream().use { it.read() == 'd'.code }
+            if (looksLikeTorrent) dest.absolutePath else {
+                dest.delete()
+                null
+            }
         } catch (t: Throwable) {
+            runCatching { dest.delete() }
             null
+        }
+    }
+
+    /** Bound the incoming cache: drop stale files, cap the count. */
+    private fun pruneCache(dir: File) {
+        runCatching {
+            val now = System.currentTimeMillis()
+            val files = dir.listFiles()?.filter { it.isFile } ?: return
+            files.filter { now - it.lastModified() > CACHE_MAX_AGE_MS }
+                .forEach { it.delete() }
+            val remaining = dir.listFiles()?.filter { it.isFile }
+                ?.sortedBy { it.lastModified() } ?: return
+            if (remaining.size >= MAX_CACHED_TORRENTS) {
+                remaining.take(remaining.size - MAX_CACHED_TORRENTS + 1)
+                    .forEach { it.delete() }
+            }
         }
     }
 

@@ -16,9 +16,11 @@ import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.content.FileProvider
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 
 /**
  * GitHub release update checker (orindevs/Getrix).
@@ -35,6 +37,49 @@ object AppUpdater {
     private const val API = "https://api.github.com/repos/orindevs/Getrix/releases/latest"
     private const val CHANNEL = "getrix_updates"
     private const val JOB_ID = 4711
+    // Download bounds + host allowlist (audit 2026-12-24 Android
+    // low): the APK URL comes from a network response, so it is
+    // never fetched unbounded or from an arbitrary host, and the
+    // bytes must match GitHub's published SHA-256 digest and the
+    // installed app's package + signing certificate before the
+    // installer is opened.
+    private const val MAX_API_BYTES = 512 * 1024
+    private const val MAX_APK_BYTES = 300L * 1024 * 1024
+    private val ALLOWED_HOSTS = setOf(
+        "api.github.com", "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    )
+
+    private fun checkedUrl(raw: String): URL {
+        val url = URL(raw)
+        require(url.protocol == "https") { "Update URL is not HTTPS." }
+        require(url.host?.lowercase() in ALLOWED_HOSTS) {
+            "Update URL host is not allowed."
+        }
+        return url
+    }
+
+    /** GET with manual, host-checked redirects (max 5). */
+    private fun openChecked(raw: String): HttpURLConnection {
+        var url = checkedUrl(raw)
+        repeat(5) {
+            val conn = url.openConnection() as HttpURLConnection
+            conn.connectTimeout = 15_000; conn.readTimeout = 60_000
+            conn.instanceFollowRedirects = false
+            conn.setRequestProperty("User-Agent", "Getrix-Android")
+            val code = conn.responseCode
+            if (code in 300..399) {
+                val location = conn.getHeaderField("Location")
+                    ?: throw IllegalStateException("Update redirect without a location.")
+                conn.disconnect()
+                url = checkedUrl(URL(url, location).toString())
+            } else {
+                return conn
+            }
+        }
+        throw IllegalStateException("Too many update redirects.")
+    }
     @Volatile private var checking = false
 
     private fun prefs(c: Context) = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -59,13 +104,27 @@ object AppUpdater {
     }
 
     private fun fetchLatest(): JSONObject {
-        val conn = URL(API).openConnection() as HttpURLConnection
-        conn.connectTimeout = 10_000; conn.readTimeout = 15_000
+        val conn = openChecked(API)
         conn.setRequestProperty("Accept", "application/vnd.github+json")
-        conn.setRequestProperty("User-Agent", "Getrix-Android")
         try {
-            if (conn.responseCode != 200) throw IllegalStateException("GitHub returned ${conn.responseCode}")
-            return JSONObject(conn.inputStream.bufferedReader().readText())
+            if (conn.responseCode != 200) {
+                throw IllegalStateException("GitHub returned ${conn.responseCode}")
+            }
+            val out = ByteArrayOutputStream()
+            conn.inputStream.use { input ->
+                val buf = ByteArray(16 * 1024)
+                var total = 0
+                while (true) {
+                    val read = input.read(buf)
+                    if (read < 0) break
+                    total += read
+                    if (total > MAX_API_BYTES) {
+                        throw IllegalStateException("Update metadata too large.")
+                    }
+                    out.write(buf, 0, read)
+                }
+            }
+            return JSONObject(out.toString(Charsets.UTF_8.name()))
         } finally { conn.disconnect() }
     }
 
@@ -76,13 +135,21 @@ object AppUpdater {
         val tag = rel.optString("tag_name")
         val body = rel.optString("body")
         val htmlUrl = rel.optString("html_url")
+            .takeIf { runCatching { checkedUrl(it) }.isSuccess } ?: ""
         val want = if (isPlay(ctx)) "play-release.apk" else "full-release.apk"
-        var apkUrl = ""; var apkSize = 0L
+        var apkUrl = ""; var apkSize = 0L; var apkDigest = ""
         val assets = rel.optJSONArray("assets")
         if (assets != null) for (i in 0 until assets.length()) {
             val a = assets.optJSONObject(i) ?: continue
             if (a.optString("name").endsWith(want)) {
-                apkUrl = a.optString("browser_download_url"); apkSize = a.optLong("size")
+                apkUrl = a.optString("browser_download_url")
+                    .takeIf { runCatching { checkedUrl(it) }.isSuccess } ?: ""
+                apkSize = a.optLong("size")
+                // GitHub asset digest: "sha256:<hex>".
+                apkDigest = a.optString("digest")
+                    .removePrefix("sha256:")
+                    .lowercase()
+                    .takeIf { it.matches(Regex("^[0-9a-f]{64}$")) } ?: ""
             }
         }
         val current = currentVersion(ctx)
@@ -90,6 +157,7 @@ object AppUpdater {
         prefs(ctx).edit()
             .putString("latest", tag).putString("changelog", body.take(4000))
             .putString("htmlUrl", htmlUrl).putString("apkUrl", apkUrl)
+            .putString("apkDigest", apkDigest)
             .putLong("apkSize", apkSize).putLong("lastCheckAt", System.currentTimeMillis())
             .remove("lastError").apply()
         if (newer && notify && prefs(ctx).getString("notified", "") != tag) {
@@ -161,6 +229,13 @@ object AppUpdater {
             .setContentTitle("Getrix $tag available")
             .setContentText(snippet.take(140))
             .setStyle(NotificationCompat.BigTextStyle().bigText(changelog.take(800)))
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(
+                NotificationCompat.Builder(c, CHANNEL)
+                    .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                    .setContentTitle("Getrix update available")
+                    .build(),
+            )
             .setContentIntent(pi).setAutoCancel(true).build()
         runCatching { nm.notify(4712, notif) }
     }
@@ -173,23 +248,111 @@ object AppUpdater {
         if (prefs(ctx).getString("apkUrl", "").isNullOrEmpty()) check(ctx, notify = false)
         val url = prefs(ctx).getString("apkUrl", "") ?: ""
         if (url.isEmpty()) throw IllegalStateException("No APK asset in the latest release.")
+        val expectedSize = prefs(ctx).getLong("apkSize", 0)
+        val expectedDigest = prefs(ctx).getString("apkDigest", "") ?: ""
+        if (expectedDigest.isEmpty()) {
+            // Fail closed: without GitHub's digest there is nothing
+            // to verify the downloaded bytes against.
+            check(ctx, notify = false)
+            if ((prefs(ctx).getString("apkDigest", "") ?: "").isEmpty()) {
+                throw IllegalStateException(
+                    "This release has no published checksum, so the update cannot be verified.",
+                )
+            }
+            return downloadAndInstall(ctx)
+        }
+        if (expectedSize > MAX_APK_BYTES) {
+            throw IllegalStateException("Update download is unexpectedly large.")
+        }
         val dir = File(ctx.cacheDir, "updates").apply { mkdirs() }
         val out = File(dir, "getrix-update.apk")
-        val conn = URL(url).openConnection() as HttpURLConnection
-        conn.connectTimeout = 15_000; conn.readTimeout = 60_000
-        conn.setRequestProperty("User-Agent", "Getrix-Android")
+        val conn = openChecked(url)
         try {
             if (conn.responseCode !in 200..299) {
                 throw IllegalStateException("Download returned ${conn.responseCode}")
             }
-            conn.inputStream.use { input -> out.outputStream().use { input.copyTo(it) } }
+            if (conn.contentLengthLong > MAX_APK_BYTES) {
+                throw IllegalStateException("Update download is unexpectedly large.")
+            }
+            val digest = MessageDigest.getInstance("SHA-256")
+            var total = 0L
+            conn.inputStream.use { input ->
+                out.outputStream().use { output ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read < 0) break
+                        total += read
+                        if (total > MAX_APK_BYTES ||
+                            (expectedSize > 0 && total > expectedSize)
+                        ) {
+                            throw IllegalStateException(
+                                "Update download is larger than the release asset.",
+                            )
+                        }
+                        digest.update(buf, 0, read)
+                        output.write(buf, 0, read)
+                    }
+                }
+            }
+            val actual = digest.digest().joinToString("") { "%02x".format(it) }
+            if (actual != expectedDigest ||
+                (expectedSize > 0 && total != expectedSize)
+            ) {
+                out.delete()
+                throw IllegalStateException(
+                    "Update checksum did not match the release. Download discarded.",
+                )
+            }
+        } catch (t: Throwable) {
+            runCatching { out.delete() }
+            throw t
         } finally { conn.disconnect() }
+        verifyArchive(ctx, out)
         val uri: Uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", out)
         val intent = Intent(Intent.ACTION_VIEW)
             .setDataAndType(uri, "application/vnd.android.package-archive")
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         ctx.startActivity(intent)
         return statusJson(ctx).put("installerOpened", true)
+    }
+
+    /** The archive must be this app, signed with the same key as
+     *  the installed build, before the installer ever sees it. */
+    private fun verifyArchive(ctx: Context, apk: File) {
+        val pm = ctx.packageManager
+        val flags = if (Build.VERSION.SDK_INT >= 28) {
+            PackageManager.GET_SIGNING_CERTIFICATES
+        } else {
+            @Suppress("DEPRECATION") PackageManager.GET_SIGNATURES
+        }
+        val archive = pm.getPackageArchiveInfo(apk.absolutePath, flags)
+            ?: throw IllegalStateException("Downloaded update is not a valid app package.")
+        if (archive.packageName != ctx.packageName) {
+            apk.delete()
+            throw IllegalStateException("Downloaded update is for a different app.")
+        }
+        fun certHashes(info: android.content.pm.PackageInfo): Set<String> {
+            val certs: List<ByteArray> = if (Build.VERSION.SDK_INT >= 28) {
+                info.signingInfo?.apkContentsSigners?.map { it.toByteArray() }
+                    ?: emptyList()
+            } else {
+                @Suppress("DEPRECATION")
+                info.signatures?.map { it.toByteArray() } ?: emptyList()
+            }
+            return certs.map { bytes ->
+                MessageDigest.getInstance("SHA-256").digest(bytes)
+                    .joinToString("") { "%02x".format(it) }
+            }.toSet()
+        }
+        val installed = pm.getPackageInfo(ctx.packageName, flags)
+        val archiveCerts = certHashes(archive)
+        if (archiveCerts.isEmpty() || archiveCerts != certHashes(installed)) {
+            apk.delete()
+            throw IllegalStateException(
+                "Update signing key does not match the installed app.",
+            )
+        }
     }
 
     // ---- JNI entry points (Rust dm-media android.rs shape) ----

@@ -38,13 +38,6 @@ object LoginCookies {
         ),
     )
 
-    /** Cookie names that prove a Google/YouTube sign-in happened. */
-    private val AUTH_COOKIE_NAMES = setOf(
-        "SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID",
-        "SID", "HSID", "SSID", "APISID",
-        "__Secure-1PSID", "__Secure-3PSID", "LOGIN_INFO",
-    )
-
     @JvmStatic
     fun openLogin(context: Context, url: String, cookiesPath: String) {
         val intent = Intent(context, LoginActivity::class.java)
@@ -72,11 +65,14 @@ object LoginCookies {
      * cookies written for [hosts], or -1 on failure.
      *
      * CookieManager only exposes name=value pairs (no expiry/path/
-     * secure attributes, HttpOnly included), so exported entries
-     * use domain=.<host>, include-subdomains, path=/, secure, and a
-     * one-year expiry. That is the standard approximation every
-     * WebView-login exporter makes; yt-dlp re-saves the file with
-     * real attributes as the site rotates cookies.
+     * secure attributes, HttpOnly included). Exported entries are
+     * deliberately narrow (audit 2026-12-24 Medium 13): host-only
+     * (no leading dot, include-subdomains FALSE — a cookie the
+     * site scoped to one host is not widened to every subdomain),
+     * path=/, secure, and a 30-day expiry instead of a year.
+     * Each harvested host gets its own line, so yt-dlp still sends
+     * the cookie to exactly the hosts the login visited/needed.
+     * Only called from the user's "Save & done" tap.
      */
     fun export(context: Context, cookiesPath: String, hosts: Collection<String>): Int {
         val manager = CookieManager.getInstance()
@@ -96,13 +92,12 @@ object LoginCookies {
                 ) {
                     continue
                 }
-                val domain = "." + host.removePrefix("www.")
-                val expiry = System.currentTimeMillis() / 1000 + 365L * 24 * 3600
+                val expiry = System.currentTimeMillis() / 1000 + 30L * 24 * 3600
                 // #HttpOnly_ prefix is how Netscape files mark HttpOnly;
                 // CookieManager does not tell us, and yt-dlp sends the
                 // cookie either way, so plain lines are correct here.
-                fresh["$domain\t$name"] =
-                    "$domain\tTRUE\t/\tTRUE\t$expiry\t$name\t$value"
+                fresh["$host\t$name"] =
+                    "$host\tFALSE\t/\tTRUE\t$expiry\t$name\t$value"
             }
         }
         if (fresh.isEmpty()) return 0
@@ -111,14 +106,26 @@ object LoginCookies {
             val dir = file.parentFile ?: return@runCatching -1
             dir.mkdirs()
             runCatching { Os.chmod(dir.absolutePath, 0b111_000_000) } // 0700
-            // Keep other sites' entries; replace ours.
+            // Keep other sites' entries; replace ours. Any prior
+            // line for a harvested site is dropped (including the
+            // old widened ".domain TRUE" lines), so re-export also
+            // cleans up scope the previous version granted.
             val kept = if (file.isFile) {
                 file.readLines().filter { line ->
                     if (line.isBlank() || line.startsWith("#")) {
                         false
                     } else {
                         val parts = line.split('\t')
-                        parts.size < 7 || "${parts[0]}\t${parts[5]}" !in fresh
+                        if (parts.size < 7) {
+                            true
+                        } else {
+                            val domain = parts[0].removePrefix(".").lowercase()
+                            wanted.none { host ->
+                                domain == host ||
+                                    host.endsWith(".$domain") ||
+                                    domain.endsWith(".$host")
+                            }
+                        }
                     }
                 }
             } else {
@@ -141,18 +148,6 @@ object LoginCookies {
             }
             fresh.size
         }.getOrDefault(-1)
-    }
-
-    /** True when a Google/YouTube auth cookie is present. */
-    fun hasAuthCookie(hosts: Collection<String>): Boolean {
-        val manager = CookieManager.getInstance()
-        return expandHosts(hosts).any { host ->
-            val header = runCatching { manager.getCookie("https://$host/") }
-                .getOrNull() ?: return@any false
-            header.split(';').any { pair ->
-                pair.substringBefore('=').trim() in AUTH_COOKIE_NAMES
-            }
-        }
     }
 
     /** Visited hosts + www/parent variants + known related hosts. */

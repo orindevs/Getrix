@@ -19,7 +19,8 @@ import {
   currentSettings,
 } from "../shared/settings";
 import { ensureExtLanguage, extT } from "../shared/i18n";
-import { buildHeaders } from "../shared/headers";
+import { buildHeaders, trimReferrer } from "../shared/headers";
+import { isSendablePageUrl, sameSite } from "../shared/urlSafety";
 import {
   basename,
   classifyLink,
@@ -104,8 +105,12 @@ mode = params.get("mode") === "media" ? "media" : "links";
 const videosOnly = params.get("videos") === "1";
 
 function displayName(url: string, text: string): string {
-  const name = basename(new URL(url).pathname);
-  return name && name !== "/" ? name : text || hostOf(url);
+  try {
+    const name = basename(new URL(url).pathname);
+    return name && name !== "/" ? name : text || hostOf(url);
+  } catch {
+    return text || "file";
+  }
 }
 
 function visibleLinks(): PageLink[] {
@@ -222,7 +227,7 @@ function makeRow(opts: {
   const name = document.createElement("div");
   name.className = "name";
   name.textContent = opts.name;
-  name.title = opts.url;
+  name.title = hostOf(opts.url); // never tooltip a signed URL
   const sub = document.createElement("div");
   sub.className = "url mono";
   sub.textContent = opts.sub;
@@ -299,7 +304,15 @@ async function probeOne(url: string): Promise<number | undefined> {
   try {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 4000);
-    const res = await fetch(url, { method: "HEAD", signal: ctrl.signal });
+    // No credentials/referrer, and never follow a redirect: a
+    // public link must not bounce the picker onto a LAN target.
+    const res = await fetch(url, {
+      method: "HEAD",
+      signal: ctrl.signal,
+      credentials: "omit",
+      referrerPolicy: "no-referrer",
+      redirect: "manual",
+    });
     clearTimeout(timer);
     if (!res.ok) return undefined; // 404 length is not a size (C-16)
     const len = res.headers.get("content-length");
@@ -311,15 +324,24 @@ async function probeOne(url: string): Promise<number | undefined> {
 }
 
 async function probeSizes(): Promise<void> {
-  // C-16: probe only visible, deduped URLs, capped — opening the
-  // picker must not HEAD every link on the page.
+  // Audit low: auto-HEAD is bounded hard — visible, deduped,
+  // same-site only (cross-site hosts learn nothing from merely
+  // opening the picker), max 50, low concurrency below.
   const visible = new Set(visibleLinks().map((l) => l.url));
   const queue = [...new Set(
-    links.filter((l) => l.size === undefined && visible.has(l.url)).map((l) => l.url),
-  )].slice(0, 200);
+    links
+      .filter(
+        (l) =>
+          l.size === undefined &&
+          visible.has(l.url) &&
+          isSendablePageUrl(l.url, pageUrl) &&
+          sameSite(l.url, pageUrl),
+      )
+      .map((l) => l.url),
+  )].slice(0, 50);
   if (queue.length === 0) return;
   let idx = 0;
-  const workers = Array.from({ length: 6 }, async () => {
+  const workers = Array.from({ length: 3 }, async () => {
     while (idx < queue.length) {
       const url = queue[idx++]!;
       const size = await probeOne(url);
@@ -346,10 +368,14 @@ async function sendSelected(): Promise<void> {
     settings.sendCookies &&
     (await permissionsContains({ permissions: ["cookies"] }).catch(() => false));
 
-  const items: Array<{ url: string; pageUrl?: string }> =
+  const items: Array<{ url: string; pageUrl?: string }> = (
     mode === "links"
       ? visibleLinks().filter((l) => selected.has(l.url))
-      : visibleMedia().filter((m) => selected.has(m.url) && m.kind !== "stream");
+      : visibleMedia().filter((m) => selected.has(m.url) && m.kind !== "stream")
+  )
+    // Page-derived sends: scheme/private guard (finding 19).
+    .filter((i) => isSendablePageUrl(i.url, ("pageUrl" in i ? i.pageUrl : undefined) || pageUrl))
+    .slice(0, 500);
 
   btn.disabled = true;
   let done = 0;
@@ -364,12 +390,13 @@ async function sendSelected(): Promise<void> {
       // filename, desktop probes Content-Disposition (C-08).
       const headers = await buildHeaders(pageUrl || items[0]!.url, {
         referer: pageUrl || undefined,
+        initiator: pageUrl || undefined,
         settings: { ...settings, sendCookies: false },
       });
       const res = await addBatch(
         items.map((i) => i.url),
         {
-          referer: pageUrl || undefined,
+          referer: trimReferrer(pageUrl || undefined, items[0]!.url),
           headers: Object.keys(headers).length ? headers : undefined,
         },
         30000,
@@ -385,13 +412,14 @@ async function sendSelected(): Promise<void> {
             const referer = item.pageUrl || pageUrl || undefined;
             const headers = await buildHeaders(item.url, {
               referer,
+              initiator: referer,
               settings,
             });
             await addDownload(
               {
                 url: item.url,
                 // No filename guess (C-08): desktop probes it.
-                referer,
+                referer: trimReferrer(referer, item.url),
                 headers: Object.keys(headers).length ? headers : undefined,
               },
               10000,
@@ -474,9 +502,12 @@ async function init(): Promise<void> {
   }
   if (collected) {
     pageUrl = collected.pageUrl;
-    $("pageUrl").textContent = pageUrl;
+    $("pageUrl").textContent = trimReferrer(pageUrl, pageUrl) ?? hostOf(pageUrl);
     const pageHost = hostOf(pageUrl);
-    links = collected.links.map((l) => ({
+    links = collected.links
+      .filter((l) => isSendablePageUrl(l.url, pageUrl))
+      .slice(0, 2000)
+      .map((l) => ({
       url: l.url,
       text: l.text,
       kind: classifyLink(l.url),
@@ -492,7 +523,9 @@ async function init(): Promise<void> {
       type: "get-media",
       tabId,
     })) as MediaItem[] | undefined;
-    media = Array.isArray(found) ? found : [];
+    media = (Array.isArray(found) ? found : [])
+      .filter((m) => m && isSendablePageUrl(m.url, m.pageUrl || pageUrl))
+      .slice(0, 200);
     for (const m of media) {
       if (m.kind !== "stream") selected.add(m.url);
     }

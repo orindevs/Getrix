@@ -6,23 +6,64 @@ import { api, setBadge } from "../shared/platform";
 import { currentSettings } from "../shared/settings";
 import { mediaKindFromMime } from "../shared/filters";
 import type { MediaItem } from "../shared/types";
+import { isSendablePageUrl, MAX_URL_LEN } from "../shared/urlSafety";
 
 const byTab = new Map<number, Map<string, MediaItem>>();
+// Registry bounds (audit low): a hostile page must not grow this
+// without limit via media-found spam or thousands of responses.
+const MAX_TABS = 100;
+const MAX_PER_TAB = 200;
+const MAX_TOTAL = 2000;
+const KINDS = new Set(["video", "audio", "stream", "file"]);
 
 /** Large octet-stream responses count as probable files (spec §5). */
 const LARGE_FILE_BYTES = 10 * 1024 * 1024;
 
 export function registerMedia(item: MediaItem): void {
   if (!currentSettings().mediaDetectEnabled) return;
-  if (!item.url || item.url.startsWith("blob:") || item.url.startsWith("data:")) return;
-  let tab = byTab.get(item.tabId);
+  if (!item || typeof item.url !== "string" || item.url.length > MAX_URL_LEN) return;
+  if (!Number.isInteger(item.tabId) || item.tabId < 0) return;
+  if (!KINDS.has(item.kind)) return;
+  // Page-derived: http/https public, or private only same-site
+  // with the embedding page (finding 19).
+  if (!isSendablePageUrl(item.url, item.pageUrl || undefined)) return;
+  const clean: MediaItem = {
+    url: item.url,
+    kind: item.kind,
+    mime: typeof item.mime === "string" ? item.mime.slice(0, 128) : undefined,
+    size:
+      typeof item.size === "number" && Number.isFinite(item.size) && item.size >= 0
+        ? item.size
+        : undefined,
+    pageUrl: typeof item.pageUrl === "string" ? item.pageUrl.slice(0, MAX_URL_LEN) : "",
+    tabId: item.tabId,
+    title: typeof item.title === "string" ? item.title.slice(0, 200) : undefined,
+  };
+  let tab = byTab.get(clean.tabId);
   if (!tab) {
+    if (byTab.size >= MAX_TABS) {
+      const oldest = byTab.keys().next().value;
+      if (oldest !== undefined) byTab.delete(oldest);
+    }
     tab = new Map();
-    byTab.set(item.tabId, tab);
+    byTab.set(clean.tabId, tab);
   }
-  const existing = tab.get(item.url);
-  tab.set(item.url, { ...existing, ...item });
-  updateBadge(item.tabId);
+  if (!tab.has(clean.url)) {
+    while (tab.size >= MAX_PER_TAB) {
+      const oldest = tab.keys().next().value;
+      if (oldest === undefined) break;
+      tab.delete(oldest);
+    }
+    while (mediaTotal() >= MAX_TOTAL) {
+      const firstTab = byTab.values().next().value as Map<string, MediaItem> | undefined;
+      const oldest = firstTab?.keys().next().value;
+      if (!firstTab || oldest === undefined) break;
+      firstTab.delete(oldest);
+    }
+  }
+  const existing = tab.get(clean.url);
+  tab.set(clean.url, { ...existing, ...clean });
+  updateBadge(clean.tabId);
 }
 
 export function mediaForTab(tabId: number): MediaItem[] {

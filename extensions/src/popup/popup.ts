@@ -7,6 +7,7 @@ import {
   openOptionsPage,
   openSidePanel,
   permissionsContains,
+  permissionsRemove,
   permissionsRequest,
   sidePanelSupported,
   tabsCreate,
@@ -29,6 +30,7 @@ import {
 } from "../shared/settings";
 import { buildHeaders } from "../shared/headers";
 import { isMagnetLink } from "../shared/filters";
+import { isSendableManualUrl } from "../shared/urlSafety";
 import { ensureExtLanguage, extT } from "../shared/i18n";
 import type { DownloadRowLite } from "../shared/types";
 
@@ -142,7 +144,7 @@ function renderRecent(items: DownloadRowLite[]): void {
     const name = document.createElement("span");
     name.className = "rname";
     name.textContent = shortName(r);
-    name.title = r.filename || r.url;
+    name.title = r.filename || shortName(r);
     const stat = document.createElement("span");
     stat.className = "rstat";
     stat.textContent = rowStat(r);
@@ -206,6 +208,8 @@ async function init(): Promise<void> {
         cookiesToggle.checked = false;
         return;
       }
+    } else {
+      await permissionsRemove({ permissions: ["cookies"] }).catch(() => false);
     }
     void saveSettings({ sendCookies: cookiesToggle.checked });
   });
@@ -263,7 +267,7 @@ async function init(): Promise<void> {
   linkInput.placeholder = T("popup.link_ph");
   const sendLink = async (): Promise<void> => {
     const raw = linkInput.value.trim();
-    if (!/^(https?:\/\/|magnet:\?)/i.test(raw)) {
+    if (!isSendableManualUrl(raw)) {
       linkMsg.textContent = T("popup.link_invalid");
       linkMsg.classList.remove("hidden");
       return;
@@ -344,7 +348,7 @@ async function init(): Promise<void> {
       // extractor list; the picker then offers format choices.
       const tabs = await tabsQuery({ active: true, currentWindow: true });
       const tabUrl = typeof tabs[0]?.url === "string" ? tabs[0].url : "";
-      const supported = tabUrl ? await mediaSupported(tabUrl) : false;
+      const supported = /^https?:/i.test(tabUrl) ? await mediaSupported(tabUrl) : false;
       const extra = supported ? "&supported=1" : "";
       await tabsCreate({
         url: getURL(`picker/index.html?tab=${tabId}&mode=media${extra}`),

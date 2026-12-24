@@ -23,6 +23,11 @@ export interface ExtensionSettings {
   pillCorner: PillCorner;
   pillMinDurationSec: number;
   mediaDetectEnabled: boolean;
+  /** Opt-in: live-probe media-signalling pages automatically to
+   *  decide whether to show the corner tab (finding 16). Off by
+   *  default — the app then only fetches a page after a pill click,
+   *  a menu action, or for bundled allowlisted sites. */
+  autoProbeEnabled: boolean;
   badgeMode: BadgeMode;
   /** Hosts where the in-page pill never renders (takeover unaffected). */
   pillOffHosts: string[];
@@ -43,6 +48,7 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
   pillCorner: "top-right",
   pillMinDurationSec: 0,
   mediaDetectEnabled: true,
+  autoProbeEnabled: false,
   badgeMode: "media",
   pillOffHosts: [],
   notifyOnTakeoverFailure: true,
@@ -56,7 +62,7 @@ const listeners = new Set<(s: ExtensionSettings) => void>();
 
 const BOOL_KEYS = [
   "takeoverEnabled", "sendCookies", "sendUserAgent", "pillEnabled",
-  "mediaDetectEnabled", "notifyOnTakeoverFailure", "onboarded",
+  "mediaDetectEnabled", "autoProbeEnabled", "notifyOnTakeoverFailure", "onboarded",
 ] as const;
 const PILL_CORNERS = ["top-right", "top-left", "bottom-right", "bottom-left"];
 const BADGE_MODES = ["off", "media", "active", "both"];

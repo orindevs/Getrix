@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Cloud backup + device-to-device transfer (API 31+).
+     Login cookies / WebView session state / private prefs are
+     excluded from both (audit 2026-12-24 Medium 15). -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="file" path="login-cookies/" />
+        <exclude domain="file" path="app_webview/" />
+        <exclude domain="root" path="app_webview/" />
+        <exclude domain="sharedpref" path="getrix_quick.xml" />
+        <exclude domain="sharedpref" path="getrix_storage.xml" />
+        <exclude domain="sharedpref" path="getrix_notify.xml" />
+        <exclude domain="sharedpref" path="getrix_app_update.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="file" path="login-cookies/" />
+        <exclude domain="file" path="app_webview/" />
+        <exclude domain="root" path="app_webview/" />
+        <exclude domain="sharedpref" path="getrix_quick.xml" />
+        <exclude domain="sharedpref" path="getrix_storage.xml" />
+        <exclude domain="sharedpref" path="getrix_notify.xml" />
+        <exclude domain="sharedpref" path="getrix_app_update.xml" />
+    </device-transfer>
+</data-extraction-rules>

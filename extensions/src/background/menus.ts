@@ -19,7 +19,8 @@ import { addBatch, addDownload, mediaRouteUrl, openApp } from "../shared/protoco
 import { loadSettings } from "../shared/settings";
 import { ensureExtLanguage, extT } from "../shared/i18n";
 import { isChannelPage, isPlaylistPage } from "../shared/playlist";
-import { buildHeaders } from "../shared/headers";
+import { buildHeaders, trimReferrer } from "../shared/headers";
+import { isSendableManualUrl, isSendablePageUrl } from "../shared/urlSafety";
 import { isMagnetLink } from "../shared/filters";
 
 const MENU_IDS = {
@@ -97,9 +98,18 @@ export function openPicker(
 /** Sends one URL to Getrix with the configured header forwarding. */
 export async function manualSend(
   url: string,
-  opts: { referer?: string; filename?: string } = {},
+  opts: { referer?: string; filename?: string; pageDerived?: boolean } = {},
 ): Promise<boolean> {
   try {
+    // Scheme allowlist on every send path (finding 19): manual
+    // context-menu/popup sends are http/https/magnet; page-derived
+    // sends (pill) additionally reject private targets unless the
+    // initiating page is on that same site.
+    if (opts.pageDerived) {
+      if (!isSendablePageUrl(url, opts.referer)) return false;
+    } else if (!isSendableManualUrl(url)) {
+      return false;
+    }
     const settings = await loadSettings();
     if (isMagnetLink(url)) {
       await addDownload({ url }, 8000);
@@ -107,13 +117,14 @@ export async function manualSend(
     }
     const headers = await buildHeaders(url, {
       referer: opts.referer,
+      initiator: opts.referer,
       settings,
     });
     await addDownload(
       {
         url,
-        filename: opts.filename,
-        referer: opts.referer,
+        filename: opts.filename?.slice(0, 255),
+        referer: trimReferrer(opts.referer, url),
         headers: Object.keys(headers).length ? headers : undefined,
       },
       8000,
@@ -135,11 +146,12 @@ function collectSelectedLinks(): string[] {
       const el = node as Element;
       if (el.tagName === "A") {
         const href = (el as HTMLAnchorElement).href;
-        if (href) urls.add(href);
+        if (href && /^https?:\/\//i.test(href)) urls.add(href);
       }
-      el.querySelectorAll?.("a[href]").forEach((a) =>
-        urls.add((a as HTMLAnchorElement).href),
-      );
+      el.querySelectorAll?.("a[href]").forEach((a) => {
+        const href = (a as HTMLAnchorElement).href;
+        if (/^https?:\/\//i.test(href)) urls.add(href);
+      });
     }
   };
   for (let i = 0; i < sel.rangeCount; i++) {
@@ -148,9 +160,10 @@ function collectSelectedLinks(): string[] {
     grab(range.endContainer.nodeType === 1 ? range.endContainer : range.endContainer.parentElement);
     try {
       const frag = range.cloneContents();
-      frag.querySelectorAll("a[href]").forEach((a) =>
-        urls.add((a as HTMLAnchorElement).href),
-      );
+      frag.querySelectorAll("a[href]").forEach((a) => {
+        const href = (a as HTMLAnchorElement).href;
+        if (/^https?:\/\//i.test(href)) urls.add(href);
+      });
     } catch {
       /* detached range — container walk above still applies */
     }
@@ -180,9 +193,9 @@ export async function onMenuClicked(
     case MENU_IDS.video: {
       const url = info.linkUrl ?? info.srcUrl;
       if (!url) return;
-      if (!/^(https?|ftp):/i.test(url) && !isMagnetLink(url)) {
+      if (!isSendableManualUrl(url)) {
         // blob:/data: media cannot be fetched by the app (C-13).
-        notify("Cannot send this media", "This item only exists inside the page (blob/data URL), so Getrix cannot download it.");
+        notify("Cannot send this media", "Only web (http/https) and magnet links can be sent to Getrix.");
         return;
       }
       const ok = await manualSend(url, { referer: tab?.url });
@@ -193,7 +206,7 @@ export async function onMenuClicked(
       return;
     }
     case MENU_IDS.copy: {
-      if (!info.linkUrl) return;
+      if (!info.linkUrl || !isSendableManualUrl(info.linkUrl)) return;
       const ok = await copyText(info.linkUrl, tabId);
       notify(
         ok ? "Copied" : "Copy failed",
@@ -230,7 +243,12 @@ export async function onMenuClicked(
         notify("Cannot read this page", "Getrix cannot access this page to collect the selected links.");
         return;
       }
-      if (!urls?.length) {
+      // Page-derived batch: drop file/ftp/LAN-cross-site links
+      // (finding 19) and cap the batch.
+      urls = (urls ?? [])
+        .filter((u) => typeof u === "string" && isSendablePageUrl(u, tab?.url))
+        .slice(0, 100);
+      if (!urls.length) {
         notify("No links selected", "Select links or a region containing links first.");
         return;
       }
@@ -240,12 +258,13 @@ export async function onMenuClicked(
         // per-URL and never shared across a batch (C-21).
         const headers = await buildHeaders(tab?.url ?? urls[0]!, {
           referer: tab?.url,
+          initiator: tab?.url,
           settings: { ...settings, sendCookies: false },
         });
         const res = await addBatch(
           urls,
           {
-            referer: tab?.url,
+            referer: trimReferrer(tab?.url, urls[0]!),
             headers: Object.keys(headers).length ? headers : undefined,
           },
           20000,

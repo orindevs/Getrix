@@ -230,6 +230,9 @@ let developerDetail = false;
 export function setDeveloperDetail(enabled: boolean): void {
   developerDetail = enabled;
 }
+export function isDeveloperDetail(): boolean {
+  return developerDetail;
+}
 
 /** Friendly text (what happened + what to do) from any thrown value. */
 export function errText(e: unknown): string {

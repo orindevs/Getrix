@@ -19,6 +19,64 @@ pub struct Metainfo {
     pub total_size: u64,
     pub files: Vec<FileInfo>,
 }
+/// Max files a fresh torrent add will pre-create. Metainfo may
+/// declare up to 100k files; pre-creating all of them is an inode
+/// exhaustion vector, so fresh prepares are capped lower and also
+/// checked against free space/inodes (Medium-7).
+pub const MAX_PREPARE_FILES: usize = 50_000;
+
+/// Check a fresh prepare against destination capacity before any
+/// file is created or pre-sized: selected file count, declared
+/// bytes vs free space, and files+directories vs free inodes.
+/// `None` capacity means "unknown on this platform" and skips that
+/// leg (the count cap still applies).
+pub fn check_prepare_fits(
+    layout: &Metainfo,
+    selected: Option<&[bool]>,
+    free_bytes: Option<u64>,
+    free_inodes: Option<u64>,
+) -> Result<(), TorrentError> {
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    let mut dirs = std::collections::BTreeSet::new();
+    for (index, info) in layout.files.iter().enumerate() {
+        if selected.is_some_and(|sel| !sel.get(index).copied().unwrap_or(false)) {
+            continue;
+        }
+        files += 1;
+        bytes = bytes
+            .checked_add(info.length)
+            .ok_or_else(|| bad("torrent size overflow"))?;
+        for n in 1..info.path.len() {
+            dirs.insert(info.path[..n].join("/"));
+        }
+    }
+    if files > MAX_PREPARE_FILES {
+        return Err(bad(
+            "this torrent has too many files to add safely; select fewer files",
+        ));
+    }
+    if let Some(free) = free_bytes {
+        if bytes > free {
+            return Err(TorrentError::Failed(format!(
+                "not enough free space for this torrent: it needs {} but only {} is free",
+                bytes, free
+            )));
+        }
+    }
+    if let Some(free) = free_inodes {
+        // Keep a small reserve so the torrent cannot take the
+        // volume's last inodes.
+        let need = (files + dirs.len()) as u64;
+        if need > 0 && need.saturating_add(1024) > free {
+            return Err(TorrentError::Failed(
+                "not enough free file slots (inodes) on this drive for this torrent".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn bad(s: &str) -> TorrentError {
     TorrentError::Rejected(s.into())
 }
@@ -225,6 +283,34 @@ mod tests {
         root.extend_from_slice(&info);
         root.push(b'e');
         root
+    }
+
+    #[test]
+    fn prepare_fits_checks_space_and_count() {
+        let layout = Metainfo {
+            name: "root".into(),
+            piece_length: 16 * 1024,
+            pieces: vec![[0; 20]],
+            total_size: 100,
+            files: vec![FileInfo {
+                path: vec!["root".into(), "a.bin".into()],
+                length: 100,
+            }],
+        };
+        assert!(check_prepare_fits(&layout, None, Some(100), Some(10_000)).is_ok());
+        assert!(check_prepare_fits(&layout, None, Some(99), Some(10_000)).is_err());
+        assert!(check_prepare_fits(&layout, None, Some(100), Some(100)).is_err());
+        assert!(check_prepare_fits(&layout, Some(&[false]), Some(0), Some(0)).is_ok());
+        let many = Metainfo {
+            files: (0..=MAX_PREPARE_FILES)
+                .map(|i| FileInfo {
+                    path: vec!["root".into(), format!("f{i}")],
+                    length: 0,
+                })
+                .collect(),
+            ..layout.clone()
+        };
+        assert!(check_prepare_fits(&many, None, None, None).is_err());
     }
 
     #[test]

@@ -14,7 +14,7 @@ mod offline_export;
 mod site_capture;
 
 use dm_engine::{
-    probe::{probe, probe_client},
+    probe::{probe, probe_client_with_proxy_guarded, url_needs_ssrf_guard},
     start, DownloadOptions, EngineError, Progress, Running, Sidecar,
 };
 use std::io::Write;
@@ -298,7 +298,7 @@ fn cmd_resume(args: Args) -> ExitCode {
         }
     }
     // Derive the same file name the engine will use, then look for state.
-    let client = match probe_client() {
+    let client = match probe_client_with_proxy_guarded(None, url_needs_ssrf_guard(&url)) {
         Ok(c) => c,
         Err(e) => {
             report_error(&e);

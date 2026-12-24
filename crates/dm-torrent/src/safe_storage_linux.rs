@@ -17,6 +17,18 @@ use std::{
     path::{Component, Path},
 };
 
+/// Free bytes/inodes on the volume holding `dir`, when statvfs
+/// answers. Unknown capacity skips that leg of the check.
+fn capacity_of(dir: &File) -> (Option<u64>, Option<u64>) {
+    match rustix::fs::fstatvfs(dir) {
+        Ok(st) => (
+            Some(st.f_bavail.saturating_mul(st.f_frsize)),
+            Some(st.f_favail),
+        ),
+        Err(_) => (None, None),
+    }
+}
+
 fn fail(e: impl std::fmt::Display) -> TorrentError {
     TorrentError::Failed(e.to_string())
 }
@@ -257,6 +269,17 @@ impl SafeFiles {
             removal: std::sync::Mutex::new(RemovalProgress::default()),
         };
         if prepare {
+            if !resume {
+                // Medium-7: refuse before creating/pre-sizing
+                // anything when the declared layout cannot fit.
+                let (free_bytes, free_inodes) = capacity_of(&this.root);
+                crate::metainfo::check_prepare_fits(
+                    &this.layout,
+                    selected,
+                    free_bytes,
+                    free_inodes,
+                )?;
+            }
             this.prepare(resume, selected)?;
         }
         Ok(this)

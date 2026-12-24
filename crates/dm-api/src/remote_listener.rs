@@ -626,7 +626,30 @@ fn handle_conn(
                         private: false,
                     })
                     .map(|row| json!({ "item": project_download(&row) }))
-                    .map_err(|e| e.message),
+                    .map_err(|e| {
+                        // No private-duplicate oracle over LAN either.
+                        let private_dup = e.code == "duplicate"
+                            && e.hint
+                                .as_deref()
+                                .is_some_and(|id| !remote_row_visible(manager, id));
+                        if private_dup {
+                            "This link could not be added.".to_owned()
+                        } else {
+                            e.message
+                        }
+                    }),
+                // Private rows are invisible to paired LAN devices:
+                // pause/resume/delete on one answers exactly like
+                // an unknown id.
+                RemoteAction::Pause { id } if !remote_row_visible(manager, &id) => {
+                    Err("download not found".to_owned())
+                }
+                RemoteAction::Resume { id } if !remote_row_visible(manager, &id) => {
+                    Err("download not found".to_owned())
+                }
+                RemoteAction::Delete { id, .. } if !remote_row_visible(manager, &id) => {
+                    Err("download not found".to_owned())
+                }
                 RemoteAction::Pause { id } => manager
                     .pause(&id)
                     .map(|row| json!({ "item": project_download(&row) }))
@@ -706,6 +729,10 @@ fn forbidden(stream: &mut TcpStream) {
 fn bad_request(stream: &mut TcpStream, message: &str) {
     let body = json!({ "error": message }).to_string();
     let _ = write_response(stream, "400 Bad Request", "application/json", &body);
+}
+
+fn remote_row_visible(manager: &DownloadManager, id: &str) -> bool {
+    manager.get_row(id).is_ok_and(|row| !row.private)
 }
 
 fn collect_rows(store: &Arc<Mutex<Store>>) -> Vec<dm_store::DownloadRow> {

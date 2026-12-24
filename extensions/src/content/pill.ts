@@ -15,6 +15,7 @@ import {
 } from "../shared/settings";
 import { ensureExtLanguage, extT } from "../shared/i18n";
 import { hostOf } from "../shared/filters";
+import { isPrivateHost, isSendablePageUrl } from "../shared/urlSafety";
 import { isAllowlisted } from "../shared/siteAllowlist";
 import { buildMenuRows, probeErrorView, type ProbeInfo } from "../shared/probeMenu";
 import { countPlaylistVideos, isPlaylistPage } from "../shared/playlist";
@@ -25,7 +26,6 @@ declare const __CHANNEL__: "store" | "direct";
 const CHANNEL: string =
   typeof __CHANNEL__ !== "undefined" ? __CHANNEL__ : "direct";
 
-const HOST_ATTR = "data-getrix-pill-host";
 let settings: ExtensionSettings = currentSettings();
 
 function T(key: string): string {
@@ -45,11 +45,16 @@ function pillAllowed(): boolean {
 
 // --- pill DOM (closed shadow) ------------------------------------------
 
+// No identifying attribute and no DOM node at all until the pill
+// or tab first shows: a page should not be able to fingerprint the
+// extension on pages where Getrix never appears (audit low). The
+// closed shadow root still hides the UI itself once shown.
 const host = document.createElement("div");
-host.setAttribute(HOST_ATTR, "");
 host.style.cssText =
   "position:fixed;z-index:2147483647;left:0;top:0;width:0;height:0;pointer-events:none;";
-document.documentElement.appendChild(host);
+function ensureHost(): void {
+  if (!host.isConnected) document.documentElement.appendChild(host);
+}
 const shadow = host.attachShadow({ mode: "closed" });
 // Rim tokens, defined on the host so they inherit into the shadow
 // tree (page-provided variables must never reach the pill).
@@ -289,14 +294,15 @@ function collectSources(video: HTMLVideoElement): SourceInfo[] {
   const out: SourceInfo[] = [];
   const seen = new Set<string>();
   const push = (url: string, label: string) => {
-    if (!url || url.startsWith("blob:") || url.startsWith("data:")) return;
+    if (out.length >= 10) return;
+    if (!url || !isSendablePageUrl(url, location.href)) return;
     if (seen.has(url)) return;
     seen.add(url);
     out.push({ url, label });
   };
   push(video.currentSrc, T("pill.current_source"));
   push(video.src, "Source");
-  video.querySelectorAll("source[src]").forEach((s, i) => {
+  [...video.querySelectorAll("source[src]")].slice(0, 10).forEach((s, i) => {
     const el = s as HTMLSourceElement;
     const type = el.type ? el.type.split(";")[0] : "";
     push(el.src, type ? `Source ${i + 1} · ${type}` : `Source ${i + 1}`);
@@ -362,6 +368,7 @@ async function sendPreset(preset: string): Promise<void> {
 
 function showPill(video: HTMLVideoElement): void {
   if (!pillAllowed()) return;
+  ensureHost();
   // YouTube homepage/search/channel: no button at all — there is no
   // single video to download (sidebar thumbnails included).
   if (isYouTubeNonVideoPage(location.href)) return;
@@ -403,6 +410,7 @@ function showPill(video: HTMLVideoElement): void {
       b.type = "button";
       b.textContent = preset.label;
       b.addEventListener("click", (e) => {
+        if (!e.isTrusted) return; // synthetic page events never act
         e.stopPropagation();
         menuEl.classList.remove("open");
         void sendPreset(preset.id);
@@ -416,6 +424,7 @@ function showPill(video: HTMLVideoElement): void {
       b.type = "button";
       b.textContent = src.label;
       b.addEventListener("click", (e) => {
+        if (!e.isTrusted) return;
         e.stopPropagation();
         menuEl.classList.remove("open");
         void sendUrl(src.url);
@@ -472,6 +481,7 @@ async function sendUrl(url: string): Promise<void> {
 }
 
 mainBtn.addEventListener("click", (e) => {
+  if (!e.isTrusted) return;
   e.stopPropagation();
   // A8: while the setup hint is showing, a click opens the app's
   // video tools instead of firing the normal download action.
@@ -496,6 +506,7 @@ mainBtn.addEventListener("click", (e) => {
   if (first) void sendUrl(first.url);
 });
 moreBtn.addEventListener("click", (e) => {
+  if (!e.isTrusted) return;
   e.stopPropagation();
   menuEl.classList.toggle("open");
 });
@@ -515,8 +526,8 @@ const reported = new Set<string>();
 
 function reportMedia(el: HTMLMediaElement, kind: "video" | "audio"): void {
   const url = el.currentSrc || el.src;
-  if (!url || url.startsWith("blob:") || url.startsWith("data:")) return;
-  if (reported.has(url)) return;
+  if (!url || !isSendablePageUrl(url, location.href)) return;
+  if (reported.has(url) || reported.size >= 200) return;
   reported.add(url);
   try {
     const r = api.runtime.sendMessage({
@@ -537,7 +548,8 @@ function observeMedia(el: HTMLMediaElement): void {
   el.addEventListener("playing", () => reportMedia(el, kind));
   if (kind === "video") {
     const video = el as HTMLVideoElement;
-    video.addEventListener("pointerenter", () => {
+    video.addEventListener("pointerenter", (e) => {
+      if (!e.isTrusted) return;
       clearTimers();
       showPill(video);
     });
@@ -557,7 +569,7 @@ function observeMedia(el: HTMLMediaElement): void {
 }
 
 function scanRoot(root: Document | ShadowRoot): void {
-  root.querySelectorAll("video, audio").forEach((el) => {
+  [...root.querySelectorAll("video, audio")].slice(0, 100).forEach((el) => {
     observeMedia(el as HTMLMediaElement);
     const sr = (el as Element).shadowRoot;
     if (sr) watchRoot(sr);
@@ -569,17 +581,20 @@ function watchRoot(root: Document | ShadowRoot): void {
   if (watchedRoots.has(root)) return;
   watchedRoots.add(root);
   const mo = new MutationObserver((mutations) => {
+    let budget = 200; // bound work per mutation batch (audit low)
     for (const m of mutations) {
+      if (budget <= 0) break;
       m.addedNodes.forEach((node) => {
+        if (budget-- <= 0) return;
         if (node.nodeType !== 1) return;
         const el = node as Element;
         if (el.tagName === "VIDEO" || el.tagName === "AUDIO") {
           observeMedia(el as HTMLMediaElement);
         }
         scanRoot(el.getRootNode() as ShadowRoot);
-        el.querySelectorAll?.("video, audio").forEach((v) =>
-          observeMedia(v as HTMLMediaElement),
-        );
+        [...(el.querySelectorAll?.("video, audio") ?? [])]
+          .slice(0, 50)
+          .forEach((v) => observeMedia(v as HTMLMediaElement));
         if (el.shadowRoot) watchRoot(el.shadowRoot);
       });
     }
@@ -615,7 +630,7 @@ addEventListener("resize", () => positionPill(), { passive: true });
 document.addEventListener(
   "click",
   (e) => {
-    if (!e.altKey) return;
+    if (!e.isTrusted || !e.altKey) return;
     const target = e.target as Element | null;
     const a = target?.closest?.("a[href]") as HTMLAnchorElement | null;
     if (!a) return;
@@ -668,8 +683,8 @@ function hasMediaSignals(): boolean {
   ) {
     return true;
   }
-  for (const s of document.querySelectorAll('script[type="application/ld+json"]')) {
-    if ((s.textContent ?? "").includes("VideoObject")) return true;
+  for (const s of [...document.querySelectorAll('script[type="application/ld+json"]')].slice(0, 20)) {
+    if ((s.textContent ?? "").slice(0, 65_536).includes("VideoObject")) return true;
   }
   return false;
 }
@@ -680,6 +695,7 @@ function syncTab(): void {
     pillAllowed() &&
     pageSupport === "yes" &&
     !isYouTubeNonVideoPage(location.href);
+  if (show) ensureHost();
   tabBtn.style.display = show ? "inline-flex" : "none";
   if (show) positionTab();
   if (show && visible) hidePill();
@@ -690,9 +706,10 @@ function syncTab(): void {
 }
 
 async function evaluateSupport(): Promise<void> {
-  if (CHANNEL !== "direct") {
-    // Store channel keeps the curated short list (docs/05 §11.4).
-    pageSupport = isAllowlisted(location.href) ? "yes" : "no";
+  // Bundled allowlist answers locally in both channels — no app
+  // contact, no fetch of the visited page.
+  if (isAllowlisted(location.href) && !isYouTubeNonVideoPage(location.href)) {
+    pageSupport = "yes";
     syncTab();
     return;
   }
@@ -701,13 +718,26 @@ async function evaluateSupport(): Promise<void> {
     syncTab();
     return;
   }
+  // Automatic live probing is opt-in (finding 16): without it the
+  // app never fetches a page the user merely visited. The hover
+  // pill still offers direct sources, and clicking it probes.
+  if (
+    CHANNEL !== "direct" ||
+    !settings.autoProbeEnabled ||
+    !pillAllowed() ||
+    isPrivateHost(location.hostname) ||
+    !hasMediaSignals()
+  ) {
+    pageSupport = "no";
+    syncTab();
+    return;
+  }
   const token = ++supportToken;
-  const live = hasMediaSignals();
   try {
     const r = (await api.runtime.sendMessage({
       type: "page-supported",
       url: location.href,
-      live,
+      live: true,
     })) as { supported?: boolean } | undefined;
     if (token !== supportToken) return;
     pageSupport = r?.supported ? "yes" : "no";
@@ -718,7 +748,10 @@ async function evaluateSupport(): Promise<void> {
   syncTab();
 }
 
+let lastEvalUrl = "";
 function queueSupportEval(): void {
+  if (location.href === lastEvalUrl && pageSupport !== "unknown") return;
+  lastEvalUrl = location.href;
   tabMenuEl.classList.remove("open");
   tabBtn.setAttribute("aria-expanded", "false");
   hidePill();
@@ -727,7 +760,7 @@ function queueSupportEval(): void {
     pageSupport = "unknown";
     syncTab();
     void evaluateSupport();
-  }, 400);
+  }, 800);
 }
 
 // SPA navigations (pushState/popstate) re-run the support check.
@@ -838,6 +871,7 @@ function appendErrorActions(
     retry.className = "primary";
     retry.textContent = T("pill.retry");
     retry.addEventListener("click", (ev) => {
+      if (!ev.isTrusted) return;
       ev.stopPropagation();
       void openFormatMenu(anchor);
     });
@@ -848,6 +882,7 @@ function appendErrorActions(
     open.type = "button";
     open.textContent = T("pill.open_getrix");
     open.addEventListener("click", (ev) => {
+      if (!ev.isTrusted) return;
       ev.stopPropagation();
       menu.classList.remove("open");
       void api.runtime
@@ -876,6 +911,7 @@ function appendPlaylistRow(menu: HTMLElement): void {
   hint.textContent = String(n);
   b.appendChild(hint);
   b.addEventListener("click", (ev) => {
+    if (!ev.isTrusted) return;
     ev.stopPropagation();
     menu.classList.remove("open");
     void api.runtime
@@ -944,6 +980,7 @@ async function openFormatMenu(anchor: "pill" | "tab"): Promise<void> {
           b.appendChild(hint);
         }
         b.addEventListener("click", (ev) => {
+          if (!ev.isTrusted) return;
           ev.stopPropagation();
           menu.classList.remove("open");
           tabBtn.setAttribute("aria-expanded", "false");
@@ -984,6 +1021,7 @@ document.addEventListener("keydown", (e) => {
 });
 
 tabBtn.addEventListener("click", (e) => {
+  if (!e.isTrusted) return;
   e.stopPropagation();
   if (tabMenuEl.classList.contains("open")) {
     closeMenus();

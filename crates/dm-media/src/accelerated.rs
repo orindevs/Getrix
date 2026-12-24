@@ -157,9 +157,7 @@ impl AcceleratedJob {
             Stage::Done => Some(100.0),
             Stage::Merging => Some(97.0),
             Stage::PostProcessing => Some(99.0),
-            Stage::Queued | Stage::Extracting => {
-                Some(progress.overall_percent.unwrap_or(0.0))
-            }
+            Stage::Queued | Stage::Extracting => Some(progress.overall_percent.unwrap_or(0.0)),
             _ => progress.overall_percent,
         };
         progress.phase = Some(match g.stage {
@@ -169,7 +167,10 @@ impl AcceleratedJob {
             Stage::DownloadingVideo => "Downloading video".to_string(),
             Stage::Done => "Done".to_string(),
             Stage::Paused => "Paused".to_string(),
-            _ => progress.phase.clone().unwrap_or_else(|| "Checking link".to_string()),
+            _ => progress
+                .phase
+                .clone()
+                .unwrap_or_else(|| "Checking link".to_string()),
         });
         let (error_kind, error_message, error_action) = match &g.error {
             Some(kind) => (
@@ -200,7 +201,10 @@ impl AcceleratedJob {
             speed_limit_bps: g.spec.speed_limit_bps,
             title: g.spec.title.clone(),
             thumbnail: g.spec.thumbnail.clone(),
-            site_name: g.spec.site_name.clone()
+            site_name: g
+                .spec
+                .site_name
+                .clone()
                 .or_else(|| Some(crate::model::site_name_for_url(&g.spec.url))),
         }
     }
@@ -575,9 +579,8 @@ fn download_format(
                 let mut g = lock_arc(inner);
                 // Format size is often unknown (Instagram); the
                 // engine probe usually knows the real total.
-                let effective_total = total_bytes.or_else(|| {
-                    progress.total.map(|t| completed_bytes.saturating_add(t))
-                });
+                let effective_total = total_bytes
+                    .or_else(|| progress.total.map(|t| completed_bytes.saturating_add(t)));
                 g.progress = Progress {
                     downloaded_bytes: Some(completed_bytes.saturating_add(progress.downloaded)),
                     total_bytes: effective_total,
@@ -591,7 +594,9 @@ fn download_format(
                     overall_percent: match effective_total {
                         Some(total) if total > 0 => Some(
                             ((completed_bytes.saturating_add(progress.downloaded)) as f64
-                                / total as f64 * 95.0).min(95.0),
+                                / total as f64
+                                * 95.0)
+                                .min(95.0),
                         ),
                         _ => None,
                     },
@@ -826,12 +831,16 @@ fn cookie_host_allowed(page_url: &str, format_url: &str) -> bool {
 
 fn final_ext(spec: &JobSpec, formats: &[Format]) -> String {
     if let Some(m) = &spec.merge_output_format {
-        return sanitize_component(m);
+        if let Some(ext) = crate::probe::sanitize_media_ext(Some(m)) {
+            return ext;
+        }
     }
+    // Extractor-controlled ext is sanitized to a plain token:
+    // `mp4.exe` must never become the saved filename's extension.
     formats
         .iter()
         .find(|f| f.has_video())
-        .and_then(|f| f.ext.clone())
+        .and_then(|f| crate::probe::sanitize_media_ext(f.ext.as_deref()))
         .unwrap_or_else(|| "mkv".to_string())
 }
 
@@ -876,11 +885,18 @@ fn render_template(template: &str, title: Option<&str>, id: Option<&str>, ext: &
     }
 }
 
+/// Unicode bidi controls that spoof filename display order
+/// (e.g. `video\u{202e}exe.mp4` rendering as an .mp4).
+pub(crate) fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' | '\u{feff}')
+}
+
 /// Path-safe component: separators and control chars become `_`,
 /// trimmed and capped. Never empty when the input is non-empty.
 fn sanitize_component(s: &str) -> String {
     let mut out: String = s
         .chars()
+        .filter(|c| !is_bidi_control(*c))
         .map(|c| {
             if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
                 '_'

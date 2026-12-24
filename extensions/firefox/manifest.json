@@ -46,7 +46,6 @@
     "browser_style": true
   },
   "permissions": [
-    "alarms",
     "downloads",
     "contextMenus",
     "storage",
@@ -56,6 +55,7 @@
     "clipboardWrite"
   ],
   "optional_permissions": [
+    "alarms",
     "cookies",
     "notifications"
   ],
@@ -97,15 +97,5 @@
   "host_permissions": [
     "<all_urls>"
   ],
-  "incognito": "not_allowed",
-  "web_accessible_resources": [
-    {
-      "resources": [
-        "locales/*.json"
-      ],
-      "matches": [
-        "*://*/*"
-      ]
-    }
-  ]
+  "incognito": "not_allowed"
 }

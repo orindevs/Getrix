@@ -13,8 +13,10 @@ import { GetrixToaster } from "../GetrixToaster";
 import { formatBytes, formatEta, formatSpeed, hostOf } from "../../lib/format";
 import { GETRIX_FLAVOR, IS_IOS_SAFE, IS_PLAY_SAFE, IOS_PLATFORMS, PLAY_YOUTUBE_MESSAGE, SUPPORTED_PLATFORMS, playBlocksUrl, type Platform } from "../../lib/platform";
 import { resolveThemePref, useStore } from "../../lib/store";
-import { errText, getTransport, isTauriRuntime } from "../../lib/transport";
+import { errText, getTransport, isDeveloperDetail, isTauriRuntime } from "../../lib/transport";
 import { plainError, plainErrorLine } from "../../lib/plainError";
+import { cachedThumbnail, clearThumbnailCache, dismissedLinkHash, saveThumbnail } from "../../lib/thumbCache";
+import { displayUrlHost, hasSensitiveQuery, safeThumbnailUrl } from "../../lib/urlPrivacy";
 import type { MediaFormat, MediaProbeInfo, QualityOption, ThemePref, ViewDownload } from "../../lib/types";
 import { classifyLink, DIRECT_EXT } from "../../lib/linkKind";
 import { LogoMark } from "../Logo";
@@ -1349,7 +1351,7 @@ function DetailSheet({ id, onClose }: { id: string; onClose: () => void }) {
       {d.error && (
         <div className="m-error" role="alert">
           <p><strong>{plainError(d.error).title}.</strong> {plainError(d.error).detail}</p>
-          {plainError(d.error).technical && <p className="m-note mono">{plainError(d.error).technical}</p>}
+          {isDeveloperDetail() && plainError(d.error).technical && <p className="m-note mono">{plainError(d.error).technical}</p>}
         </div>
       )}
       <FileActionsBlock kind="download" id={d.id} name={d.filename ?? d.name}
@@ -1432,22 +1434,19 @@ function formatLabel(f: MediaFormat): string {
  *  runtime (Workstream A/C) — until it lands the backend error is shown
  *  honestly rather than simulated. */
 function thumbFor(url: string, name?: string | null): string | null {
-  try { const m = JSON.parse(localStorage.getItem("getrix-thumbs") ?? "{}");
-    if (m[url]) return m[url];
-    if (name && m[`name:${name}`]) return m[`name:${name}`];
-  } catch { /* ignore */ }
-  if (/\.(png|jpe?g|gif|webp|avif|bmp|ico)(\?|#|$)/i.test(url)) return url;
+  const cached = cachedThumbnail(url, name);
+  if (cached) return cached;
+  // Direct image URL only unsigned https public (no signed-link
+  // consumption, no LAN probe from rendering a card).
+  if (/\.(png|jpe?g|gif|webp|avif|bmp|ico)$/i.test(url.split(/[?#]/)[0] ?? "")
+      && !url.includes("?") && !hasSensitiveQuery(url)) {
+    return safeThumbnailUrl(url);
+  }
   const yt = url.match(/(?:youtube\.com\/(?:watch\?v=|shorts\/|live\/)|youtu\.be\/)([\w-]{6,})/);
   return yt ? `https://i.ytimg.com/vi/${yt[1]}/hqdefault.jpg` : null;
 }
 function saveThumb(url: string, thumb: string | null, name?: string | null) {
-  if (!thumb) return;
-  try { const m = JSON.parse(localStorage.getItem("getrix-thumbs") ?? "{}");
-    m[url] = thumb;
-    if (name) m[`name:${name}`] = thumb;
-    const keys = Object.keys(m);
-    if (keys.length > 200) for (const k of keys.slice(0, keys.length - 200)) delete m[k];
-    localStorage.setItem("getrix-thumbs", JSON.stringify(m)); } catch { /* ignore */ }
+  saveThumbnail(url, thumb, name);
 }
 function MediaForm({ initialUrl, onDone, embedded = false, quick = QUICK_DEFAULTS, source = "manual", privateMode = false }: { initialUrl: string; onDone: () => void; embedded?: boolean; quick?: QuickSettings; source?: AddSource; privateMode?: boolean }) {
   const refreshMediaJobs = useStore((s) => s.refreshMediaJobs);
@@ -3058,7 +3057,7 @@ function HomeTab({ onOpen, onOpenMedia, onAdd, showThumbs = true }: {
                         for (const j of allFinishedJ) {
                           await getTransport().command("media_remove", { id: j.id });
                         }
-                        toast.success("History cleared — files kept");
+                        clearThumbnailCache(); toast.success("History cleared — files kept");
                       } catch (e) {
                         toast.error(plainErrorLine(e, "Couldn't clear all history"));
                       } finally { void refreshJobs(); }
@@ -4421,7 +4420,7 @@ export default function MobileApp() {
       void read.then((text) => {
         const found = text?.match(/(magnet:\?[^\s]+|https?:\/\/[^\s]+)/)?.[1]
           ?.replace(/[).,\]]+$/, "");
-        if (!found || found === clipDismissedRef.current) return;
+        if (!found || dismissedLinkHash(found) === clipDismissedRef.current) return;
         setClipSuggestion((cur) => (cur === found ? cur : found));
       }).catch(() => { /* clipboard unavailable: stay silent */ });
     };
@@ -4431,8 +4430,9 @@ export default function MobileApp() {
   const dismissClipSuggestion = useCallback(() => {
     setClipSuggestion((cur) => {
       if (cur) {
-        clipDismissedRef.current = cur;
-        try { localStorage.setItem("getrix-clip-dismissed", cur); } catch { /* ignore */ }
+        // Store only a hash — the dismissed URL may be signed.
+        clipDismissedRef.current = dismissedLinkHash(cur);
+        try { localStorage.setItem("getrix-clip-dismissed", clipDismissedRef.current ?? ""); } catch { /* ignore */ }
       }
       return null;
     });
@@ -4546,7 +4546,7 @@ export default function MobileApp() {
         {clipSuggestion && clipSuggestion !== clipboardUrl && !addOpen && quick?.enabled !== false && (
           <div className="m-banner m-clipboard" role="status">
             <LinkIcon width={14} height={14} />
-            <span className="m-clipboard-url">{clipSuggestion}</span>
+            <span className="m-clipboard-url">{displayUrlHost(clipSuggestion)}</span>
             <button type="button" className="m-btn m-btn-small m-btn-primary"
               onClick={() => { const u = clipSuggestion; dismissClipSuggestion(); openAdd(u, "clipboard"); }}>Add</button>
             <button type="button" className="m-icon-btn" aria-label="Dismiss link suggestion"
@@ -4556,7 +4556,7 @@ export default function MobileApp() {
         {clipboardUrl && (
           <div className="m-banner m-clipboard" role="status">
             <LinkIcon width={14} height={14} />
-            <span className="m-clipboard-url">{clipboardUrl}</span>
+            <span className="m-clipboard-url">{displayUrlHost(clipboardUrl)}</span>
             <button type="button" className="m-btn m-btn-small m-btn-primary"
               onClick={() => { dismissClipboard(); openAdd(clipboardUrl, "clipboard"); }}>Add</button>
             <button type="button" className="m-icon-btn" aria-label="Dismiss link suggestion"

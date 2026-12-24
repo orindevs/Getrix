@@ -5,6 +5,7 @@
 // async read here has a timeout and an honest unavailable state with
 // Retry: no skeleton-forever, no silent waits.
 import { useCallback, useEffect, useRef, useState } from "react";
+import { displayUrlHost } from "../lib/urlPrivacy";
 import { toast } from "sonner";
 import { formatBytes } from "../lib/format";
 import { plainError } from "../lib/plainError";
@@ -191,7 +192,7 @@ export function EmptyState() {
                 <button
                   type="button"
                   className="es-recent-row press"
-                  title={`Download again: ${r.filename || r.url}`}
+                  title={`Download again: ${r.filename || displayUrlHost(r.url)}`}
                   onClick={() => openAdd(r.url, { deferProbe: true })}
                 >
                   <span className="es-recent-name">{r.filename || r.url}</span>

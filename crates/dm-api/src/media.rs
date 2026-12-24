@@ -1112,6 +1112,20 @@ pub fn media_components_ready() -> bool {
     }
 }
 
+/// Whether background component auto-update is enabled
+/// (`components_auto_update` setting, default on). Manual
+/// install/check commands ignore this; it only gates the
+/// unattended background updater.
+pub fn components_auto_update_enabled(manager: &crate::manager::DownloadManager) -> bool {
+    let store = manager.store().lock().unwrap_or_else(|e| e.into_inner());
+    store
+        .get_setting("components_auto_update")
+        .ok()
+        .flatten()
+        .as_deref()
+        != Some("0")
+}
+
 /// Background refresh of managed media components (yt-dlp, deno,
 /// ffmpeg): check the publishers (throttled to once per 12 h per
 /// component) and install the latest release where it differs. Only

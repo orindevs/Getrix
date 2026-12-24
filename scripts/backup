@@ -13,8 +13,15 @@
 #   - .env* files (API tokens, credentials)
 #   - discovery.json (loopback API token + port, written at runtime)
 #   - *.jks / *.keystore / *.p12 / *.pfx (signing keystores)
-#   - files with "token" or "secret" in the name (except design
-#     token CSS, which is checked by name below)
+#   - files with "token", "secret", "credential" or "password" in the
+#     name (except design token CSS, allowlisted by name below)
+#   - .revyl/ session state, hidden_signing/, .wrangler/ (audit #28)
+#   - heap dumps / crash dumps (*.hprof, java_pid*, *.dump, core.*):
+#     a JVM heap dump can contain every secret in process memory
+#   - any single file over 64 MB (build artifacts, staged binaries)
+# Beyond filenames, text files are content-scanned for private-key
+# headers and well-known token shapes; a hit fails the backup and
+# reports only the path, never the matched value.
 # NOTE: the pinned Chrome extension private key lives OFFLINE,
 # outside this repo (D025). It is never archived here on purpose
 # (secrets never go to Drive). Losing it means regenerating the ID
@@ -26,16 +33,36 @@ cd "$(dirname "$0")/.."
 
 OUT="${1:-/home/user/getrix-backup.zip}"
 python3 - "$OUT" <<'PY'
-import fnmatch, hashlib, os, shutil, subprocess, sys, tempfile, zipfile
+import fnmatch, hashlib, os, re, shutil, subprocess, sys, tempfile, zipfile
 
 out = sys.argv[1]
 SKIP_DIRS = {"target", "node_modules", ".git", "dist", "dist-test",
-             ".build-temp", "test-results", "playwright-report",
-             ".hallmark", "gen", "__pycache__", ".arena"}
+             "dist-zips", "binaries", ".build-temp", "test-results",
+             "playwright-report", ".hallmark", "gen", "__pycache__",
+             ".arena", ".revyl", "hidden_signing", ".wrangler",
+             "media-tools"}
 SECRET_PATTERNS = ["*.pem", ".env", ".env.*", "discovery.json",
                    "*.jks", "*.keystore", "*.p12", "*.pfx", "*.key",
+                   "*.hprof", "java_pid*", "heapdump*", "*.dump",
+                   "core.*", "hs_err_pid*", "device-sessions.json",
+                   "credentials*", "*.credentials",
                    "tauri.signed-updater.local.json"]
-SECRET_SUBSTRINGS = ["token", "secret"]
+SECRET_SUBSTRINGS = ["token", "secret", "credential", "password"]
+MAX_FILE_BYTES = 64 * 1024 * 1024
+# Content scan (paths reported, values never printed). Deliberately
+# narrow shapes to avoid flagging ordinary source code.
+CONTENT_PATTERNS = [
+    re.compile(rb"-----BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----"),
+    re.compile(rb"AKIA[0-9A-Z]{16}"),
+    re.compile(rb"gh[pousr]_[A-Za-z0-9]{36,}"),
+    re.compile(rb"github_pat_[A-Za-z0-9_]{40,}"),
+    re.compile(rb"xox[baprs]-[A-Za-z0-9-]{10,}"),
+    re.compile(rb"AIza[0-9A-Za-z_\-]{35}"),
+]
+SCAN_MAX_BYTES = 2 * 1024 * 1024
+SCAN_SKIP_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico",
+                 ".zip", ".gz", ".xz", ".woff", ".woff2", ".ttf",
+                 ".mp4", ".mp3", ".pdf", ".lock"}
 # Design-token CSS is source, not credentials: never excluded.
 ALLOWLIST = {"tokens.hallmark-rim.css", "tokens.light.css"}
 BUNDLE_NAME = "getrix-history.bundle"
@@ -44,9 +71,26 @@ def is_secret(rel, name):
     low = name.lower()
     if low in ALLOWLIST:
         return False
+    parts = [p.lower() for p in rel.replace("\\", "/").split("/")]
+    if any(part in SKIP_DIRS for part in parts[:-1]):
+        return True
     if any(fnmatch.fnmatch(low, p) for p in SECRET_PATTERNS):
         return True
     return any(s in low for s in SECRET_SUBSTRINGS)
+
+def content_leak(path):
+    """True if a text-ish file contains a known secret shape."""
+    if os.path.splitext(path)[1].lower() in SCAN_SKIP_EXT:
+        return False
+    try:
+        if os.path.getsize(path) > SCAN_MAX_BYTES:
+            return False
+        data = open(path, "rb").read()
+    except OSError:
+        return False
+    if b"\x00" in data[:4096]:
+        return False
+    return any(p.search(data) for p in CONTENT_PATTERNS)
 
 def run(*args, cwd=None):
     r = subprocess.run(args, cwd=cwd, capture_output=True, text=True)
@@ -70,8 +114,11 @@ try:
     for root, dirs, names in os.walk(clone_dir):
         dirs[:] = [d for d in dirs if d != ".git"]
         for name in names:
-            if is_secret(name, name):
-                bundle_leaks.append(os.path.relpath(os.path.join(root, name), clone_dir))
+            rel = os.path.relpath(os.path.join(root, name), clone_dir)
+            if is_secret(rel, name):
+                bundle_leaks.append(rel)
+            elif content_leak(os.path.join(root, name)):
+                bundle_leaks.append(f"content:{rel}")
     hist = run("git", "-C", clone_dir, "log", "--all",
                "--pretty=format:", "--name-only")
     for path in sorted(set(hist.splitlines())):
@@ -83,7 +130,7 @@ try:
 finally:
     pass
 
-files, excluded, skipped_links = [], [], []
+files, excluded, skipped_links, oversized, content_leaks = [], [], [], [], []
 for root, dirs, names in os.walk("."):
     dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not os.path.islink(os.path.join(root, d))]
     for name in names:
@@ -94,9 +141,16 @@ for root, dirs, names in os.walk("."):
             continue
         if is_secret(rel, name):
             excluded.append(rel)
+        elif os.path.getsize(full) > MAX_FILE_BYTES:
+            oversized.append(rel)
+        elif content_leak(full):
+            content_leaks.append(rel)
         else:
             files.append(rel)
 
+assert not content_leaks, (
+    f"SECRET-SHAPED CONTENT in working tree (paths only): {content_leaks} "
+    "- remove/rotate before backing up")
 files.sort()
 try:
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
@@ -119,5 +173,6 @@ print(f"backup: {len(files)} files + git bundle ({bundle_size} bytes), {len(data
 print(f"sha256: {hashlib.sha256(data).hexdigest()}")
 print("excluded secrets:", excluded or "none present")
 print("skipped broken/symlinks:", skipped_links or "none")
+print("excluded oversized (>64MB):", oversized or "none")
 print(f"written: {out}")
 PY

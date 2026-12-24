@@ -21,7 +21,7 @@
 
 #[cfg(desktop)]
 use dm_api::clipboard::{detect_clipboard_url, ClipboardSource};
-use dm_api::server::dispatch_command;
+use dm_api::server::{dispatch_command, dispatch_command_for_caller, Caller};
 use dm_api::{ApiServer, DownloadManager};
 use dm_core::DmError;
 use dm_store::{DownloadState, ListFilter, Store};
@@ -32,10 +32,10 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 #[cfg(desktop)]
 use tauri::image::Image;
-#[cfg(all(desktop, target_os = "macos"))]
-use tauri::menu::{AboutMetadata, MenuItem, PredefinedMenuItem, SubmenuBuilder};
 #[cfg(desktop)]
 use tauri::menu::MenuBuilder;
+#[cfg(all(desktop, target_os = "macos"))]
+use tauri::menu::{AboutMetadata, MenuItem, PredefinedMenuItem, SubmenuBuilder};
 #[cfg(desktop)]
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, State};
@@ -52,8 +52,7 @@ use tauri_plugin_notification::NotificationExt;
 static NOTIFICATION_TARGETS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<i32, String>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-static NOTIFICATION_ID: std::sync::atomic::AtomicI32 =
-    std::sync::atomic::AtomicI32::new(1);
+static NOTIFICATION_ID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
 use tauri_plugin_opener::OpenerExt;
 
 #[derive(Default)]
@@ -147,7 +146,10 @@ fn hide_splash(app: &tauri::AppHandle) {
     }
 }
 
-fn boot(#[cfg_attr(mobile, allow(unused_variables))] app: &tauri::AppHandle, state: &AppState) -> Result<(), String> {
+fn boot(
+    #[cfg_attr(mobile, allow(unused_variables))] app: &tauri::AppHandle,
+    state: &AppState,
+) -> Result<(), String> {
     let store = Store::open(&state.db_path()).map_err(|e| format!("database: {e}"))?;
     state.mark_step("database");
     let manager = DownloadManager::shared(store);
@@ -163,13 +165,16 @@ fn boot(#[cfg_attr(mobile, allow(unused_variables))] app: &tauri::AppHandle, sta
     let interrupted = {
         let store = manager.store().lock().unwrap();
         let count = |state: DownloadState| {
-            store.count_downloads(&ListFilter { state: Some(state), ..Default::default() })
+            store.count_downloads(&ListFilter {
+                state: Some(state),
+                ..Default::default()
+            })
         };
-        let downloading = count(DownloadState::Downloading)
-            .map_err(|e| format!("database: {e}"))?;
-        let probing = count(DownloadState::Probing)
-            .map_err(|e| format!("database: {e}"))?;
-        let total = downloading.checked_add(probing)
+        let downloading =
+            count(DownloadState::Downloading).map_err(|e| format!("database: {e}"))?;
+        let probing = count(DownloadState::Probing).map_err(|e| format!("database: {e}"))?;
+        let total = downloading
+            .checked_add(probing)
             .ok_or_else(|| "database: interrupted count overflow".to_owned())?;
         usize::try_from(total).map_err(|_| "database: invalid interrupted count".to_owned())?
     };
@@ -181,7 +186,8 @@ fn boot(#[cfg_attr(mobile, allow(unused_variables))] app: &tauri::AppHandle, sta
         manager.restore_without_auto_resume()
     } else {
         manager.restore()
-    }.map_err(|e| e.message)?;
+    }
+    .map_err(|e| e.message)?;
     state.mark_step("restore");
 
     // Safe mode avoids automatic browser-manifest writes at startup. The
@@ -286,6 +292,66 @@ fn firefox_manifest_json(exe: &Path) -> String {
     .to_string()
 }
 
+/// Atomic write that never follows a symlink at the destination:
+/// a planted symlink in a browser config dir must not redirect
+/// the manifest/wrapper write onto an arbitrary file. Writes a
+/// fresh temp file in the same directory (create_new) and renames
+/// it over the destination; a symlinked destination is refused
+/// outright rather than replaced silently.
+#[cfg(desktop)]
+fn atomic_write_no_follow(path: &Path, content: &str, mode: u32) -> bool {
+    if std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    for _ in 0..16 {
+        let nonce = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let tmp = parent.join(format!(".{name}.getrix-tmp-{}-{nonce}", std::process::id()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(mode);
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        match opts.open(&tmp) {
+            Ok(mut f) => {
+                use std::io::Write;
+                let ok = f.write_all(content.as_bytes()).is_ok() && f.sync_all().is_ok();
+                drop(f);
+                if !ok {
+                    let _ = std::fs::remove_file(&tmp);
+                    return false;
+                }
+                // Re-check: destination may have been swapped for a
+                // symlink while we wrote the temp file.
+                if std::fs::symlink_metadata(path)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    let _ = std::fs::remove_file(&tmp);
+                    return false;
+                }
+                return std::fs::rename(&tmp, path).is_ok();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
 #[cfg(desktop)]
 fn write_manifest_file(path: &Path, content: &str, create_parent: bool) -> bool {
     if let Some(parent) = path.parent() {
@@ -296,28 +362,32 @@ fn write_manifest_file(path: &Path, content: &str, create_parent: bool) -> bool 
             return false;
         }
     }
-    std::fs::write(path, content).is_ok()
+    atomic_write_no_follow(path, content, 0o644)
 }
 
 /// Writes an executable wrapper script (Flatpak/Snap Firefox bridges
 /// the sandbox gap via a script inside the browser-visible tree).
 #[cfg(all(desktop, unix))]
 fn write_wrapper(path: &Path, body: &str) -> bool {
-    use std::os::unix::fs::OpenOptionsExt;
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true).mode(0o755);
-    match opts.open(path) {
-        Ok(mut f) => std::io::Write::write_all(&mut f, body.as_bytes()).is_ok(),
-        Err(_) => false,
-    }
+    atomic_write_no_follow(path, body, 0o755)
 }
 
 #[cfg(all(desktop, windows))]
 fn reg_set_default(key: &str, value: &str) -> bool {
-    std::process::Command::new("reg")
+    // Absolute System32 path only: a planted reg.exe earlier on
+    // PATH must never run with our arguments. Fail closed when
+    // SystemRoot is missing/implausible.
+    let Some(system_root) = std::env::var_os("SystemRoot") else {
+        return false;
+    };
+    let reg = PathBuf::from(system_root).join("System32").join("reg.exe");
+    if !reg.is_absolute() || !reg.is_file() {
+        return false;
+    }
+    std::process::Command::new(reg)
         .args(["add", key, "/ve", "/d", value, "/f"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -633,14 +703,19 @@ fn media_auto_update_thread(handle: tauri::AppHandle) {
             // lives in the shared data dir, but a failed boot should
             // not trigger downloads.
             let state = handle.state::<AppState>();
-            if state.manager().is_ok() {
+            if let Ok(manager) = state.manager() {
                 let ensured = dm_api::ensure_media_components();
                 if ensured > 0 {
                     eprintln!("getrix: bootstrapped {ensured} media tool(s) online");
                 }
-                let updated = dm_api::auto_update_media_components();
-                if !updated.is_empty() {
-                    eprintln!("getrix: auto-updated: {}", updated.join(", "));
+                // components_auto_update setting (default on) gates
+                // only this unattended updater; first install above
+                // and manual install/check are unaffected.
+                if dm_api::components_auto_update_enabled(&manager) {
+                    let updated = dm_api::auto_update_media_components();
+                    if !updated.is_empty() {
+                        eprintln!("getrix: auto-updated: {}", updated.join(", "));
+                    }
                 }
             }
         }
@@ -769,8 +844,9 @@ fn snapshot_thread(app: tauri::AppHandle) {
                             "main",
                             "when-done",
                             dm_api::manager::WhenDoneEvent::Error {
-                                message: "The countdown could not be shown; the action was cancelled."
-                                    .into(),
+                                message:
+                                    "The countdown could not be shown; the action was cancelled."
+                                        .into(),
                             },
                         );
                         continue;
@@ -852,8 +928,20 @@ fn snapshot_thread(app: tauri::AppHandle) {
                         .is_some_and(|e| {
                             matches!(
                                 e.to_ascii_lowercase().as_str(),
-                                "mp3" | "flac" | "wav" | "ogg" | "m4a" | "opus" | "aac"
-                                    | "mp4" | "webm" | "mkv" | "mov" | "avi" | "m4v" | "ts"
+                                "mp3"
+                                    | "flac"
+                                    | "wav"
+                                    | "ogg"
+                                    | "m4a"
+                                    | "opus"
+                                    | "aac"
+                                    | "mp4"
+                                    | "webm"
+                                    | "mkv"
+                                    | "mov"
+                                    | "avi"
+                                    | "m4v"
+                                    | "ts"
                             )
                         });
                     if previewable {
@@ -977,10 +1065,8 @@ fn snapshot_thread(app: tauri::AppHandle) {
                             let mut sum = 0u64;
                             let mut n = 0u64;
                             for r in &rows {
-                                let active = matches!(
-                                    r["state"].as_str(),
-                                    Some("downloading" | "probing")
-                                );
+                                let active =
+                                    matches!(r["state"].as_str(), Some("downloading" | "probing"));
                                 if !active {
                                     continue;
                                 }
@@ -1015,15 +1101,35 @@ fn snapshot_thread(app: tauri::AppHandle) {
             for (action, id) in dm_media::android::drain_actions() {
                 let targets: Vec<String> = if id.is_empty() {
                     rows.iter()
-                        .filter(|r| matches!(r["state"].as_str(), Some("downloading" | "probing" | "queued" | "paused" | "merging" | "verifying")))
+                        .filter(|r| {
+                            matches!(
+                                r["state"].as_str(),
+                                Some(
+                                    "downloading"
+                                        | "probing"
+                                        | "queued"
+                                        | "paused"
+                                        | "merging"
+                                        | "verifying"
+                                )
+                            )
+                        })
                         .filter_map(|r| r["id"].as_str().map(str::to_owned))
                         .collect()
-                } else { vec![id.clone()] };
+                } else {
+                    vec![id.clone()]
+                };
                 for t in &targets {
                     match action.as_str() {
-                        "pause" => { let _ = manager.pause(t); }
-                        "resume" | "retry" => { let _ = manager.resume(t); }
-                        "cancel" => { let _ = manager.cancel(t); }
+                        "pause" => {
+                            let _ = manager.pause(t);
+                        }
+                        "resume" | "retry" => {
+                            let _ = manager.resume(t);
+                        }
+                        "cancel" => {
+                            let _ = manager.cancel(t);
+                        }
                         _ => {}
                     }
                 }
@@ -1034,24 +1140,64 @@ fn snapshot_thread(app: tauri::AppHandle) {
                     if let Some(items) = media["items"].as_array() {
                         for job in items {
                             let (Some(jid), Some(jstate)) =
-                                (job["id"].as_str(), job["state"].as_str()) else { continue };
-                            if !id.is_empty() && id != jid { continue; }
+                                (job["id"].as_str(), job["state"].as_str())
+                            else {
+                                continue;
+                            };
+                            if !id.is_empty() && id != jid {
+                                continue;
+                            }
                             match action.as_str() {
-                                "pause" if matches!(jstate, "extracting" | "downloading_video" | "downloading_audio" | "merging" | "post_processing") => {
-                                    let _ = dispatch_command(&manager, "media_pause", &json!({"id": jid}));
+                                "pause"
+                                    if matches!(
+                                        jstate,
+                                        "extracting"
+                                            | "downloading_video"
+                                            | "downloading_audio"
+                                            | "merging"
+                                            | "post_processing"
+                                    ) =>
+                                {
+                                    let _ = dispatch_command(
+                                        &manager,
+                                        "media_pause",
+                                        &json!({"id": jid}),
+                                    );
                                 }
                                 "resume" if jstate == "paused" => {
-                                    let _ = dispatch_command(&manager, "media_resume", &json!({"id": jid}));
+                                    let _ = dispatch_command(
+                                        &manager,
+                                        "media_resume",
+                                        &json!({"id": jid}),
+                                    );
                                 }
                                 "retry" if jstate == "failed" => {
                                     if let Some(u) = job["url"].as_str() {
-                                        let _ = dispatch_command(&manager, "media_download",
+                                        let _ = dispatch_command(
+                                            &manager,
+                                            "media_download",
                                             &json!({"url": u, "preset": "best", "mode": "delegate",
-                                                    "title": job["title"], "thumbnail": job["thumbnail"]}));
+                                                    "title": job["title"], "thumbnail": job["thumbnail"]}),
+                                        );
                                     }
                                 }
-                                "cancel" if matches!(jstate, "queued" | "extracting" | "downloading_video" | "downloading_audio" | "merging" | "post_processing" | "paused") => {
-                                    let _ = dispatch_command(&manager, "media_cancel", &json!({"id": jid}));
+                                "cancel"
+                                    if matches!(
+                                        jstate,
+                                        "queued"
+                                            | "extracting"
+                                            | "downloading_video"
+                                            | "downloading_audio"
+                                            | "merging"
+                                            | "post_processing"
+                                            | "paused"
+                                    ) =>
+                                {
+                                    let _ = dispatch_command(
+                                        &manager,
+                                        "media_cancel",
+                                        &json!({"id": jid}),
+                                    );
                                 }
                                 _ => {}
                             }
@@ -1080,9 +1226,18 @@ fn snapshot_thread(app: tauri::AppHandle) {
                         if let Some(items) = media["items"].as_array() {
                             for job in items {
                                 let state = job["state"].as_str().unwrap_or("");
-                                if matches!(state, "extracting" | "downloading_video" | "downloading_audio") {
+                                if matches!(
+                                    state,
+                                    "extracting" | "downloading_video" | "downloading_audio"
+                                ) {
                                     if let Some(id) = job["id"].as_str() {
-                                        if dispatch_command(&manager, "media_pause", &json!({"id": id})).is_ok() {
+                                        if dispatch_command(
+                                            &manager,
+                                            "media_pause",
+                                            &json!({"id": id}),
+                                        )
+                                        .is_ok()
+                                        {
                                             offline_media_paused.insert(id.to_owned());
                                         }
                                     }
@@ -1133,7 +1288,8 @@ fn snapshot_thread(app: tauri::AppHandle) {
             // from before this feature is not mass-copied on launch),
             // then notify with the published copy as the tap target.
             for (name, id) in completed_names.iter().zip(completed_ids.iter()) {
-                if let Some(root) = rows.iter()
+                if let Some(root) = rows
+                    .iter()
                     .find(|r| r["id"].as_str() == Some(id.as_str()))
                     .and_then(|r| {
                         let sp = r["save_path"].as_str()?;
@@ -1167,13 +1323,14 @@ fn snapshot_thread(app: tauri::AppHandle) {
                                 continue;
                             };
                             seen_media.insert(id.to_owned());
-                            let was_done =
-                                prev_media_states.get(id).is_some_and(|p| p == "done");
+                            let was_done = prev_media_states.get(id).is_some_and(|p| p == "done");
                             let was_failed =
                                 prev_media_states.get(id).is_some_and(|p| p == "failed");
                             if state == "failed" && !was_failed && notifications_on {
-                                let name = job["title"].as_str()
-                                    .unwrap_or("Media download").to_string();
+                                let name = job["title"]
+                                    .as_str()
+                                    .unwrap_or("Media download")
+                                    .to_string();
                                 dm_media::android::notify_failed(&name, id);
                             }
                             if state == "done" && !was_done {
@@ -1183,11 +1340,7 @@ fn snapshot_thread(app: tauri::AppHandle) {
                                         .file_name()
                                         .map(|n| n.to_string_lossy().into_owned())
                                         .unwrap_or_else(|| "Media download".into());
-                                    android_publish_and_notify(
-                                        name,
-                                        root,
-                                        notifications_on,
-                                    );
+                                    android_publish_and_notify(name, root, notifications_on);
                                 }
                             }
                             prev_media_states.insert(id.to_owned(), state.to_owned());
@@ -1205,21 +1358,38 @@ fn snapshot_thread(app: tauri::AppHandle) {
                     if let Some(items) = media["items"].as_array() {
                         for job in items {
                             let state = job["state"].as_str().unwrap_or("");
-                            if state == "paused" { paused_media += 1; }
-                            if !matches!(state, "queued" | "extracting" | "downloading_video"
-                                | "downloading_audio" | "merging" | "post_processing") { continue; }
+                            if state == "paused" {
+                                paused_media += 1;
+                            }
+                            if !matches!(
+                                state,
+                                "queued"
+                                    | "extracting"
+                                    | "downloading_video"
+                                    | "downloading_audio"
+                                    | "merging"
+                                    | "post_processing"
+                            ) {
+                                continue;
+                            }
                             count += 1;
                             let p = &job["progress"];
                             dl += p["downloaded_bytes"].as_u64().unwrap_or(0);
-                            total += p["total_bytes"].as_u64()
-                                .or_else(|| p["total_bytes_estimate"].as_u64()).unwrap_or(0);
+                            total += p["total_bytes"]
+                                .as_u64()
+                                .or_else(|| p["total_bytes_estimate"].as_u64())
+                                .unwrap_or(0);
                             if title.is_empty() {
-                                title = job["title"].as_str()
+                                title = job["title"]
+                                    .as_str()
                                     .filter(|s| !s.is_empty())
                                     .map(str::to_owned)
-                                    .or_else(|| p["filename"].as_str()
-                                        .and_then(|s| s.rsplit(['/', '\\']).next())
-                                        .map(str::to_owned))
+                                    .or_else(|| {
+                                        p["filename"]
+                                            .as_str()
+                                            .and_then(|s| s.rsplit(['/', '\\']).next())
+                                            .map(str::to_owned)
+                                    })
                                     .unwrap_or_else(|| "Media download".to_owned());
                                 thumb = job["thumbnail"].as_str().unwrap_or_default().to_owned();
                                 // Weighted overall % (video+audio+merge),
@@ -1237,15 +1407,23 @@ fn snapshot_thread(app: tauri::AppHandle) {
                                 });
                                 let speed = p["speed"].as_f64().filter(|s| *s > 0.0);
                                 let eta = p["eta_seconds"].as_f64().filter(|e| *e > 0.0);
-                                let mb = p["downloaded_bytes"].as_u64()
+                                let mb = p["downloaded_bytes"]
+                                    .as_u64()
                                     .filter(|b| *b > 0)
                                     .map(|b| format!("{:.1} MB", b as f64 / 1_000_000.0));
                                 detail = match (mb, speed, eta) {
                                     (Some(mb), Some(s), Some(e)) => format!(
                                         "{stage} · {mb} · {:.1} MB/s · {} left",
                                         s / 1_000_000.0,
-                                        if e >= 60.0 { format!("{}m {:02}s", (e / 60.0) as u64, (e % 60.0) as u64) }
-                                        else { format!("{}s", e.round() as u64) },
+                                        if e >= 60.0 {
+                                            format!(
+                                                "{}m {:02}s",
+                                                (e / 60.0) as u64,
+                                                (e % 60.0) as u64
+                                            )
+                                        } else {
+                                            format!("{}s", e.round() as u64)
+                                        },
                                     ),
                                     (Some(mb), Some(s), None) => {
                                         format!("{stage} · {mb} · {:.1} MB/s", s / 1_000_000.0)
@@ -1259,14 +1437,31 @@ fn snapshot_thread(app: tauri::AppHandle) {
                             }
                         }
                     }
-                    media_fgs = (count, dl, total, title, detail, percent, thumb, paused_media);
+                    media_fgs = (
+                        count,
+                        dl,
+                        total,
+                        title,
+                        detail,
+                        percent,
+                        thumb,
+                        paused_media,
+                    );
                 }
             }
-            let active_rows: Vec<&Value> = rows.iter()
-                .filter(|r| matches!(r["state"].as_str(), Some("downloading" | "probing" | "queued" | "merging" | "verifying")))
+            let active_rows: Vec<&Value> = rows
+                .iter()
+                .filter(|r| {
+                    matches!(
+                        r["state"].as_str(),
+                        Some("downloading" | "probing" | "queued" | "merging" | "verifying")
+                    )
+                })
                 .collect();
-            let paused_rows = rows.iter()
-                .filter(|r| r["state"].as_str() == Some("paused")).count()
+            let paused_rows = rows
+                .iter()
+                .filter(|r| r["state"].as_str() == Some("paused"))
+                .count()
                 + media_fgs.7;
             if active_rows.is_empty() && paused_rows == 0 && media_fgs.0 == 0 {
                 if fgs_last.is_some() {
@@ -1287,15 +1482,21 @@ fn snapshot_thread(app: tauri::AppHandle) {
                     media_fgs.5
                 } else if total > 0 {
                     ((dl * 100) / total).min(100) as i32
-                } else { -1 };
+                } else {
+                    -1
+                };
                 let title = if paused {
-                    format!("{paused_rows} download{} paused",
-                        if paused_rows == 1 { "" } else { "s" })
+                    format!(
+                        "{paused_rows} download{} paused",
+                        if paused_rows == 1 { "" } else { "s" }
+                    )
                 } else if active_rows.len() + media_fgs.0 == 1 && media_fgs.0 == 1 {
                     media_fgs.3.clone()
                 } else if active_rows.len() == 1 && media_fgs.0 == 0 {
-                    active_rows[0]["filename"].as_str()
-                        .unwrap_or("Downloading").to_owned()
+                    active_rows[0]["filename"]
+                        .as_str()
+                        .unwrap_or("Downloading")
+                        .to_owned()
                 } else {
                     format!("{} downloads", active_rows.len() + media_fgs.0)
                 };
@@ -1303,12 +1504,18 @@ fn snapshot_thread(app: tauri::AppHandle) {
                     format!("{percent}% · {}", media_fgs.4)
                 } else if percent >= 0 {
                     format!("{percent}%")
-                } else { media_fgs.4.clone() };
+                } else {
+                    media_fgs.4.clone()
+                };
                 let key = (title.clone(), percent, paused, detail.clone());
-                if fgs_last.as_ref() != Some(&key)
-                    && fgs_at.elapsed() >= Duration::from_millis(500) {
+                if fgs_last.as_ref() != Some(&key) && fgs_at.elapsed() >= Duration::from_millis(500)
+                {
                     dm_media::android::fgs_update_thumb(
-                        &title, percent, paused, &detail, &media_fgs.6,
+                        &title,
+                        percent,
+                        paused,
+                        &detail,
+                        &media_fgs.6,
                     );
                     fgs_last = Some(key);
                     fgs_at = Instant::now();
@@ -1385,7 +1592,12 @@ fn clipboard_thread(app: tauri::AppHandle) {
         if let Some(url) = detect_clipboard_url(&source) {
             if last.as_deref() != Some(url.as_str()) {
                 last = Some(url.clone());
-                emit_to_labels(&app, &["main", "add-dialog"], "clipboard_url_detected", json!({"url": url.as_str()}));
+                emit_to_labels(
+                    &app,
+                    &["main", "add-dialog"],
+                    "clipboard_url_detected",
+                    json!({"url": url.as_str()}),
+                );
                 // IDM-style: a freshly copied link opens the separate
                 // download dialog once the backend is ready.
                 let ready = app
@@ -1424,8 +1636,14 @@ fn url_from_deep_link(raw: &str) -> Option<String> {
 }
 
 fn handle_deep_link(app: &tauri::AppHandle, raw: &str) {
-    let Some(state) = app.try_state::<AppState>() else { return; };
-    let url = if raw.len() <= 65_536 { url_from_deep_link(raw) } else { None };
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let url = if raw.len() <= 65_536 {
+        url_from_deep_link(raw)
+    } else {
+        None
+    };
     // In-app routes (media picker, settings) are not silent link captures:
     // they must surface the main window so the user sees the destination.
     let is_route = url.as_deref().is_some_and(|u| u.starts_with("getrix://"));
@@ -1462,7 +1680,11 @@ fn handle_deep_link(app: &tauri::AppHandle, raw: &str) {
     } else {
         let next = {
             let mut pending = state.pending_deep_links.lock().unwrap();
-            if pending.links.len() == 1 { pending.links.pop() } else { None }
+            if pending.links.len() == 1 {
+                pending.links.pop()
+            } else {
+                None
+            }
         };
         match next {
             // A route needs the main window; requeue it and surface the
@@ -1504,9 +1726,14 @@ fn request_add_dialog(app: &tauri::AppHandle) {
 }
 
 #[tauri::command]
-fn take_pending_add_dialog(window: tauri::WebviewWindow, state: State<'_, AppState>) -> Result<bool, Value> {
+fn take_pending_add_dialog(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<bool, Value> {
     require_main_window(&window)?;
-    Ok(std::mem::take(&mut *state.pending_add_dialog.lock().unwrap()))
+    Ok(std::mem::take(
+        &mut *state.pending_add_dialog.lock().unwrap(),
+    ))
 }
 
 #[tauri::command]
@@ -1531,7 +1758,9 @@ fn open_add_dialog_window(
 /// not ready yet, so the poller retries instead of dropping it.
 #[cfg(target_os = "android")]
 fn execute_quick_start(app: &tauri::AppHandle, raw: &str) -> bool {
-    let Some(state) = app.try_state::<AppState>() else { return false };
+    let Some(state) = app.try_state::<AppState>() else {
+        return false;
+    };
     let manager = match state.manager() {
         Ok(m) => m,
         Err(_) => return false, // still booting: retry next poll
@@ -1544,9 +1773,15 @@ fn execute_quick_start(app: &tauri::AppHandle, raw: &str) -> bool {
             return true;
         }
     };
-    let kind = parsed.get("kind").and_then(Value::as_str).unwrap_or("media");
+    let kind = parsed
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("media");
     let url = parsed.get("url").and_then(Value::as_str).unwrap_or("");
-    let preset = parsed.get("preset").and_then(Value::as_str).unwrap_or("best");
+    let preset = parsed
+        .get("preset")
+        .and_then(Value::as_str)
+        .unwrap_or("best");
     if url.is_empty() {
         dm_media::android::notify_failed("Quick download couldn't start", "");
         return true;
@@ -1561,7 +1796,11 @@ fn execute_quick_start(app: &tauri::AppHandle, raw: &str) -> bool {
             let entries: Vec<String> = parsed
                 .get("entries")
                 .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
                 .filter(|v: &Vec<String>| !v.is_empty())
                 .unwrap_or_else(|| vec![url.to_owned()]);
             for u in entries {
@@ -1600,7 +1839,11 @@ fn execute_quick_start(app: &tauri::AppHandle, raw: &str) -> bool {
             };
             results.push(dispatch_command(&manager, cmd, &payload));
         }
-        _ => results.push(dispatch_command(&manager, "add_download", &json!({"url": url}))),
+        _ => results.push(dispatch_command(
+            &manager,
+            "add_download",
+            &json!({"url": url}),
+        )),
     }
     let failed = results.iter().filter(|r| r.is_err()).count();
     for r in &results {
@@ -1612,7 +1855,10 @@ fn execute_quick_start(app: &tauri::AppHandle, raw: &str) -> bool {
     if failed > 0 && failed == results.len() {
         // Never silent: visible failure notification, tap opens app
         // where the user can retry from Add.
-        dm_media::android::notify_failed("Quick download couldn't start — tap to retry in Getrix", "");
+        dm_media::android::notify_failed(
+            "Quick download couldn't start — tap to retry in Getrix",
+            "",
+        );
         dm_media::android::fgs_stop();
     }
     let _ = app.emit_to("main", "deep_link_available", ());
@@ -1620,7 +1866,10 @@ fn execute_quick_start(app: &tauri::AppHandle, raw: &str) -> bool {
 }
 
 #[tauri::command]
-fn take_pending_deep_links(window: tauri::WebviewWindow, state: State<'_, AppState>) -> Result<Value, Value> {
+fn take_pending_deep_links(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Value, Value> {
     require_main_window(&window)?;
     // Android share/deep-link intents queue in Kotlin GetrixBridge;
     // drain them here (magnet/.torrent route to external-torrent flow).
@@ -1634,7 +1883,9 @@ fn take_pending_deep_links(window: tauri::WebviewWindow, state: State<'_, AppSta
                 // the poller via requeue below.
                 if !execute_quick_start(&app, &link) {
                     let mut pending = state.pending_deep_links.lock().unwrap();
-                    if pending.links.len() < 16 { pending.links.push(link); }
+                    if pending.links.len() < 16 {
+                        pending.links.push(link);
+                    }
                 }
             } else if link.starts_with("magnet:?") || link.ends_with(".torrent") {
                 handle_external_torrent(&app, &link, None);
@@ -1642,7 +1893,9 @@ fn take_pending_deep_links(window: tauri::WebviewWindow, state: State<'_, AppSta
                 handle_deep_link(&app, &link);
             } else {
                 let mut pending = state.pending_deep_links.lock().unwrap();
-                if pending.links.len() < 16 { pending.links.push(link); }
+                if pending.links.len() < 16 {
+                    pending.links.push(link);
+                }
             }
         }
     }
@@ -1663,16 +1916,27 @@ fn take_pending_deep_links(window: tauri::WebviewWindow, state: State<'_, AppSta
 fn handle_external_torrent(app: &tauri::AppHandle, raw: &str, cwd: Option<&str>) {
     use std::io::Read;
     let mut recognized = raw.starts_with("magnet:?");
-    let input = if recognized {
-        if raw.len() <= 65_536 { Some(json!({"kind":"magnet", "url":raw})) } else { None }
-    } else {
-        let path = if raw.starts_with("file:") {
-            tauri::Url::parse(raw).ok().and_then(|url| url.to_file_path().ok())
+    let input =
+        if recognized {
+            if raw.len() <= 65_536 {
+                Some(json!({"kind":"magnet", "url":raw}))
+            } else {
+                None
+            }
         } else {
-            let path = PathBuf::from(raw);
-            Some(if path.is_relative() { cwd.map(PathBuf::from).unwrap_or_default().join(path) } else { path })
-        };
-        path.and_then(|path| {
+            let path = if raw.starts_with("file:") {
+                tauri::Url::parse(raw)
+                    .ok()
+                    .and_then(|url| url.to_file_path().ok())
+            } else {
+                let path = PathBuf::from(raw);
+                Some(if path.is_relative() {
+                    cwd.map(PathBuf::from).unwrap_or_default().join(path)
+                } else {
+                    path
+                })
+            };
+            path.and_then(|path| {
             if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("torrent")) { return None; }
             recognized = true;
             let mut bytes = Vec::new();
@@ -1680,8 +1944,10 @@ fn handle_external_torrent(app: &tauri::AppHandle, raw: &str, cwd: Option<&str>)
             if bytes.len() > 512 * 1024 { return None; }
             Some(json!({"kind":"file", "name":path.file_name()?.to_string_lossy(), "bytes":bytes}))
         })
-    };
-    if !recognized { return; }
+        };
+    if !recognized {
+        return;
+    }
     if let Some(state) = app.try_state::<AppState>() {
         let mut pending = state.pending_torrents.lock().unwrap();
         match input {
@@ -1695,7 +1961,10 @@ fn handle_external_torrent(app: &tauri::AppHandle, raw: &str, cwd: Option<&str>)
 }
 
 #[tauri::command]
-fn take_external_torrents(window: tauri::WebviewWindow, state: State<'_, AppState>) -> Result<Value, Value> {
+fn take_external_torrents(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Value, Value> {
     require_main_window(&window)?;
     let mut pending = state.pending_torrents.lock().unwrap();
     Ok(json!({
@@ -1734,7 +2003,11 @@ fn percent_encode(s: &str) -> String {
 /// already open; `refresh_existing` refills its URL field (deep links),
 /// while clipboard captures only steal focus so typing is preserved.
 #[cfg(desktop)]
-fn open_add_dialog(app: &tauri::AppHandle, url: Option<&str>, refresh_existing: bool) -> Result<(), String> {
+fn open_add_dialog(
+    app: &tauri::AppHandle,
+    url: Option<&str>,
+    refresh_existing: bool,
+) -> Result<(), String> {
     if let Some(w) = app.get_webview_window("add-dialog") {
         if refresh_existing {
             if let Some(url) = url {
@@ -1771,7 +2044,11 @@ fn open_add_dialog(app: &tauri::AppHandle, url: Option<&str>, refresh_existing: 
 /// mobile UI presents its Add sheet. Never drops the URL silently:
 /// it joins the same bounded pending-deep-link queue as share intents.
 #[cfg(mobile)]
-fn open_add_dialog(app: &tauri::AppHandle, url: Option<&str>, _refresh_existing: bool) -> Result<(), String> {
+fn open_add_dialog(
+    app: &tauri::AppHandle,
+    url: Option<&str>,
+    _refresh_existing: bool,
+) -> Result<(), String> {
     let state = app
         .try_state::<AppState>()
         .ok_or_else(|| "Getrix is still starting".to_owned())?;
@@ -1830,7 +2107,10 @@ fn dm_err_value(e: DmError) -> Value {
 }
 
 fn forbidden() -> Value {
-    dm_err_value(DmError::new("forbidden", "this window may not call that command"))
+    dm_err_value(DmError::new(
+        "forbidden",
+        "this window may not call that command",
+    ))
 }
 
 /// Window-scope gate for privileged IPC (C3): auxiliary windows render
@@ -1905,12 +2185,10 @@ fn contained_download_file(save_path: &str, filename: &str) -> Result<PathBuf, V
             "download file name is not a plain relative path",
         )));
     }
-    let base = std::fs::canonicalize(save_path).map_err(|_| {
-        dm_err_value(DmError::new("no_file", "download folder no longer exists"))
-    })?;
-    let path = std::fs::canonicalize(base.join(rel)).map_err(|_| {
-        dm_err_value(DmError::new("no_file", "download file no longer exists"))
-    })?;
+    let base = std::fs::canonicalize(save_path)
+        .map_err(|_| dm_err_value(DmError::new("no_file", "download folder no longer exists")))?;
+    let path = std::fs::canonicalize(base.join(rel))
+        .map_err(|_| dm_err_value(DmError::new("no_file", "download file no longer exists")))?;
     if !path.starts_with(&base) {
         return Err(dm_err_value(DmError::new(
             "no_file",
@@ -1927,10 +2205,18 @@ fn tray_snapshot(snap: &Value) -> Value {
         .as_array()
         .map(|rows| {
             rows.iter()
+                // Private rows never reach auxiliary windows.
+                .filter(|r| r["private"] != json!(true))
                 .map(|r| {
+                    // Strip query/fragment: signed-URL tokens in
+                    // them are credentials the tray does not need.
+                    let url = r["url"]
+                        .as_str()
+                        .map(|u| u.split(['?', '#']).next().unwrap_or(u).to_owned())
+                        .unwrap_or_default();
                     json!({
                         "id": r["id"],
-                        "url": r["url"],
+                        "url": url,
                         "filename": r["filename"],
                         "size": r["size"],
                         "downloaded": r["downloaded"],
@@ -1940,7 +2226,8 @@ fn tray_snapshot(snap: &Value) -> Value {
                 .collect()
         })
         .unwrap_or_default();
-    json!({"downloads": rows, "total": snap["total"]})
+    let total = rows.len();
+    json!({"downloads": rows, "total": total})
 }
 
 // ---- Tauri commands ----------------------------------------------------
@@ -1962,7 +2249,11 @@ fn command(
     check_len("cmd_type", &cmd_type, 64)?;
     // Cap IPC payload size (S3). The largest legitimate payload is a
     // .torrent file (512 KiB, base64) or a batch of URLs.
-    if serde_json::to_string(&payload).map(|p| p.len()).unwrap_or(usize::MAX) > 4 * 1024 * 1024 {
+    if serde_json::to_string(&payload)
+        .map(|p| p.len())
+        .unwrap_or(usize::MAX)
+        > 4 * 1024 * 1024
+    {
         return Err(invalid("payload is too large"));
     }
     // Per-window command allowlists (C3): the tray can pause/resume/add,
@@ -1990,7 +2281,15 @@ fn command(
         return Err(forbidden());
     }
     let manager = state.manager().map_err(dm_err_value)?;
-    dispatch_command(&manager, &cmd_type, &payload).map_err(dm_err_value)
+    // Only the main window has Desktop authority; tray/add-dialog
+    // dispatch as Auxiliary (command + field allowlists, private
+    // rows hidden, settings subset, configured save folders only).
+    let caller = if window.label() == "main" {
+        Caller::Desktop
+    } else {
+        Caller::Auxiliary
+    };
+    dispatch_command_for_caller(&manager, caller, &cmd_type, &payload).map_err(dm_err_value)
 }
 
 #[tauri::command]
@@ -2005,10 +2304,15 @@ fn get_snapshot(
         return Err(forbidden());
     }
     let manager = state.manager().map_err(dm_err_value)?;
-    let snap = build_snapshot(&manager, selected_id.as_deref())
-        .map_err(|_| json!({"code": "snapshot_unavailable", "message": "Download data is unavailable."}))?;
+    let snap = build_snapshot(&manager, selected_id.as_deref()).map_err(
+        |_| json!({"code": "snapshot_unavailable", "message": "Download data is unavailable."}),
+    )?;
     // Auxiliary windows never receive credential-adjacent row fields.
-    Ok(if window.label() == "main" { snap } else { tray_snapshot(&snap) })
+    Ok(if window.label() == "main" {
+        snap
+    } else {
+        tray_snapshot(&snap)
+    })
 }
 
 #[tauri::command]
@@ -2059,13 +2363,19 @@ fn finish_startup(
     // (opened once the main webview drains the queue); keep main hidden.
     let capture_only = startup.deep_link_capture && !startup.pending_open;
     if (!state.minimized || startup.pending_open) && !capture_only {
-        let main = app.get_webview_window("main").ok_or("Main window is unavailable")?;
-        main.show().map_err(|e| format!("Cannot show main window: {e}"))?;
-        main.set_focus().map_err(|e| format!("Cannot focus main window: {e}"))?;
+        let main = app
+            .get_webview_window("main")
+            .ok_or("Main window is unavailable")?;
+        main.show()
+            .map_err(|e| format!("Cannot show main window: {e}"))?;
+        main.set_focus()
+            .map_err(|e| format!("Cannot focus main window: {e}"))?;
     }
     startup.deep_link_capture = false;
     if let Some(splash) = app.get_webview_window("splash") {
-        splash.hide().map_err(|e| format!("Cannot hide startup window: {e}"))?;
+        splash
+            .hide()
+            .map_err(|e| format!("Cannot hide startup window: {e}"))?;
     }
     startup.complete = true;
     startup.pending_open = false;
@@ -2092,7 +2402,9 @@ fn show_main_window(
     if !*state.ready.lock().unwrap() || !state.startup_window.lock().unwrap().complete {
         return Err("Getrix is not ready; check the startup window and retry.".into());
     }
-    let main = app.get_webview_window("main").ok_or("Main window is unavailable")?;
+    let main = app
+        .get_webview_window("main")
+        .ok_or("Main window is unavailable")?;
     main.show().map_err(|e| e.to_string())?;
     main.set_focus().map_err(|e| e.to_string())?;
     hide_splash(&app);
@@ -2246,13 +2558,31 @@ fn browser_detected(browser: &str) -> bool {
         #[cfg(target_os = "macos")]
         {
             let apps: &[(&str, &[&str])] = &[
-                ("chrome", &["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"]),
-                ("firefox", &["/Applications/Firefox.app/Contents/MacOS/firefox"]),
-                ("brave", &["/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"]),
-                ("vivaldi", &["/Applications/Vivaldi.app/Contents/MacOS/Vivaldi"]),
-                ("edge", &["/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"]),
+                (
+                    "chrome",
+                    &["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"],
+                ),
+                (
+                    "firefox",
+                    &["/Applications/Firefox.app/Contents/MacOS/firefox"],
+                ),
+                (
+                    "brave",
+                    &["/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"],
+                ),
+                (
+                    "vivaldi",
+                    &["/Applications/Vivaldi.app/Contents/MacOS/Vivaldi"],
+                ),
+                (
+                    "edge",
+                    &["/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"],
+                ),
                 ("opera", &["/Applications/Opera.app/Contents/MacOS/Opera"]),
-                ("chromium", &["/Applications/Chromium.app/Contents/MacOS/Chromium"]),
+                (
+                    "chromium",
+                    &["/Applications/Chromium.app/Contents/MacOS/Chromium"],
+                ),
             ];
             return apps
                 .iter()
@@ -2286,10 +2616,27 @@ fn browser_detected(browser: &str) -> bool {
                     "/snap/bin/brave",
                     "/var/lib/flatpak/exports/bin/com.brave.Browser",
                 ],
-                "vivaldi" => &["/usr/bin/vivaldi-stable", "/usr/bin/vivaldi", "/var/lib/flatpak/exports/bin/com.vivaldi.Vivaldi"],
-                "edge" => &["/usr/bin/microsoft-edge", "/usr/bin/microsoft-edge-stable", "/var/lib/flatpak/exports/bin/com.microsoft.Edge"],
-                "opera" => &["/usr/bin/opera", "/usr/bin/opera-stable", "/var/lib/flatpak/exports/bin/com.opera.Opera"],
-                "chromium" => &["/usr/bin/chromium", "/usr/bin/chromium-browser", "/snap/bin/chromium", "/var/lib/flatpak/exports/bin/org.chromium.Chromium"],
+                "vivaldi" => &[
+                    "/usr/bin/vivaldi-stable",
+                    "/usr/bin/vivaldi",
+                    "/var/lib/flatpak/exports/bin/com.vivaldi.Vivaldi",
+                ],
+                "edge" => &[
+                    "/usr/bin/microsoft-edge",
+                    "/usr/bin/microsoft-edge-stable",
+                    "/var/lib/flatpak/exports/bin/com.microsoft.Edge",
+                ],
+                "opera" => &[
+                    "/usr/bin/opera",
+                    "/usr/bin/opera-stable",
+                    "/var/lib/flatpak/exports/bin/com.opera.Opera",
+                ],
+                "chromium" => &[
+                    "/usr/bin/chromium",
+                    "/usr/bin/chromium-browser",
+                    "/snap/bin/chromium",
+                    "/var/lib/flatpak/exports/bin/org.chromium.Chromium",
+                ],
                 _ => &[],
             };
             if candidates.iter().any(|p| Path::new(p).exists()) {
@@ -2297,13 +2644,25 @@ fn browser_detected(browser: &str) -> bool {
             }
             if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
                 let home_rel: &[&str] = match browser {
-                    "firefox" => &[".local/share/flatpak/exports/bin/org.mozilla.firefox", ".local/bin/firefox"],
-                    "chrome" => &[".local/share/flatpak/exports/bin/com.google.Chrome", ".local/bin/google-chrome"],
-                    "brave" => &[".local/share/flatpak/exports/bin/com.brave.Browser", ".local/bin/brave-browser"],
+                    "firefox" => &[
+                        ".local/share/flatpak/exports/bin/org.mozilla.firefox",
+                        ".local/bin/firefox",
+                    ],
+                    "chrome" => &[
+                        ".local/share/flatpak/exports/bin/com.google.Chrome",
+                        ".local/bin/google-chrome",
+                    ],
+                    "brave" => &[
+                        ".local/share/flatpak/exports/bin/com.brave.Browser",
+                        ".local/bin/brave-browser",
+                    ],
                     "vivaldi" => &[".local/share/flatpak/exports/bin/com.vivaldi.Vivaldi"],
                     "edge" => &[".local/share/flatpak/exports/bin/com.microsoft.Edge"],
                     "opera" => &[".local/share/flatpak/exports/bin/com.opera.Opera"],
-                    "chromium" => &[".local/share/flatpak/exports/bin/org.chromium.Chromium", ".local/bin/chromium-browser"],
+                    "chromium" => &[
+                        ".local/share/flatpak/exports/bin/org.chromium.Chromium",
+                        ".local/bin/chromium-browser",
+                    ],
                     _ => &[],
                 };
                 return home_rel.iter().any(|rel| home.join(rel).exists());
@@ -2347,10 +2706,16 @@ fn browser_status(window: tauri::WebviewWindow, app: tauri::AppHandle) -> Result
     // shipped, otherwise the app executable itself (which runs the
     // relay when the browser spawns it with an extension origin).
     out["bridge"] = match resolve_nmhost(&app) {
-        Some(p) if p.file_name().map(|f| f == nmhost_exe_name()).unwrap_or(false) => json!({
-            "mode": "sidecar",
-            "path": p.to_string_lossy(),
-        }),
+        Some(p)
+            if p.file_name()
+                .map(|f| f == nmhost_exe_name())
+                .unwrap_or(false) =>
+        {
+            json!({
+                "mode": "sidecar",
+                "path": p.to_string_lossy(),
+            })
+        }
         Some(p) => json!({
             "mode": "app",
             "path": p.to_string_lossy(),
@@ -2499,7 +2864,10 @@ fn open_file(
         )));
     };
     let path = contained_download_file(&row.save_path, &filename).map_err(|_| {
-        dm_err_value(DmError::new("file_missing", "This file is no longer on your device"))
+        dm_err_value(DmError::new(
+            "file_missing",
+            "This file is no longer on your device",
+        ))
     })?;
     #[cfg(target_os = "android")]
     {
@@ -2537,7 +2905,8 @@ fn open_media_file(
     let manager = state.manager().map_err(dm_err_value)?;
     let media = dispatch_command(&manager, "media_jobs", &json!({})).map_err(dm_err_value)?;
     let final_path = media["items"].as_array().and_then(|items| {
-        items.iter()
+        items
+            .iter()
             .find(|j| j["id"].as_str() == Some(id.as_str()))
             .and_then(|j| j["final_path"].as_str().map(str::to_owned))
     });
@@ -2599,13 +2968,28 @@ fn file_action(
     let (path, url): (Option<PathBuf>, String) = if kind == "media" {
         let media = dispatch_command(&manager, "media_jobs", &json!({})).map_err(dm_err_value)?;
         let job = media["items"].as_array().and_then(|items| {
-            items.iter().find(|j| j["id"].as_str() == Some(id.as_str())).cloned()
+            items
+                .iter()
+                .find(|j| j["id"].as_str() == Some(id.as_str()))
+                .cloned()
         });
         match job {
-            Some(job) => (
-                job["final_path"].as_str().map(PathBuf::from),
-                job["url"].as_str().unwrap_or_default().to_string(),
-            ),
+            Some(job) => {
+                // Containment: the recorded final path must be an
+                // existing file inside the job's output folder —
+                // never act on an arbitrary recorded path.
+                let contained = (|| {
+                    let final_path = job["final_path"].as_str()?;
+                    let output_dir = job["output_dir"].as_str()?;
+                    let base = std::fs::canonicalize(output_dir).ok()?;
+                    let path = std::fs::canonicalize(final_path).ok()?;
+                    (path.starts_with(&base) && path.is_file()).then_some(path)
+                })();
+                (
+                    contained,
+                    job["url"].as_str().unwrap_or_default().to_string(),
+                )
+            }
             None => (None, String::new()),
         }
     } else {
@@ -2613,17 +2997,20 @@ fn file_action(
             Ok(row) => {
                 is_torrent = row.source == "torrent";
                 (
-                row.filename.as_ref().and_then(|f| {
-                    contained_download_file(&row.save_path, f).ok()
-                        .or_else(|| Some(PathBuf::from(&row.save_path).join(f)))
-                }),
-                row.url.clone(),
+                    // No uncontained fallback join: if the recorded
+                    // name escapes the save folder, there is no file
+                    // to rename/delete/share.
+                    row.filename
+                        .as_ref()
+                        .and_then(|f| contained_download_file(&row.save_path, f).ok()),
+                    row.url.clone(),
                 )
             }
             Err(_) => (None, String::new()),
         }
     };
-    let file_name = path.as_ref()
+    let file_name = path
+        .as_ref()
         .and_then(|p| p.file_name())
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
@@ -2657,7 +3044,10 @@ fn file_action(
         }
         "share" => {
             let Some(p) = &path else {
-                return Err(plain("file_missing", "This file is no longer on your device"));
+                return Err(plain(
+                    "file_missing",
+                    "This file is no longer on your device",
+                ));
             };
             #[cfg(target_os = "android")]
             {
@@ -2669,7 +3059,10 @@ fn file_action(
             #[cfg(not(target_os = "android"))]
             {
                 let _ = p;
-                Err(plain("unsupported", "Sharing is available in the Android app"))
+                Err(plain(
+                    "unsupported",
+                    "Sharing is available in the Android app",
+                ))
             }
         }
         "open_location" => {
@@ -2687,18 +3080,27 @@ fn file_action(
         }
         "rename" => {
             if is_torrent {
-                return Err(plain("unsupported",
-                    "Torrent files can't be renamed — remove the torrent first"));
+                return Err(plain(
+                    "unsupported",
+                    "Torrent files can't be renamed — remove the torrent first",
+                ));
             }
             let Some(p) = &path else {
-                return Err(plain("file_missing", "This file is no longer on your device"));
+                return Err(plain(
+                    "file_missing",
+                    "This file is no longer on your device",
+                ));
             };
             if !p.is_file() {
-                return Err(plain("file_missing", "This file is no longer on your device"));
+                return Err(plain(
+                    "file_missing",
+                    "This file is no longer on your device",
+                ));
             }
             let raw = new_name.unwrap_or_default();
-            let cleaned = sanitize_rename(&raw, &file_name)
-                .ok_or_else(|| plain("invalid", "That name can't be used — try a different name"))?;
+            let cleaned = sanitize_rename(&raw, &file_name).ok_or_else(|| {
+                plain("invalid", "That name can't be used — try a different name")
+            })?;
             if cleaned == file_name {
                 return Ok(json!({"name": cleaned}));
             }
@@ -2716,8 +3118,11 @@ fn file_action(
                 let _ = dm_media::android::rename_published(&file_name, &cleaned, size);
             }
             if kind == "media" {
-                let _ = dispatch_command(&manager, "media_rename_final",
-                    &json!({"id": id, "path": dest.to_string_lossy()}));
+                let _ = dispatch_command(
+                    &manager,
+                    "media_rename_final",
+                    &json!({"id": id, "path": dest.to_string_lossy()}),
+                );
             } else {
                 let store = manager.store().lock().unwrap_or_else(|e| e.into_inner());
                 let _ = store.set_meta(&id, None, Some(&cleaned), None, None, None);
@@ -2726,9 +3131,11 @@ fn file_action(
         }
         "delete_file" => {
             // Delete real file + published copy, then the record.
-            let size = path.as_ref()
+            let size = path
+                .as_ref()
                 .and_then(|p| std::fs::metadata(p).ok())
-                .map(|m| m.len()).unwrap_or(0);
+                .map(|m| m.len())
+                .unwrap_or(0);
             if let Some(p) = &path {
                 let _ = std::fs::remove_file(p);
             }
@@ -2763,11 +3170,27 @@ fn file_action(
 /// Validate a rename: single component, no separators/control/reserved
 /// chars, extension preserved when the user omitted it, bounded.
 fn sanitize_rename(raw: &str, current: &str) -> Option<String> {
+    // Strip bidi/format controls (extension-spoofing names).
+    let raw: String = raw
+        .chars()
+        .filter(|c| {
+            !matches!(
+                c,
+                '\u{202a}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{200e}'
+                    | '\u{200f}'
+                    | '\u{feff}'
+            )
+        })
+        .collect();
     let mut name = raw.trim().to_string();
     if name.is_empty() || name.len() > 180 {
         return None;
     }
-    if name.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*')) {
+    if name.chars().any(|c| {
+        c.is_control() || matches!(c, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*')
+    }) {
         return None;
     }
     if name == "." || name == ".." || name.starts_with('.') {
@@ -2780,8 +3203,21 @@ fn sanitize_rename(raw: &str, current: &str) -> Option<String> {
             name = format!("{name}.{ext}");
         }
     }
-    Some(name.trim_end_matches([' ', '.']).to_string())
-        .filter(|n| !n.is_empty())
+    let name = name.trim_end_matches([' ', '.']).to_string();
+    if name.is_empty() {
+        return None;
+    }
+    // Windows reserved device stems are unusable as file names.
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit());
+    Some(if reserved { format!("_{name}") } else { name })
 }
 
 #[tauri::command]
@@ -2804,9 +3240,8 @@ fn reveal_in_folder(
             }
         }
     }
-    let folder = std::fs::canonicalize(&row.save_path).map_err(|_| {
-        dm_err_value(DmError::new("no_file", "download folder no longer exists"))
-    })?;
+    let folder = std::fs::canonicalize(&row.save_path)
+        .map_err(|_| dm_err_value(DmError::new("no_file", "download folder no longer exists")))?;
     app.opener()
         .open_path(folder.to_string_lossy().into_owned(), None::<&str>)
         .map_err(|e| dm_err_value(DmError::new("open_failed", e.to_string())))
@@ -2938,7 +3373,11 @@ fn set_when_done(
     }
     #[cfg(desktop)]
     {
-        if serde_json::to_string(&value).map(|v| v.len()).unwrap_or(usize::MAX) > 8192 {
+        if serde_json::to_string(&value)
+            .map(|v| v.len())
+            .unwrap_or(usize::MAX)
+            > 8192
+        {
             return Err(invalid("when-done value is too large"));
         }
         let manager = state.manager().map_err(dm_err_value)?;
@@ -2970,20 +3409,30 @@ fn when_done_listener_ready(
 // Keep at most one desktop capture active. The guard travels with the worker
 // so cancellation of an IPC future cannot allow overlapping background jobs.
 #[cfg(desktop)]
-static CAPTURE_ACTIVE: Mutex<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> = Mutex::new(None);
+static CAPTURE_ACTIVE: Mutex<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> =
+    Mutex::new(None);
 #[cfg(desktop)]
 struct CaptureGuard;
 #[cfg(desktop)]
 impl Drop for CaptureGuard {
-    fn drop(&mut self) { if let Ok(mut active) = CAPTURE_ACTIVE.lock() { *active = None; } }
+    fn drop(&mut self) {
+        if let Ok(mut active) = CAPTURE_ACTIVE.lock() {
+            *active = None;
+        }
+    }
 }
 
 #[cfg(desktop)]
 #[tauri::command]
 fn experimental_site_capture_cancel(window: tauri::WebviewWindow) -> Result<(), String> {
-    require_main_window(&window).map_err(|_| "Only the main window can cancel site capture".to_owned())?;
-    let active = CAPTURE_ACTIVE.lock().map_err(|_| "Site capture state unavailable".to_owned())?;
-    if let Some(cancel) = active.as_ref() { cancel.store(true, std::sync::atomic::Ordering::Release); }
+    require_main_window(&window)
+        .map_err(|_| "Only the main window can cancel site capture".to_owned())?;
+    let active = CAPTURE_ACTIVE
+        .lock()
+        .map_err(|_| "Site capture state unavailable".to_owned())?;
+    if let Some(cancel) = active.as_ref() {
+        cancel.store(true, std::sync::atomic::Ordering::Release);
+    }
     Ok(())
 }
 
@@ -2996,23 +3445,36 @@ async fn experimental_site_capture(
     destination: String,
     confirm_network: bool,
 ) -> Result<usize, String> {
-    require_main_window(&window).map_err(|_| "Only the main window can capture sites".to_owned())?;
+    require_main_window(&window)
+        .map_err(|_| "Only the main window can capture sites".to_owned())?;
     check_len_str("url", &url, 8192)?;
     check_len_str("destination", &destination, 4096)?;
-    if state.safe_mode { return Err("Site capture is unavailable in safe mode".into()); }
-    if !confirm_network { return Err("Network consent is required".into()); }
+    if state.safe_mode {
+        return Err("Site capture is unavailable in safe mode".into());
+    }
+    if !confirm_network {
+        return Err("Network consent is required".into());
+    }
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     {
-        let mut active = CAPTURE_ACTIVE.lock().map_err(|_| "Site capture state unavailable".to_owned())?;
-        if active.is_some() { return Err("A site capture is already running".into()); }
+        let mut active = CAPTURE_ACTIVE
+            .lock()
+            .map_err(|_| "Site capture state unavailable".to_owned())?;
+        if active.is_some() {
+            return Err("A site capture is already running".into());
+        }
         *active = Some(cancel.clone());
     }
     let guard = CaptureGuard;
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = guard;
-        dm_grabber::capture_job::capture_desktop(&url, std::path::Path::new(&destination), || cancel.load(std::sync::atomic::Ordering::Acquire))
-            .map_err(|error| error.to_string())
-    }).await.map_err(|_| "Site capture worker failed".to_owned())?
+        dm_grabber::capture_job::capture_desktop(&url, std::path::Path::new(&destination), || {
+            cancel.load(std::sync::atomic::Ordering::Acquire)
+        })
+        .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|_| "Site capture worker failed".to_owned())?
 }
 
 #[cfg(desktop)]
@@ -3021,15 +3483,24 @@ static FTP_ACTIVE: Mutex<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> 
 struct FtpGuard;
 #[cfg(desktop)]
 impl Drop for FtpGuard {
-    fn drop(&mut self) { if let Ok(mut active) = FTP_ACTIVE.lock() { *active = None; } }
+    fn drop(&mut self) {
+        if let Ok(mut active) = FTP_ACTIVE.lock() {
+            *active = None;
+        }
+    }
 }
 
 #[cfg(desktop)]
 #[tauri::command]
 fn experimental_ftp_cancel(window: tauri::WebviewWindow) -> Result<(), String> {
-    require_main_window(&window).map_err(|_| "Only the main window can cancel FTP retrieval".to_owned())?;
-    let active = FTP_ACTIVE.lock().map_err(|_| "FTP state unavailable".to_owned())?;
-    if let Some(cancel) = active.as_ref() { cancel.store(true, std::sync::atomic::Ordering::Release); }
+    require_main_window(&window)
+        .map_err(|_| "Only the main window can cancel FTP retrieval".to_owned())?;
+    let active = FTP_ACTIVE
+        .lock()
+        .map_err(|_| "FTP state unavailable".to_owned())?;
+    if let Some(cancel) = active.as_ref() {
+        cancel.store(true, std::sync::atomic::Ordering::Release);
+    }
     Ok(())
 }
 
@@ -3046,17 +3517,28 @@ async fn experimental_ftp_get(
     resume_existing: bool,
     confirm_partial: bool,
 ) -> Result<u64, String> {
-    require_main_window(&window).map_err(|_| "Only the main window can retrieve FTP files".to_owned())?;
+    require_main_window(&window)
+        .map_err(|_| "Only the main window can retrieve FTP files".to_owned())?;
     check_len_str("url", &url, 8192)?;
     check_len_str("server_ip", &server_ip, 255)?;
     check_len_str("destination", &destination, 4096)?;
-    if state.safe_mode { return Err("FTP retrieval is unavailable in safe mode".into()); }
-    if !confirm_plaintext { return Err("Plaintext consent is required".into()); }
-    if resume_existing && !confirm_partial { return Err("Confirmation for modifying an existing partial is required".into()); }
+    if state.safe_mode {
+        return Err("FTP retrieval is unavailable in safe mode".into());
+    }
+    if !confirm_plaintext {
+        return Err("Plaintext consent is required".into());
+    }
+    if resume_existing && !confirm_partial {
+        return Err("Confirmation for modifying an existing partial is required".into());
+    }
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     {
-        let mut active = FTP_ACTIVE.lock().map_err(|_| "FTP state unavailable".to_owned())?;
-        if active.is_some() { return Err("An FTP retrieval is already running".into()); }
+        let mut active = FTP_ACTIVE
+            .lock()
+            .map_err(|_| "FTP state unavailable".to_owned())?;
+        if active.is_some() {
+            return Err("An FTP retrieval is already running".into());
+        }
         *active = Some(cancel.clone());
     }
     let guard = FtpGuard;
@@ -3064,12 +3546,28 @@ async fn experimental_ftp_get(
         let _guard = guard;
         let cancelled = || cancel.load(std::sync::atomic::Ordering::Acquire);
         let result = if resume_existing {
-            dm_engine::ftp_job::resume_desktop(&url, &server_ip, std::path::Path::new(&destination), max_bytes, confirm_plaintext, cancelled)
+            dm_engine::ftp_job::resume_desktop(
+                &url,
+                &server_ip,
+                std::path::Path::new(&destination),
+                max_bytes,
+                confirm_plaintext,
+                cancelled,
+            )
         } else {
-            dm_engine::ftp_job::retrieve_desktop(&url, &server_ip, std::path::Path::new(&destination), max_bytes, confirm_plaintext, cancelled)
+            dm_engine::ftp_job::retrieve_desktop(
+                &url,
+                &server_ip,
+                std::path::Path::new(&destination),
+                max_bytes,
+                confirm_plaintext,
+                cancelled,
+            )
         };
         result.map_err(|error| error.to_string())
-    }).await.map_err(|_| "FTP worker failed".to_owned())?
+    })
+    .await
+    .map_err(|_| "FTP worker failed".to_owned())?
 }
 
 #[cfg(desktop)]
@@ -3080,14 +3578,22 @@ async fn experimental_offline_export(
     source: String,
     destination: String,
 ) -> Result<usize, String> {
-    require_main_window(&window).map_err(|_| "Only the main window can export captures".to_owned())?;
+    require_main_window(&window)
+        .map_err(|_| "Only the main window can export captures".to_owned())?;
     check_len_str("source", &source, 4096)?;
     check_len_str("destination", &destination, 4096)?;
-    if state.safe_mode { return Err("Offline export is unavailable in safe mode".into()); }
+    if state.safe_mode {
+        return Err("Offline export is unavailable in safe mode".into());
+    }
     tauri::async_runtime::spawn_blocking(move || {
-        dm_grabber::offline::export_archive(std::path::Path::new(&source), std::path::Path::new(&destination))
-            .map_err(|error| error.to_string())
-    }).await.map_err(|_| "Offline export worker failed".to_owned())?
+        dm_grabber::offline::export_archive(
+            std::path::Path::new(&source),
+            std::path::Path::new(&destination),
+        )
+        .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|_| "Offline export worker failed".to_owned())?
 }
 
 /// Mobile stubs for the desktop experimental jobs (site capture,
@@ -3095,7 +3601,8 @@ async fn experimental_offline_export(
 #[cfg(mobile)]
 #[tauri::command]
 fn experimental_site_capture_cancel(window: tauri::WebviewWindow) -> Result<(), String> {
-    require_main_window(&window).map_err(|_| "Only the main window can cancel site capture".to_owned())?;
+    require_main_window(&window)
+        .map_err(|_| "Only the main window can cancel site capture".to_owned())?;
     Ok(())
 }
 
@@ -3108,14 +3615,16 @@ async fn experimental_site_capture(
     _destination: String,
     _confirm_network: bool,
 ) -> Result<usize, String> {
-    require_main_window(&window).map_err(|_| "Only the main window can capture sites".to_owned())?;
+    require_main_window(&window)
+        .map_err(|_| "Only the main window can capture sites".to_owned())?;
     Err("site capture is a desktop feature".into())
 }
 
 #[cfg(mobile)]
 #[tauri::command]
 fn experimental_ftp_cancel(window: tauri::WebviewWindow) -> Result<(), String> {
-    require_main_window(&window).map_err(|_| "Only the main window can cancel FTP retrieval".to_owned())?;
+    require_main_window(&window)
+        .map_err(|_| "Only the main window can cancel FTP retrieval".to_owned())?;
     Ok(())
 }
 
@@ -3132,7 +3641,8 @@ async fn experimental_ftp_get(
     _resume_existing: bool,
     _confirm_partial: bool,
 ) -> Result<u64, String> {
-    require_main_window(&window).map_err(|_| "Only the main window can retrieve FTP files".to_owned())?;
+    require_main_window(&window)
+        .map_err(|_| "Only the main window can retrieve FTP files".to_owned())?;
     Err("FTP retrieval is a desktop feature".into())
 }
 
@@ -3144,7 +3654,8 @@ async fn experimental_offline_export(
     _source: String,
     _destination: String,
 ) -> Result<usize, String> {
-    require_main_window(&window).map_err(|_| "Only the main window can export captures".to_owned())?;
+    require_main_window(&window)
+        .map_err(|_| "Only the main window can export captures".to_owned())?;
     Err("offline export is a desktop feature".into())
 }
 
@@ -3180,7 +3691,10 @@ fn get_ui_settings(
     let manager = state.manager().map_err(dm_err_value)?;
     let store = manager.store().lock().unwrap();
     for key in UI_SETTING_KEYS {
-        if let Some(v) = store.get_setting(key).map_err(|e| dm_err_value(e.to_dm_error()))? {
+        if let Some(v) = store
+            .get_setting(key)
+            .map_err(|e| dm_err_value(e.to_dm_error()))?
+        {
             out[key] = json!(v);
         }
     }
@@ -3214,9 +3728,13 @@ fn set_ui_setting(
 fn android_system_status(window: tauri::WebviewWindow) -> Result<Value, Value> {
     require_main_window(&window)?;
     #[cfg(target_os = "android")]
-    { Ok(dm_media::android::system_status()) }
+    {
+        Ok(dm_media::android::system_status())
+    }
     #[cfg(not(target_os = "android"))]
-    { Ok(json!({})) }
+    {
+        Ok(json!({}))
+    }
 }
 
 #[tauri::command]
@@ -3245,10 +3763,7 @@ fn android_clipboard_text(window: tauri::WebviewWindow) -> Result<String, Value>
 }
 
 #[tauri::command]
-fn android_clipboard_set_text(
-    window: tauri::WebviewWindow,
-    text: String,
-) -> Result<bool, Value> {
+fn android_clipboard_set_text(window: tauri::WebviewWindow, text: String) -> Result<bool, Value> {
     require_main_window(&window)?;
     #[cfg(target_os = "android")]
     {
@@ -3299,9 +3814,18 @@ fn android_login_open(
     // Play flavor: sign-in cookies only for allowlisted social sites.
     #[cfg(feature = "play-safe")]
     {
-        let host = lower.split("://").nth(1).unwrap_or_default().split(['/', ':', '?', '#']).next().unwrap_or_default();
+        let host = lower
+            .split("://")
+            .nth(1)
+            .unwrap_or_default()
+            .split(['/', ':', '?', '#'])
+            .next()
+            .unwrap_or_default();
         if !dm_media::is_play_safe_allowed_host(host) {
-            return Err(dm_err_value(DmError::new("unsupported", "sign-in is only available for supported social sites in this build")));
+            return Err(dm_err_value(DmError::new(
+                "unsupported",
+                "sign-in is only available for supported social sites in this build",
+            )));
         }
     }
     #[cfg(target_os = "android")]
@@ -3401,9 +3925,13 @@ fn android_login_clear(
 fn android_storage_status(window: tauri::WebviewWindow) -> Result<Value, Value> {
     require_main_window(&window)?;
     #[cfg(target_os = "android")]
-    { Ok(dm_media::android::storage_status()) }
+    {
+        Ok(dm_media::android::storage_status())
+    }
     #[cfg(not(target_os = "android"))]
-    { Ok(json!({"available": false, "mode": "mediastore", "defaultLabel": "Downloads/Getrix"})) }
+    {
+        Ok(json!({"available": false, "mode": "mediastore", "defaultLabel": "Downloads/Getrix"}))
+    }
 }
 
 /// Launch the system folder picker (ACTION_OPEN_DOCUMENT_TREE); the
@@ -3413,9 +3941,13 @@ fn android_storage_status(window: tauri::WebviewWindow) -> Result<Value, Value> 
 fn android_pick_storage_folder(window: tauri::WebviewWindow) -> Result<bool, Value> {
     require_main_window(&window)?;
     #[cfg(target_os = "android")]
-    { Ok(dm_media::android::pick_storage_folder()) }
+    {
+        Ok(dm_media::android::pick_storage_folder())
+    }
     #[cfg(not(target_os = "android"))]
-    { Ok(false) }
+    {
+        Ok(false)
+    }
 }
 
 /// Forget the picked folder; back to MediaStore Downloads/Getrix.
@@ -3423,9 +3955,13 @@ fn android_pick_storage_folder(window: tauri::WebviewWindow) -> Result<bool, Val
 fn android_clear_storage_folder(window: tauri::WebviewWindow) -> Result<Value, Value> {
     require_main_window(&window)?;
     #[cfg(target_os = "android")]
-    { Ok(dm_media::android::clear_storage_folder()) }
+    {
+        Ok(dm_media::android::clear_storage_folder())
+    }
     #[cfg(not(target_os = "android"))]
-    { Ok(json!({"available": false, "mode": "mediastore", "defaultLabel": "Downloads/Getrix"})) }
+    {
+        Ok(json!({"available": false, "mode": "mediastore", "defaultLabel": "Downloads/Getrix"}))
+    }
 }
 
 /// yt-dlp version/update status for mobile Settings > Media tools.
@@ -3435,9 +3971,13 @@ fn android_clear_storage_folder(window: tauri::WebviewWindow) -> Result<Value, V
 fn android_ytdlp_status(window: tauri::WebviewWindow) -> Result<Value, Value> {
     require_main_window(&window)?;
     #[cfg(target_os = "android")]
-    { Ok(dm_media::android::ytdlp_update_status()) }
+    {
+        Ok(dm_media::android::ytdlp_update_status())
+    }
     #[cfg(not(target_os = "android"))]
-    { Ok(json!({"available": false})) }
+    {
+        Ok(json!({"available": false}))
+    }
 }
 
 /// Manual yt-dlp update check + install. Network-bound and blocking,
@@ -3452,7 +3992,9 @@ async fn android_ytdlp_update(window: tauri::WebviewWindow) -> Result<Value, Val
             .map_err(|e| json!({"available": false, "lastError": e.to_string()}))
     }
     #[cfg(not(target_os = "android"))]
-    { Ok(json!({"available": false})) }
+    {
+        Ok(json!({"available": false}))
+    }
 }
 
 /// Roll yt-dlp back to the previous/bundled copy (Full flavor).
@@ -3466,7 +4008,9 @@ async fn android_ytdlp_rollback(window: tauri::WebviewWindow) -> Result<Value, V
             .map_err(|e| json!({"available": false, "lastError": e.to_string()}))
     }
     #[cfg(not(target_os = "android"))]
-    { Ok(json!({"available": false})) }
+    {
+        Ok(json!({"available": false}))
+    }
 }
 
 /// Toggle background yt-dlp auto-update (Full flavor only).
@@ -3477,9 +4021,14 @@ fn android_ytdlp_set_auto_update(
 ) -> Result<Value, Value> {
     require_main_window(&window)?;
     #[cfg(target_os = "android")]
-    { Ok(dm_media::android::ytdlp_set_auto_update(enabled)) }
+    {
+        Ok(dm_media::android::ytdlp_set_auto_update(enabled))
+    }
     #[cfg(not(target_os = "android"))]
-    { let _ = enabled; Ok(json!({"available": false})) }
+    {
+        let _ = enabled;
+        Ok(json!({"available": false}))
+    }
 }
 
 /// GitHub release update checker (mobile Settings/Updates).
@@ -3487,9 +4036,13 @@ fn android_ytdlp_set_auto_update(
 fn android_app_update_status(window: tauri::WebviewWindow) -> Result<Value, Value> {
     require_main_window(&window)?;
     #[cfg(target_os = "android")]
-    { Ok(dm_media::android::app_update_status()) }
+    {
+        Ok(dm_media::android::app_update_status())
+    }
     #[cfg(not(target_os = "android"))]
-    { Ok(json!({"available": false})) }
+    {
+        Ok(json!({"available": false}))
+    }
 }
 #[tauri::command]
 async fn android_app_update_check(window: tauri::WebviewWindow) -> Result<Value, Value> {
@@ -3501,7 +4054,9 @@ async fn android_app_update_check(window: tauri::WebviewWindow) -> Result<Value,
             .map_err(|e| json!({"available": false, "lastError": e.to_string()}))
     }
     #[cfg(not(target_os = "android"))]
-    { Ok(json!({"available": false})) }
+    {
+        Ok(json!({"available": false}))
+    }
 }
 #[tauri::command]
 async fn android_app_update_download(window: tauri::WebviewWindow) -> Result<Value, Value> {
@@ -3513,7 +4068,9 @@ async fn android_app_update_download(window: tauri::WebviewWindow) -> Result<Val
             .map_err(|e| json!({"available": false, "lastError": e.to_string()}))
     }
     #[cfg(not(target_os = "android"))]
-    { Ok(json!({"available": false})) }
+    {
+        Ok(json!({"available": false}))
+    }
 }
 #[tauri::command]
 fn android_app_update_set_auto(
@@ -3522,9 +4079,14 @@ fn android_app_update_set_auto(
 ) -> Result<Value, Value> {
     require_main_window(&window)?;
     #[cfg(target_os = "android")]
-    { Ok(dm_media::android::app_update_set_auto(enabled)) }
+    {
+        Ok(dm_media::android::app_update_set_auto(enabled))
+    }
     #[cfg(not(target_os = "android"))]
-    { let _ = enabled; Ok(json!({"available": false})) }
+    {
+        let _ = enabled;
+        Ok(json!({"available": false}))
+    }
 }
 
 /// Copy a just-completed download to the user-visible destination
@@ -3567,8 +4129,8 @@ fn android_publish_and_notify(name: String, root: PathBuf, notify: bool) {
                 }
             }
             if notify {
-                let open_target = published_uri
-                    .unwrap_or_else(|| root.to_string_lossy().into_owned());
+                let open_target =
+                    published_uri.unwrap_or_else(|| root.to_string_lossy().into_owned());
                 dm_media::android::notify_complete(&name, &open_target);
             }
         })
@@ -3591,7 +4153,8 @@ fn build_app_menu(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>
         }
     }
 
-    let open_settings = MenuItem::with_id(app, "menu_settings", "Settings…", true, Some("CmdOrCtrl+,"))?;
+    let open_settings =
+        MenuItem::with_id(app, "menu_settings", "Settings…", true, Some("CmdOrCtrl+,"))?;
 
     // macOS application menu (About / Settings / Hide / Quit).
     #[cfg(target_os = "macos")]
@@ -3619,7 +4182,13 @@ fn build_app_menu(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>
         .quit()
         .build()?;
 
-    let new_download = MenuItem::with_id(app, "menu_new_download", "New Download…", true, Some("CmdOrCtrl+N"))?;
+    let new_download = MenuItem::with_id(
+        app,
+        "menu_new_download",
+        "New Download…",
+        true,
+        Some("CmdOrCtrl+N"),
+    )?;
     let close_window = PredefinedMenuItem::close_window(app, None)?;
     let file_sep = PredefinedMenuItem::separator(app)?;
     let file_menu = SubmenuBuilder::new(app, "File")
@@ -3637,13 +4206,39 @@ fn build_app_menu(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>
         .select_all()
         .build()?;
 
-    let toggle_details = MenuItem::with_id(app, "menu_toggle_details", "Toggle Details", true, Some("CmdOrCtrl+I"))?;
-    let palette = MenuItem::with_id(app, "menu_palette", "Command Palette…", true, Some("CmdOrCtrl+K"))?;
-    let shortcuts = MenuItem::with_id(app, "menu_shortcuts", "Keyboard Shortcuts", true, Some("?"))?;
-    let pause_resume = MenuItem::with_id(app, "menu_pause_resume", "Pause All / Resume All", true, Some("CmdOrCtrl+Shift+P"))?;
-    let theme_system = MenuItem::with_id(app, "menu_theme_system", "Theme: System", true, None::<&str>)?;
+    let toggle_details = MenuItem::with_id(
+        app,
+        "menu_toggle_details",
+        "Toggle Details",
+        true,
+        Some("CmdOrCtrl+I"),
+    )?;
+    let palette = MenuItem::with_id(
+        app,
+        "menu_palette",
+        "Command Palette…",
+        true,
+        Some("CmdOrCtrl+K"),
+    )?;
+    let shortcuts =
+        MenuItem::with_id(app, "menu_shortcuts", "Keyboard Shortcuts", true, Some("?"))?;
+    let pause_resume = MenuItem::with_id(
+        app,
+        "menu_pause_resume",
+        "Pause All / Resume All",
+        true,
+        Some("CmdOrCtrl+Shift+P"),
+    )?;
+    let theme_system = MenuItem::with_id(
+        app,
+        "menu_theme_system",
+        "Theme: System",
+        true,
+        None::<&str>,
+    )?;
     let theme_dark = MenuItem::with_id(app, "menu_theme_dark", "Theme: Dark", true, None::<&str>)?;
-    let theme_light = MenuItem::with_id(app, "menu_theme_light", "Theme: Light", true, None::<&str>)?;
+    let theme_light =
+        MenuItem::with_id(app, "menu_theme_light", "Theme: Light", true, None::<&str>)?;
     let view_sep = PredefinedMenuItem::separator(app)?;
     let view_menu = SubmenuBuilder::new(app, "View")
         .items(&[
@@ -3658,7 +4253,13 @@ fn build_app_menu(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>
         ])
         .build()?;
 
-    let go_downloads = MenuItem::with_id(app, "menu_go_downloads", "All Downloads", true, None::<&str>)?;
+    let go_downloads = MenuItem::with_id(
+        app,
+        "menu_go_downloads",
+        "All Downloads",
+        true,
+        None::<&str>,
+    )?;
     let go_history = MenuItem::with_id(app, "menu_go_history", "History", true, None::<&str>)?;
     let go_media = MenuItem::with_id(app, "menu_go_media", "Media", true, None::<&str>)?;
     let go_torrents = MenuItem::with_id(app, "menu_go_torrents", "Torrents", true, None::<&str>)?;
@@ -3681,7 +4282,13 @@ fn build_app_menu(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>
         .close_window()
         .build()?;
 
-    let help_shortcuts = MenuItem::with_id(app, "menu_help_shortcuts", "Keyboard Shortcuts", true, Some("?"))?;
+    let help_shortcuts = MenuItem::with_id(
+        app,
+        "menu_help_shortcuts",
+        "Keyboard Shortcuts",
+        true,
+        Some("?"),
+    )?;
     let help_about = MenuItem::with_id(app, "menu_about", "About Getrix", true, None::<&str>)?;
     let help_menu = SubmenuBuilder::new(app, "Help")
         .items(&[&help_shortcuts, &help_about])
@@ -3872,31 +4479,31 @@ pub fn run() {
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
     #[cfg(desktop)]
     let builder = builder.on_menu_event(|app, event| {
-            let id = event.id().as_ref();
-            // Normalize: menu ids are prefixed with menu_ in the builder.
-            let action = id.strip_prefix("menu_").unwrap_or(id);
-            let mapped = match action {
-                "settings" | "about" | "new_download"
-                | "palette" | "shortcuts" | "help_shortcuts" | "toggle_details"
-                | "pause_resume" | "theme_system" | "theme_dark"
-                | "theme_light" | "go_downloads" | "go_history" | "go_media"
-                | "go_torrents" | "go_queues" => match action {
+        let id = event.id().as_ref();
+        // Normalize: menu ids are prefixed with menu_ in the builder.
+        let action = id.strip_prefix("menu_").unwrap_or(id);
+        let mapped = match action {
+            "settings" | "about" | "new_download" | "palette" | "shortcuts" | "help_shortcuts"
+            | "toggle_details" | "pause_resume" | "theme_system" | "theme_dark" | "theme_light"
+            | "go_downloads" | "go_history" | "go_media" | "go_torrents" | "go_queues" => {
+                match action {
                     "settings" => "settings",
                     "pause_resume" => "pause_resume_all",
                     "help_shortcuts" => "shortcuts",
                     other => other,
-                },
-                // Predefined Edit items fire with their own ids; forward to the webview.
-                "cut" => "edit_cut",
-                "copy" => "edit_copy",
-                "paste" => "edit_paste",
-                "select_all" => "edit_select_all",
-                _ => return,
-            };
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.emit("menu_action", mapped);
+                }
             }
-        });
+            // Predefined Edit items fire with their own ids; forward to the webview.
+            "cut" => "edit_cut",
+            "copy" => "edit_copy",
+            "paste" => "edit_paste",
+            "select_all" => "edit_select_all",
+            _ => return,
+        };
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.emit("menu_action", mapped);
+        }
+    });
     builder
         .setup(move |app| {
             // Custom titlebar: Windows/Linux drop the native (white) frame
@@ -3968,7 +4575,9 @@ pub fn run() {
                         for link in queued {
                             if !execute_quick_start(&poll_handle, &link) {
                                 let mut pending = state.pending_deep_links.lock().unwrap();
-                                if pending.links.len() < 16 { pending.links.push(link); }
+                                if pending.links.len() < 16 {
+                                    pending.links.push(link);
+                                }
                             }
                         }
                     }
@@ -3977,7 +4586,9 @@ pub fn run() {
                             if !execute_quick_start(&poll_handle, &link) {
                                 if let Some(state) = poll_handle.try_state::<AppState>() {
                                     let mut pending = state.pending_deep_links.lock().unwrap();
-                                    if pending.links.len() < 16 { pending.links.push(link); }
+                                    if pending.links.len() < 16 {
+                                        pending.links.push(link);
+                                    }
                                 }
                             }
                             continue;
@@ -3989,7 +4600,9 @@ pub fn run() {
                         } else if let Some(state) = poll_handle.try_state::<AppState>() {
                             {
                                 let mut pending = state.pending_deep_links.lock().unwrap();
-                                if pending.links.len() < 16 { pending.links.push(link); }
+                                if pending.links.len() < 16 {
+                                    pending.links.push(link);
+                                }
                             }
                             let _ = poll_handle.emit_to("main", "deep_link_available", ());
                         }
@@ -4005,8 +4618,7 @@ pub fn run() {
                     tauri_plugin_notification::ActionType::builder("download-complete-single")
                         .actions(vec![
                             tauri_plugin_notification::Action::builder("open", "Open").build(),
-                            tauri_plugin_notification::Action::builder("reveal", "Reveal")
-                                .build(),
+                            tauri_plugin_notification::Action::builder("reveal", "Reveal").build(),
                         ])
                         .build(),
                     tauri_plugin_notification::ActionType::builder("download-complete-batch")
@@ -4104,8 +4716,11 @@ pub fn run() {
             let link_handle = handle.clone();
             app.deep_link().on_open_url(move |event| {
                 for url in event.urls() {
-                    if url.scheme() == "getrix" { handle_deep_link(&link_handle, url.as_str()); }
-                    else { handle_external_torrent(&link_handle, url.as_str(), None); }
+                    if url.scheme() == "getrix" {
+                        handle_deep_link(&link_handle, url.as_str());
+                    } else {
+                        handle_external_torrent(&link_handle, url.as_str(), None);
+                    }
                 }
             });
 
@@ -4136,12 +4751,14 @@ pub fn run() {
             }
             // OS file drops: .torrent files join the external-torrent flow;
             // anything else gets a friendly notice instead of silence.
-            if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event
-            {
+            if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
                 let app = window.app_handle();
                 let mut handled = false;
                 for path in paths {
-                    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("torrent")) {
+                    if path
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("torrent"))
+                    {
                         handled = true;
                         handle_external_torrent(app, &path.to_string_lossy(), None);
                     }
@@ -4276,5 +4893,67 @@ mod tests {
                 "should not trigger: {launch:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn tray_snapshot_hides_private_rows_and_url_tokens() {
+        let snap = json!({
+            "downloads": [
+                {"id": "a", "url": "https://example.com/f.zip?sig=SECRET",
+                 "filename": "f.zip", "size": 1, "downloaded": 0,
+                 "state": "downloading", "private": false},
+                {"id": "b", "url": "https://example.com/secret.zip",
+                 "filename": "secret.zip", "size": 1, "downloaded": 0,
+                 "state": "downloading", "private": true},
+            ],
+            "total": 2,
+        });
+        let tray = tray_snapshot(&snap);
+        let text = tray.to_string();
+        assert!(!text.contains("secret.zip"), "{text}");
+        assert!(!text.contains("SECRET"), "{text}");
+        assert_eq!(tray["total"], 1);
+    }
+
+    #[test]
+    fn rename_strips_bidi_and_reserved_names() {
+        assert_eq!(
+            sanitize_rename("video\u{202e}exe.mp4", "video.mp4").as_deref(),
+            Some("videoexe.mp4")
+        );
+        assert_eq!(
+            sanitize_rename("CON.txt", "a.txt").as_deref(),
+            Some("_CON.txt")
+        );
+        assert_eq!(sanitize_rename("../evil", "a.txt"), None);
+    }
+
+    #[cfg(all(desktop, unix))]
+    #[test]
+    fn manifest_write_refuses_symlink_destination() {
+        let dir = std::env::temp_dir().join(format!(
+            "getrix-nm-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "original").unwrap();
+        let link = dir.join("manifest.json");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        assert!(!write_manifest_file(&link, "pwned", false));
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "original");
+        let real = dir.join("real.json");
+        assert!(write_manifest_file(&real, "{}", false));
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "{}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

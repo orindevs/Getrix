@@ -15,7 +15,12 @@ pub fn sanitize_filename(input: &str) -> String {
     let base = input.rsplit(['/', '\\']).next().unwrap_or("");
     let mut s = String::new();
     for ch in base.chars() {
-        if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+        // Bidi controls spoof the displayed extension
+        // (`video\u{202e}exe.mp4`); strip them like controls.
+        if ch.is_control()
+            || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' | '\u{feff}')
+            || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*')
+        {
             continue;
         }
         s.push(ch);
@@ -608,6 +613,7 @@ mod tests {
         assert_eq!(sanitize_filename("lpt\u{00b9}"), "_lpt\u{00b9}");
         assert_eq!(sanitize_filename(".bashrc"), ".bashrc");
         assert_eq!(sanitize_filename(".."), "download.bin");
+        assert_eq!(sanitize_filename("video\u{202e}exe.mp4"), "videoexe.mp4");
         assert_eq!(sanitize_filename("../../etc/passwd"), "passwd");
     }
 

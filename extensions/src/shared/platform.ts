@@ -110,7 +110,7 @@ export function downloadsCancel(id: number): Promise<void> {
   );
 }
 
-export function downloadsSearch(id: number): Promise<Array<{ id: number; state?: string; filename?: string; finalUrl?: string; url?: string }>> {
+export function downloadsSearch(id: number): Promise<Array<{ id: number; state?: string; filename?: string; finalUrl?: string; url?: string; danger?: string; paused?: boolean; error?: string }>> {
   return call((cb) =>
     cb ? api.downloads.search({ id }, cb) : api.downloads.search({ id }),
   );

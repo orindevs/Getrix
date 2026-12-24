@@ -14,7 +14,7 @@ use crate::model::MediaInfo;
 use crate::model::{parse_progress_line, strip_ansi, strip_multiline_prefix, Progress};
 use crate::probe::{
     run_probe, validate_cookies, validate_media_url, validate_proxy, CookiesMode, JsRuntime,
-    ProbeOptions,
+    ProbeOptions, ScopedCookies,
 };
 use crate::proc::{scrubbed_command, signal_tree};
 use serde::Serialize;
@@ -409,6 +409,14 @@ impl JobSpec {
         if resume {
             args.push("--continue".into());
         }
+        #[cfg(feature = "play-safe")]
+        {
+            // High-2: downloads re-extract too; bind them to the
+            // same extractor allowlist as probes so a link post /
+            // shortener cannot reach YouTube/Twitch extractors.
+            args.push("--use-extractors".into());
+            args.push(crate::probe::PLAY_SAFE_EXTRACTOR_PATTERN.into());
+        }
         args.extend(self.cookies.args());
         if let Some(proxy) = &self.proxy {
             args.push("--proxy".into());
@@ -726,6 +734,9 @@ pub struct DelegateJob {
     overall_peak: f64,
     seen_destinations: Vec<String>,
     current_is_audio: bool,
+    /// Domain-scoped cookie file guard for the running job
+    /// (extension Header cookies); dropped when the writer exits.
+    scoped_cookies: Option<ScopedCookies>,
     /// Removed by the user while a detached Android writer is
     /// still running: hidden from snapshots, retained until the
     /// writer exits so its partial output can be cleaned up
@@ -758,6 +769,7 @@ impl DelegateJob {
             overall_peak: 0.0,
             seen_destinations: Vec::new(),
             current_is_audio: false,
+            scoped_cookies: None,
             removed: false,
         }
     }
@@ -811,7 +823,14 @@ impl DelegateJob {
             ));
         }
         self.spec.validate()?;
-        let args = self.spec.args(resume);
+        // Extension header cookies become a domain-scoped cookies
+        // file for this job's page host (Medium-9); the guard lives
+        // on the job until the writer exits.
+        let scoped = self.spec.cookies.scoped_for(&self.spec.url)?;
+        let mut spec = self.spec.clone();
+        spec.cookies = scoped.mode().clone();
+        let args = spec.args(resume);
+        self.scoped_cookies = Some(scoped);
         #[cfg(target_os = "android")]
         {
             let _ = binary;
@@ -864,9 +883,8 @@ impl DelegateJob {
                                         buf.extend_from_slice(&chunk);
                                         // Split on \n and bare \r: progress
                                         // printers may use either.
-                                        while let Some(i) = buf
-                                            .iter()
-                                            .position(|b| *b == b'\n' || *b == b'\r')
+                                        while let Some(i) =
+                                            buf.iter().position(|b| *b == b'\n' || *b == b'\r')
                                         {
                                             let line: Vec<u8> = buf.drain(..=i).collect();
                                             let text = String::from_utf8_lossy(&line);
@@ -989,6 +1007,7 @@ impl DelegateJob {
             Err(mpsc::TryRecvError::Empty) => return,
         };
         self.detached_done = None;
+        self.scoped_cookies = None;
         self.drain();
         self.stop_tail();
         match self.stage {
@@ -1051,6 +1070,7 @@ impl DelegateJob {
             match rx.try_recv() {
                 Ok(code) => {
                     self.android_done = None;
+                    self.scoped_cookies = None;
                     self.drain();
                     self.stop_tail();
                     if code == 0 {
@@ -1064,6 +1084,7 @@ impl DelegateJob {
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.android_done = None;
+                    self.scoped_cookies = None;
                     self.stop_tail();
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -1088,6 +1109,7 @@ impl DelegateJob {
     }
 
     fn finish(&mut self, status: std::process::ExitStatus) {
+        self.scoped_cookies = None;
         self.drain();
         self.join_readers();
         // Final lines can arrive between the first drain and the
@@ -1141,7 +1163,11 @@ impl DelegateJob {
             Stage::Queued | Stage::Extracting => self.overall_peak,
             _ => self.stream_peak * 95.0,
         };
-        let capped = if self.stage == Stage::Done { 100.0 } else { overall.min(99.0) };
+        let capped = if self.stage == Stage::Done {
+            100.0
+        } else {
+            overall.min(99.0)
+        };
         self.overall_peak = self.overall_peak.max(capped);
     }
 
@@ -1201,7 +1227,9 @@ impl DelegateJob {
             if !stage_locked
                 && matches!(
                     self.stage,
-                    Stage::Queued | Stage::Extracting | Stage::DownloadingVideo
+                    Stage::Queued
+                        | Stage::Extracting
+                        | Stage::DownloadingVideo
                         | Stage::DownloadingAudio
                 )
             {
@@ -1221,8 +1249,10 @@ impl DelegateJob {
                 self.stage = Stage::Merging;
             }
             self.refresh_overall();
-        } else if line.contains("[ExtractAudio]") || line.contains("Post-processing")
-            || line.contains("[VideoConvertor]") || line.contains("[EmbedThumbnail]")
+        } else if line.contains("[ExtractAudio]")
+            || line.contains("Post-processing")
+            || line.contains("[VideoConvertor]")
+            || line.contains("[EmbedThumbnail]")
         {
             if !stage_locked {
                 self.stage = Stage::PostProcessing;
@@ -1237,7 +1267,9 @@ impl DelegateJob {
             // the video totals when audio started).
             if !self.seen_destinations.contains(&dest) {
                 if !self.seen_destinations.is_empty() {
-                    let banked = self.progress.total_bytes
+                    let banked = self
+                        .progress
+                        .total_bytes
                         .or(self.progress.total_bytes_estimate)
                         .unwrap_or_else(|| self.progress.downloaded_bytes.unwrap_or(0));
                     self.completed_bytes = self.completed_bytes.saturating_add(banked);
@@ -1329,6 +1361,7 @@ impl DelegateJob {
         }
         self.join_readers();
         self.drain();
+        self.scoped_cookies = None;
         if self.stage != Stage::Done {
             self.stage = Stage::Paused;
         }
@@ -1384,6 +1417,7 @@ impl DelegateJob {
         self.join_readers();
         self.drain();
         self.stop_tail();
+        self.scoped_cookies = None;
         self.stage = Stage::Cancelled;
     }
 
@@ -1403,8 +1437,7 @@ impl DelegateJob {
         // video alone). Overall percent is the weighted peak.
         let current_dl = progress.downloaded_bytes.unwrap_or(0);
         if self.completed_bytes > 0 || progress.downloaded_bytes.is_some() {
-            progress.downloaded_bytes =
-                Some(self.completed_bytes.saturating_add(current_dl));
+            progress.downloaded_bytes = Some(self.completed_bytes.saturating_add(current_dl));
         }
         let awaiting_second = self.expects_two_streams()
             && self.seen_destinations.len() < 2
@@ -1460,12 +1493,16 @@ impl DelegateJob {
             private: self.spec.private,
             speed_limit_bps: self.spec.speed_limit_bps,
             title: self.spec.title.clone().or_else(|| {
-                self.final_path.as_ref()
+                self.final_path
+                    .as_ref()
                     .and_then(|p| p.file_stem())
                     .map(|s| s.to_string_lossy().into_owned())
             }),
             thumbnail: self.spec.thumbnail.clone(),
-            site_name: self.spec.site_name.clone()
+            site_name: self
+                .spec
+                .site_name
+                .clone()
                 .or_else(|| Some(crate::model::site_name_for_url(&self.spec.url))),
         }
     }
@@ -1520,7 +1557,8 @@ fn spawn_reader<R: Read + Send + 'static>(
 /// Fraction of the current stream from bytes (exact or estimate)
 /// or fragments, whichever yt-dlp reported.
 fn stream_fraction(p: &Progress) -> Option<f64> {
-    if let (Some(dl), Some(total)) = (p.downloaded_bytes, p.total_bytes.or(p.total_bytes_estimate)) {
+    if let (Some(dl), Some(total)) = (p.downloaded_bytes, p.total_bytes.or(p.total_bytes_estimate))
+    {
         if total > 0 {
             return Some((dl as f64 / total as f64).clamp(0.0, 1.0));
         }
@@ -1885,7 +1923,12 @@ impl MediaManager {
                     let job = lock_arc(&job);
                     // Only the Android per-job folder (.jobs/<id>)
                     // is ours to delete; never a user save folder.
-                    if job.spec.output_dir.components().any(|c| c.as_os_str() == ".jobs") {
+                    if job
+                        .spec
+                        .output_dir
+                        .components()
+                        .any(|c| c.as_os_str() == ".jobs")
+                    {
                         let _ = std::fs::remove_dir_all(&job.spec.output_dir);
                     }
                 }
@@ -2147,16 +2190,25 @@ mod tests {
         // 1.0.4: video 0-85%, audio 85-95%, merge 97% — never the
         // old "~50% then complete" per-stream jump.
         let mut job = DelegateJob::new("media-t".into(), spec());
-        job.note_line(true, "[download] Destination: /tmp/out/Title - TikTok.f137.mp4");
+        job.note_line(
+            true,
+            "[download] Destination: /tmp/out/Title - TikTok.f137.mp4",
+        );
         job.note_line(true, r#"download:{"downloaded_bytes":500,"total_bytes":1000,"total_bytes_estimate":null,"speed":100.0,"eta_seconds":5,"fragment_index":null,"fragment_count":null,"status":"downloading"}"#);
         let snap = job.snapshot();
         assert_eq!(snap.progress.overall_percent, Some(42.5));
         assert_eq!(snap.progress.phase.as_deref(), Some("Downloading video"));
-        assert_eq!(snap.progress.total_bytes, None, "total hidden until audio known");
+        assert_eq!(
+            snap.progress.total_bytes, None,
+            "total hidden until audio known"
+        );
         job.note_line(true, r#"download:{"downloaded_bytes":1000,"total_bytes":1000,"total_bytes_estimate":null,"speed":100.0,"eta_seconds":0,"fragment_index":null,"fragment_count":null,"status":"finished"}"#);
         assert_eq!(job.snapshot().progress.overall_percent, Some(85.0));
         // Audio stream starts: raw bytes reset, overall must not.
-        job.note_line(true, "[download] Destination: /tmp/out/Title - TikTok.f140.m4a");
+        job.note_line(
+            true,
+            "[download] Destination: /tmp/out/Title - TikTok.f140.m4a",
+        );
         job.note_line(true, r#"download:{"downloaded_bytes":50,"total_bytes":100,"total_bytes_estimate":null,"speed":50.0,"eta_seconds":1,"fragment_index":null,"fragment_count":null,"status":"downloading"}"#);
         let snap = job.snapshot();
         assert_eq!(snap.progress.overall_percent, Some(90.0));
@@ -2166,7 +2218,10 @@ mod tests {
         // Estimate grows: percent must not go backwards.
         job.note_line(true, r#"download:{"downloaded_bytes":50,"total_bytes":null,"total_bytes_estimate":10000,"speed":50.0,"eta_seconds":9,"fragment_index":null,"fragment_count":null,"status":"downloading"}"#);
         assert_eq!(job.snapshot().progress.overall_percent, Some(90.0));
-        job.note_line(true, "[Merger] Merging formats into \"/tmp/out/Title - TikTok.mp4\"");
+        job.note_line(
+            true,
+            "[Merger] Merging formats into \"/tmp/out/Title - TikTok.mp4\"",
+        );
         let snap = job.snapshot();
         assert_eq!(snap.progress.overall_percent, Some(97.0));
         assert_eq!(snap.progress.phase.as_deref(), Some("Merging"));
@@ -2175,9 +2230,15 @@ mod tests {
     #[test]
     fn site_names_for_filenames() {
         use crate::model::site_name_for_url;
-        assert_eq!(site_name_for_url("https://www.tiktok.com/@a/video/1"), "TikTok");
+        assert_eq!(
+            site_name_for_url("https://www.tiktok.com/@a/video/1"),
+            "TikTok"
+        );
         assert_eq!(site_name_for_url("https://vm.tiktok.com/x"), "TikTok");
-        assert_eq!(site_name_for_url("https://www.instagram.com/reel/x"), "Instagram");
+        assert_eq!(
+            site_name_for_url("https://www.instagram.com/reel/x"),
+            "Instagram"
+        );
         assert_eq!(site_name_for_url("https://example.com/v"), "Example");
     }
 

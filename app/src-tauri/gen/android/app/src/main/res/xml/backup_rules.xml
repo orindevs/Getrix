@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Auto Backup (API < 31 path). allowBackup is false in the
+     manifest; these rules are belt-and-braces if it is ever
+     re-enabled: login cookies, WebView state and app prefs/state
+     must never leave the device via backup (audit Medium 15). -->
+<full-backup-content>
+    <exclude domain="file" path="login-cookies/" />
+    <exclude domain="file" path="app_webview/" />
+    <exclude domain="root" path="app_webview/" />
+    <exclude domain="sharedpref" path="getrix_quick.xml" />
+    <exclude domain="sharedpref" path="getrix_storage.xml" />
+    <exclude domain="sharedpref" path="getrix_notify.xml" />
+    <exclude domain="sharedpref" path="getrix_app_update.xml" />
+</full-backup-content>

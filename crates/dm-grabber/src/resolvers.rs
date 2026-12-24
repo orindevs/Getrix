@@ -102,6 +102,115 @@ fn host_is(url: &Url, domain: &str) -> bool {
     h == domain || h.ends_with(&format!(".{domain}"))
 }
 
+/// Resolver IDs are interpolated into API/download URLs; only the
+/// charset real hosts use is accepted, so an ID can never inject
+/// path segments, query parameters or a different endpoint.
+pub fn valid_resolver_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn host_is_non_public(host: &str) -> bool {
+    let host = host.trim_matches(['[', ']']).trim_end_matches('.');
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(a) => {
+                let [x, y, _, _] = a.octets();
+                x == 0
+                    || x == 10
+                    || x == 127
+                    || x >= 224
+                    || (x == 100 && (64..=127).contains(&y))
+                    || (x == 169 && y == 254)
+                    || (x == 172 && (16..=31).contains(&y))
+                    || (x == 192 && y == 168)
+            }
+            std::net::IpAddr::V6(a) => {
+                let seg = a.segments();
+                (seg[0] & 0xe000) != 0x2000
+            }
+        };
+    }
+    let lower = host.to_ascii_lowercase();
+    !lower.contains('.')
+        || lower == "localhost"
+        || [".localhost", ".local", ".internal", ".lan", ".home.arpa"]
+            .iter()
+            .any(|suffix| lower.ends_with(suffix))
+}
+
+/// Validate a resolver-produced direct URL (Medium-11): known hosts
+/// must stay on their own https hosts (a compromised/spoofed host
+/// answer cannot aim the engine — or an attached token header — at
+/// an arbitrary or private URL). Generic page links may be http
+/// but never private/intranet or credentialed.
+pub fn validate_resolved_url(url: &str, host_label: &str) -> Result<(), ResolveError> {
+    let parsed = Url::parse(url).map_err(|_| {
+        ResolveError::Unrecognized("The file host returned an invalid download link.".into())
+    })?;
+    let host = host_of(&parsed);
+    let reject = || {
+        ResolveError::Unrecognized(
+            "The file host returned a download link on an unexpected site, so Getrix refused it."
+                .into(),
+        )
+    };
+    if host.is_empty()
+        || host_is_non_public(&host)
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(reject());
+    }
+    let on = |domain: &str| host == domain || host.ends_with(&format!(".{domain}"));
+    let ok = match host_label {
+        "MediaFire" => parsed.scheme() == "https" && on("mediafire.com"),
+        "Dropbox" => {
+            parsed.scheme() == "https" && (on("dropbox.com") || on("dropboxusercontent.com"))
+        }
+        "Google Drive" => {
+            parsed.scheme() == "https"
+                && (host == "drive.google.com"
+                    || host == "drive.usercontent.google.com"
+                    || host == "docs.google.com"
+                    || on("googleusercontent.com"))
+        }
+        "GoFile" => parsed.scheme() == "https" && on("gofile.io"),
+        "Pixeldrain" => parsed.scheme() == "https" && on("pixeldrain.com"),
+        "Catbox" => {
+            parsed.scheme() == "https"
+                && matches!(host.as_str(), "files.catbox.moe" | "litterbox.catbox.moe")
+        }
+        "WeTransfer" => parsed.scheme() == "https" && on("wetransfer.com"),
+        "1fichier" => parsed.scheme() == "https" && on("1fichier.com"),
+        "Uptobox" => parsed.scheme() == "https" && (on("uptobox.com") || on("uptob-stream.com")),
+        // Generic page links and anything else: http(s) public only.
+        _ => matches!(parsed.scheme(), "http" | "https"),
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(reject())
+    }
+}
+
+/// Validate one resolved file, including that credential headers
+/// (GoFile accountToken) only travel to that host's own URLs.
+pub fn validate_resolved_file(file: &ResolvedFile) -> Result<(), ResolveError> {
+    validate_resolved_url(&file.url, file.host)?;
+    if !file.headers.is_empty() && file.host != "GoFile" {
+        // Only GoFile needs an attached credential, and only to
+        // gofile.io hosts (checked above). Anything else is refused
+        // rather than replayed to an unexpected origin.
+        return Err(ResolveError::Unrecognized(
+            "Refusing to attach credentials to an unexpected download link.".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Which file host a pasted link belongs to. Direct CDN URLs on a
 /// host also match; their resolvers pass them through unchanged.
 pub fn detect(url: &Url) -> Option<Host> {
@@ -144,10 +253,43 @@ pub fn sanitize_name(raw: &str) -> Option<String> {
         .trim()
         .chars()
         .filter(|c| {
-            !c.is_control() && !matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{feff}'
+                )
+                && !matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')
         })
         .collect();
-    let name = name.trim().trim_matches('.').trim().to_owned();
+    let name = name
+        .trim()
+        .trim_matches('.')
+        .trim()
+        .trim_end_matches([' ', '.'])
+        .to_owned();
+    // Windows reserved device names must not survive as-is.
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    let device = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"));
+    let name = if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$")
+        || matches!(
+            device,
+            Some("0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
+        ) {
+        format!("_{name}")
+    } else {
+        name
+    };
     if name.is_empty() {
         return None;
     }
@@ -379,6 +521,7 @@ pub fn dropbox_direct(url: &Url) -> Result<ResolvedFile, ResolveError> {
     }
     let is_folder = path.starts_with("/scl/fo/") || path.starts_with("/sh/");
     let mut direct = url.clone();
+    let _ = direct.set_scheme("https");
     let _ = direct.set_host(Some("www.dropbox.com"));
     let kept: Vec<(String, String)> = url
         .query_pairs()
@@ -407,12 +550,12 @@ pub fn dropbox_direct(url: &Url) -> Result<ResolvedFile, ResolveError> {
 pub fn drive_file_id(url: &Url) -> Option<String> {
     let segments: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
     for pair in segments.windows(2) {
-        if pair[0] == "d" && pair[1].len() >= 10 {
+        if pair[0] == "d" && pair[1].len() >= 10 && valid_resolver_id(pair[1]) {
             return Some(pair[1].to_owned());
         }
     }
     url.query_pairs()
-        .find(|(k, v)| k == "id" && v.len() >= 10)
+        .find(|(k, v)| k == "id" && v.len() >= 10 && valid_resolver_id(v))
         .map(|(_, v)| v.into_owned())
 }
 
@@ -483,6 +626,7 @@ pub fn drive_confirm_form(html: &str, page: &Url) -> Option<String> {
             q.append_pair(k, v);
         }
     }
+    validate_resolved_url(target.as_str(), "Google Drive").ok()?;
     Some(target.to_string())
 }
 
@@ -491,7 +635,10 @@ pub fn drive_confirm_form(html: &str, page: &Url) -> Option<String> {
 pub fn mediafire_folder_key(url: &Url) -> Option<String> {
     let segments: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
     if segments.first().is_some_and(|s| *s == "folder") {
-        return segments.get(1).map(|s| s.to_string());
+        return segments
+            .get(1)
+            .filter(|s| valid_resolver_id(s))
+            .map(|s| s.to_string());
     }
     None
 }
@@ -526,6 +673,9 @@ pub fn parse_mediafire_folder(
             let Some(page) = item["links"]["normal_download"].as_str() else {
                 continue;
             };
+            if validate_resolved_url(page, "MediaFire").is_err() {
+                continue;
+            }
             let mut f = ResolvedFile::new(page.to_owned(), "MediaFire");
             f.name = item["filename"].as_str().and_then(sanitize_name);
             f.size = item["size"]
@@ -539,7 +689,12 @@ pub fn parse_mediafire_folder(
         .as_array()
         .map(|list| {
             list.iter()
-                .filter_map(|f| f["folderkey"].as_str().map(str::to_owned))
+                .filter_map(|f| {
+                    f["folderkey"]
+                        .as_str()
+                        .filter(|k| valid_resolver_id(k))
+                        .map(str::to_owned)
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -589,6 +744,7 @@ pub fn parse_mediafire_page(html: &str, page: &Url) -> Result<ResolvedFile, Reso
                 .into(),
         )
     })?;
+    validate_resolved_url(&direct, "MediaFire")?;
     let mut f = ResolvedFile::new(direct, "MediaFire");
     f.name = element_text_with(html, "class=\"filename\"")
         .and_then(|n| sanitize_name(&n))
@@ -615,7 +771,10 @@ pub fn parse_mediafire_page(html: &str, page: &Url) -> Result<ResolvedFile, Reso
 pub fn gofile_content_id(url: &Url) -> Option<String> {
     let segments: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
     if segments.first().is_some_and(|s| *s == "d") {
-        return segments.get(1).map(|s| s.to_string());
+        return segments
+            .get(1)
+            .filter(|s| valid_resolver_id(s))
+            .map(|s| s.to_string());
     }
     None
 }
@@ -691,7 +850,10 @@ pub fn parse_gofile_contents(
             }
             None => match node["type"].as_str() {
                 Some("file") => {
-                    if let Some(link) = node["link"].as_str() {
+                    if let Some(link) = node["link"]
+                        .as_str()
+                        .filter(|link| validate_resolved_url(link, "GoFile").is_ok())
+                    {
                         let mut f = ResolvedFile::new(link.to_owned(), "GoFile");
                         f.name = node["name"].as_str().and_then(sanitize_name);
                         f.size = node["size"].as_u64();
@@ -701,7 +863,7 @@ pub fn parse_gofile_contents(
                     }
                 }
                 Some("folder") => {
-                    if let Some(id) = node["id"].as_str() {
+                    if let Some(id) = node["id"].as_str().filter(|id| valid_resolver_id(id)) {
                         folders.push(id.to_owned());
                     }
                 }
@@ -724,8 +886,10 @@ pub enum PixeldrainRef {
 pub fn pixeldrain_ref(url: &Url) -> Option<PixeldrainRef> {
     let segments: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
     match segments.as_slice() {
-        ["u", id, ..] | ["api", "file", id, ..] => Some(PixeldrainRef::File((*id).into())),
-        ["l", id, ..] => Some(PixeldrainRef::List((*id).into())),
+        ["u", id, ..] | ["api", "file", id, ..] if valid_resolver_id(id) => {
+            Some(PixeldrainRef::File((*id).into()))
+        }
+        ["l", id, ..] if valid_resolver_id(id) => Some(PixeldrainRef::List((*id).into())),
         _ => None,
     }
 }
@@ -758,7 +922,7 @@ pub fn parse_pixeldrain_list(json: &Value) -> Result<Vec<ResolvedFile>, ResolveE
     Ok(list
         .iter()
         .filter_map(|item| {
-            let id = item["id"].as_str()?;
+            let id = item["id"].as_str().filter(|id| valid_resolver_id(id))?;
             let mut f = ResolvedFile::new(pixeldrain_direct(id), "Pixeldrain");
             f.name = item["name"].as_str().and_then(sanitize_name);
             f.size = item["size"].as_u64();
@@ -773,7 +937,9 @@ pub fn parse_pixeldrain_list(json: &Value) -> Result<Vec<ResolvedFile>, ResolveE
 /// pages (catbox.moe/c/<id>) list files as direct links.
 pub fn catbox_direct(url: &Url) -> Option<ResolvedFile> {
     let h = host_of(url);
-    if h == "files.catbox.moe" || h == "litterbox.catbox.moe" {
+    if (h == "files.catbox.moe" || h == "litterbox.catbox.moe")
+        && validate_resolved_url(url.as_str(), "Catbox").is_ok()
+    {
         let mut f = ResolvedFile::new(url.to_string(), "Catbox");
         f.name = last_segment_name(url);
         return Some(f);
@@ -825,6 +991,9 @@ pub fn wetransfer_ref(url: &Url) -> Option<WeTransferRef> {
         ["downloads", rest @ ..] | ["previews", rest @ ..] => rest,
         _ => return None,
     };
+    if !rest.iter().all(|part| valid_resolver_id(part)) {
+        return None;
+    }
     match rest {
         [id, hash] => Some(WeTransferRef {
             transfer_id: (*id).into(),
@@ -865,6 +1034,7 @@ pub fn parse_wetransfer_download(json: &Value) -> Result<ResolvedFile, ResolveEr
             },
         );
     };
+    validate_resolved_url(link, "WeTransfer")?;
     let mut f = ResolvedFile::new(link.to_owned(), "WeTransfer");
     if let Ok(u) = Url::parse(link) {
         f.name = last_segment_name(&u).filter(|n| has_file_ext(n));
@@ -937,7 +1107,10 @@ pub fn parse_1fichier_page(html: &str, page: &Url) -> Result<ResolvedFile, Resol
         };
         let h = host_of(&target);
         // Direct links live on a storage subdomain, never on www.
-        if h.ends_with(".1fichier.com") && h != "www.1fichier.com" {
+        if h.ends_with(".1fichier.com")
+            && h != "www.1fichier.com"
+            && validate_resolved_url(target.as_str(), "1fichier").is_ok()
+        {
             let mut f = ResolvedFile::new(target.to_string(), "1fichier");
             f.name = last_segment_name(&target)
                 .filter(|n| has_file_ext(n))
@@ -974,7 +1147,10 @@ pub fn parse_uptobox_page(html: &str, page: &Url) -> Result<ResolvedFile, Resolv
         let tag_lower = tag.to_ascii_lowercase();
         let is_direct = (h.ends_with(".uptobox.com") && h != "www.uptobox.com")
             || target.path().starts_with("/dl/");
-        if is_direct && (tag_lower.contains("download") || has_file_ext(target.path())) {
+        if is_direct
+            && (tag_lower.contains("download") || has_file_ext(target.path()))
+            && validate_resolved_url(target.as_str(), "Uptobox").is_ok()
+        {
             let mut f = ResolvedFile::new(target.to_string(), "Uptobox");
             f.name = last_segment_name(&target)
                 .filter(|n| has_file_ext(n))
@@ -1026,7 +1202,12 @@ pub fn generic_file_links(html: &str, page: &Url) -> Vec<ResolvedFile> {
         let Ok(mut target) = page.join(href_trim) else {
             continue;
         };
-        if !matches!(target.scheme(), "http" | "https") || target.host().is_none() {
+        if !matches!(target.scheme(), "http" | "https")
+            || target.host().is_none()
+            || host_is_non_public(&host_of(&target))
+            || !target.username().is_empty()
+            || target.password().is_some()
+        {
             continue;
         }
         target.set_fragment(None);
@@ -1065,6 +1246,60 @@ mod tests {
 
     fn u(s: &str) -> Url {
         Url::parse(s).unwrap()
+    }
+
+    #[test]
+    fn resolved_url_host_validation() {
+        assert!(validate_resolved_url(
+            "https://download1234.mediafire.com/abc/file.zip",
+            "MediaFire"
+        )
+        .is_ok());
+        for (url, host) in [
+            ("https://evil.example.com/file.zip", "MediaFire"),
+            ("http://download1234.mediafire.com/file.zip", "MediaFire"),
+            ("https://127.0.0.1/file.zip", "GoFile"),
+            ("https://store1.gofile.io/download/x", "GoFile"),
+            ("https://gofile.io.evil.example.com/x", "GoFile"),
+            ("https://download.wetransfer.com/x.zip", "WeTransfer"),
+            ("https://evil.example.com/x.zip", "WeTransfer"),
+        ] {
+            let result = validate_resolved_url(url, host);
+            if url.contains("store1.gofile") || url.contains("download.wetransfer") {
+                assert!(result.is_ok(), "{url}");
+            } else {
+                assert!(result.is_err(), "{url} as {host}");
+            }
+        }
+        // GoFile token never attaches off-host.
+        let mut f = ResolvedFile::new("https://evil.example.com/x".into(), "GoFile");
+        f.headers
+            .push(("Cookie".into(), "accountToken=secret".into()));
+        assert!(validate_resolved_file(&f).is_err());
+    }
+
+    #[test]
+    fn resolver_id_injection_rejected() {
+        assert!(valid_resolver_id("AbC_123-xyz"));
+        assert!(!valid_resolver_id("../../etc"));
+        assert!(!valid_resolver_id("abc&export=view"));
+        assert!(!valid_resolver_id("abc/def"));
+        assert!(drive_file_id(&u(
+            "https://drive.google.com/open?id=abc%26export%3Dview12345"
+        ))
+        .is_none());
+        assert!(pixeldrain_ref(&u("https://pixeldrain.com/u/..%2F..%2Fadmin")).is_none());
+        assert!(gofile_content_id(&u("https://gofile.io/d/abc%3Ftoken%3Dx")).is_none());
+    }
+
+    #[test]
+    fn sanitize_name_bidi_and_reserved() {
+        assert_eq!(
+            sanitize_name("video\u{202e}exe.mp4").as_deref(),
+            Some("videoexe.mp4")
+        );
+        assert_eq!(sanitize_name("CON.txt").as_deref(), Some("_CON.txt"));
+        assert_eq!(sanitize_name("aux").as_deref(), Some("_aux"));
     }
 
     #[test]

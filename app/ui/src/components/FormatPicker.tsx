@@ -3,6 +3,7 @@ import { useMemo, useState } from "react";
 import { formatBytes } from "../lib/format";
 import type { MediaFormat, MediaProbeInfo, QualityOption } from "../lib/types";
 import { Button } from "./Button";
+import { saveThumbnail } from "../lib/thumbCache";
 
 export interface PickerChoice {
   url: string;
@@ -94,7 +95,9 @@ export function FormatPicker({
   const [subLangs, setSubLangs] = useState<string[]>([]);
   const [mode, setMode] = useState<"delegate" | "accelerated">("delegate");
 
-  try { if (probe.thumbnail) { const m = JSON.parse(localStorage.getItem("getrix-thumbs") ?? "{}"); m[url] = probe.thumbnail; localStorage.setItem("getrix-thumbs", JSON.stringify(m)); } } catch { /* ignore */ }
+  // Persist only unsigned public thumbnails, keyed by hash —
+  // never the signed source URL (audit UI low).
+  saveThumbnail(url, probe.thumbnail, probe.title);
   const subtitleLangs = useMemo(
     () => Array.from(new Set([...Object.keys(probe.subtitles), ...Object.keys(probe.automatic_captions)])),
     [probe],

@@ -28,7 +28,8 @@ import {
 import { addDownload, NmRequestError } from "../shared/protocol";
 import { loadSettings } from "../shared/settings";
 import { basename, decideTakeover, hostOf } from "../shared/filters";
-import { buildHeaders } from "../shared/headers";
+import { buildHeaders, trimReferrer } from "../shared/headers";
+import { isSendablePageUrl } from "../shared/urlSafety";
 import type { DownloadItemLite } from "../shared/types";
 
 interface Bypass {
@@ -115,6 +116,50 @@ export function takeoverTarget(item: DownloadItemLite): {
 }
 
 const inFlight = new Set<number>();
+
+// Safe Browsing / dangerous-file verdict (finding 18): the browser
+// sets DownloadItem.danger asynchronously. Cancelling+erasing
+// before that verdict would silently bypass its warning, so a
+// takeover waits for the verdict (bounded) BEFORE handing off, and
+// a dangerous verdict leaves the download with the browser, whose
+// warning UI then applies. "uncommon" also warns in the browser.
+const DANGEROUS = new Set(["file", "url", "content", "uncommon", "host", "unwanted"]);
+const SAFE_DANGER = new Set(["safe", "accepted"]);
+export function dangerVerdict(danger: string | undefined): "dangerous" | "safe" | "unknown" {
+  if (danger && DANGEROUS.has(danger)) return "dangerous";
+  if (danger && SAFE_DANGER.has(danger)) return "safe";
+  return "unknown";
+}
+
+const DANGER_WAIT_MS = 2500;
+const DANGER_POLL_MS = 200;
+
+/** Bounded wait for the danger verdict; "unknown" after the delay
+ *  still proceeds (Firefox may never populate the field), but the
+ *  erase is then delayed by this same window. */
+export async function waitForDangerVerdict(
+  id: number,
+  initial: string | undefined,
+  deps: {
+    search?: typeof downloadsSearch;
+    sleep?: (ms: number) => Promise<void>;
+    waitMs?: number;
+  } = {},
+): Promise<"dangerous" | "safe" | "unknown"> {
+  const first = dangerVerdict(initial);
+  if (first !== "unknown") return first;
+  const search = deps.search ?? downloadsSearch;
+  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const deadline = Date.now() + (deps.waitMs ?? DANGER_WAIT_MS);
+  while (Date.now() < deadline) {
+    await sleep(Math.min(DANGER_POLL_MS, Math.max(0, deadline - Date.now())));
+    const row = await search(id).then((rows) => rows[0]).catch(() => undefined);
+    const v = dangerVerdict(row?.danger);
+    if (v !== "unknown") return v;
+    if (row?.state === "complete") return "safe"; // finished under browser checks
+  }
+  return "unknown";
+}
 
 // --- filename hold (see header) ---------------------------------------
 // Bounded so a stalled verdict (SW eviction, hung app) can never
@@ -211,6 +256,19 @@ export async function handleDownloadCreated(
       releaseFilename(item.id);
       return;
     }
+    // Redirect-to-private / credential-URL guard (finding 19): a
+    // public page must not bounce the app onto a LAN target. A
+    // download the user started on that same LAN site still works.
+    const initiator = item.referrer || item.url;
+    if (!isSendablePageUrl(target.url, initiator)) {
+      releaseFilename(item.id);
+      return;
+    }
+    if (dangerVerdict(item.danger) === "dangerous") {
+      // Leave it with the browser so its danger warning shows.
+      releaseFilename(item.id);
+      return;
+    }
 
     // Freeze the browser download while the app decides. If it
     // already completed (small/fast file), keep the browser copy —
@@ -228,30 +286,53 @@ export async function handleDownloadCreated(
       }
     }
 
+    // Wait (bounded) for Safe Browsing's verdict while paused;
+    // dangerous => hand back to the browser untouched.
+    if ((await waitForDangerVerdict(item.id, item.danger)) === "dangerous") {
+      releaseFilename(item.id);
+      if (paused) await downloadsResume(item.id).catch(() => undefined);
+      return;
+    }
+
     try {
       const headers = await buildHeaders(target.url, {
         referer: item.referrer || (target.url !== item.url ? item.url : undefined),
+        initiator,
         settings,
       });
       const row = await addDownload(
         {
           url: target.url,
           ...(target.filename ? { filename: target.filename } : {}),
-          referer: item.referrer || undefined,
+          referer: trimReferrer(item.referrer || undefined, target.url),
           headers: Object.keys(headers).length ? headers : undefined,
         },
         2800,
       );
       if (!row?.id) throw new Error("app did not return a download id");
+      // Final verdict re-check before cancel/erase: if danger
+      // landed after the app accepted, keep the browser copy
+      // (resumed so its warning can surface) instead of erasing
+      // the evidence. The app copy is already queued; the user
+      // can remove either.
+      const late = await downloadsSearch(item.id)
+        .then((rows) => rows[0])
+        .catch(() => undefined);
+      if (dangerVerdict(late?.danger) === "dangerous" && late?.state !== "complete") {
+        releaseFilename(item.id);
+        await downloadsResume(item.id).catch(() => undefined);
+        notify(
+          "Browser flagged this download",
+          `Your browser marked ${displayName} as potentially dangerous. Getrix also queued it — review both before opening.`,
+        );
+        return;
+      }
       try {
         await downloadsCancel(item.id);
       } catch {
         // Completed while the app accepted: remove the browser file
         // so exactly one copy remains (best effort, C-09).
-        const state = await downloadsSearch(item.id)
-          .then((rows) => rows[0]?.state)
-          .catch(() => undefined);
-        if (state === "complete") {
+        if (late?.state === "complete") {
           await downloadsRemoveFile(item.id).catch(() => undefined);
         }
       }

@@ -139,8 +139,7 @@ fn sidecars(file: &Path) -> Vec<PublishTarget> {
                 .is_some_and(|rest| rest.starts_with('.'))
         })
         .filter(|p| {
-            std::fs::symlink_metadata(p)
-                .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+            std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
         })
         .map(|source| PublishTarget {
             source,
@@ -177,10 +176,8 @@ mod tests {
     use super::*;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "getrix-publish-plan-{tag}-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("getrix-publish-plan-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir

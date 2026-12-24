@@ -8,6 +8,7 @@ let messageListener: ((m: Msg) => void) | null = null;
 const sent: Msg[] = [];
 const calls: string[] = [];
 let nmFail = false;
+let searchDanger: string | undefined = "safe";
 const stored: Record<string, unknown> = {};
 
 (globalThis as any).browser = {
@@ -49,7 +50,7 @@ const stored: Record<string, unknown> = {};
     resume: (id: number, cb: () => void) => { calls.push(`resume:${id}`); cb(); },
     cancel: (id: number, cb: () => void) => { calls.push(`cancel:${id}`); cb(); },
     erase: (_q: unknown, cb: () => void) => { calls.push("erase"); cb(); },
-    search: (_q: unknown, cb: (r: unknown) => void) => cb([{ id: 1, state: "in_progress" }]),
+    search: (_q: unknown, cb: (r: unknown) => void) => cb([{ id: 1, state: "in_progress", danger: searchDanger }]),
     removeFile: (_id: number, cb: () => void) => cb(),
   },
   permissions: { contains: (_p: unknown, cb: (v: boolean) => void) => cb(false) },
@@ -57,7 +58,7 @@ const stored: Record<string, unknown> = {};
   notifications: { create: () => undefined },
 };
 
-const { handleDeterminingFilename, handleDownloadCreated, takeoverTarget } =
+const { dangerVerdict, handleDeterminingFilename, handleDownloadCreated, takeoverTarget, waitForDangerVerdict } =
   await import("../src/background/takeover");
 
 test("takeoverTarget: finalUrl wins, unknown filename omitted", () => {
@@ -135,4 +136,48 @@ test("filename hold: app failure releases suggest and resumes", async () => {
   }
   assert.equal(suggests, 1, "browser keeps the download: it must prompt/save normally");
   assert.deepEqual(calls, ["pause:23", "resume:23"]);
+});
+
+test("danger verdict: dangerous downloads stay with the browser (18)", async () => {
+  sent.length = 0; calls.length = 0;
+  let suggests = 0;
+  const item = { id: 31, url: "https://e.example.com/evil.exe", filename: "evil.exe", danger: "content" };
+  assert.equal(handleDeterminingFilename(item, () => suggests++), true);
+  await handleDownloadCreated(item);
+  assert.equal(sent.length, 0, "never handed to the app");
+  assert.deepEqual(calls, [], "never paused/cancelled/erased");
+  assert.equal(suggests, 1, "browser filename/danger flow proceeds");
+});
+
+test("danger verdict wait: polls until safe/dangerous, bounded unknown", async () => {
+  assert.equal(dangerVerdict("uncommon"), "dangerous");
+  assert.equal(dangerVerdict("safe"), "safe");
+  assert.equal(dangerVerdict(undefined), "unknown");
+  let n = 0;
+  const v = await waitForDangerVerdict(1, undefined, {
+    search: async () => [{ id: 1, danger: ++n < 2 ? undefined : "url" }],
+    sleep: async () => undefined,
+    waitMs: 1000,
+  });
+  assert.equal(v, "dangerous");
+  const unknown = await waitForDangerVerdict(1, undefined, {
+    search: async () => [{ id: 1, state: "in_progress" }],
+    sleep: async () => undefined,
+    waitMs: 1,
+  });
+  assert.equal(unknown, "unknown");
+});
+
+test("redirect to LAN from a public page is not taken over (19)", async () => {
+  sent.length = 0; calls.length = 0;
+  await handleDownloadCreated({
+    id: 32,
+    url: "https://e.example.com/get",
+    finalUrl: "http://192.168.1.1/admin.bin",
+    filename: "admin.bin",
+    referrer: "https://e.example.com/page",
+    danger: "safe",
+  });
+  assert.equal(sent.length, 0);
+  assert.deepEqual(calls, []);
 });

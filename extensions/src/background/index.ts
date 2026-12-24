@@ -40,156 +40,268 @@ import {
   onPush,
   NmRequestError,
 } from "../shared/protocol";
-import { ensureExtLanguage, normalizeExtLang } from "../shared/i18n";
+import { ensureExtLanguage, extDict, normalizeExtLang } from "../shared/i18n";
+import { isHttpUrl, isPrivateHost, isSendablePageUrl, MAX_URL_LEN } from "../shared/urlSafety";
 import { browserId } from "../shared/browserId";
 import type { DownloadItemLite, MediaItem } from "../shared/types";
 
 /** Memoised settings load; handlers await this, never defaults. */
 const settingsReady = loadSettings().catch(() => currentSettings());
 
-interface RuntimeMessage {
-  type: string;
+// --- runtime messages: sender + schema binding (audit low) --------
+// Content-script messages must come from a real tab/frame on an
+// http(s) page, and the page URL is taken from the sender, never
+// trusted from the payload. Extension-page messages (popup/picker)
+// must come from our own extension origin. Every field is
+// type/length checked before use; unknown types are dropped.
+
+interface Sender {
+  id?: string;
   url?: string;
-  pageUrl?: string;
-  preset?: string;
-  tabId?: number;
-  items?: MediaItem[];
-  live?: boolean;
+  frameId?: number;
+  tab?: { id?: number; url?: string };
+}
+
+function extensionBase(): string {
+  try {
+    return getURL("");
+  } catch {
+    return "";
+  }
+}
+
+function isExtensionPage(sender: Sender): boolean {
+  const base = extensionBase();
+  return !!base && typeof sender.url === "string" && sender.url.startsWith(base);
+}
+
+function isContentSender(sender: Sender): boolean {
+  if (isExtensionPage(sender)) return false;
+  if (!sender.tab || !Number.isInteger(sender.tab.id)) return false;
+  const frameUrl = sender.url ?? sender.tab.url ?? "";
+  return isHttpUrl(frameUrl);
+}
+
+function ownSender(sender: Sender): boolean {
+  // When the browser reports our id, it must match. (No
+  // externally_connectable is declared, so web pages cannot reach
+  // this listener at all; this is defence in depth.)
+  const id = (api as { runtime?: { id?: string } }).runtime?.id;
+  return !id || !sender.id || sender.id === id;
+}
+
+function str(v: unknown, max = MAX_URL_LEN): string | undefined {
+  return typeof v === "string" && v.length <= max ? v : undefined;
+}
+
+const PRESET_RE = /^(best|audio|more|\d{3,4}p)$/;
+
+// Probe rate limits (finding 16): automatic live probes are opt-in
+// (autoProbeEnabled), top-frame only, deduped/cached, and capped
+// globally; gesture probes/presets get a looser cap + in-flight
+// dedupe so synthetic/repeated clicks cannot spam the app.
+const liveProbeTimes: number[] = [];
+const liveProbeCache = new Map<string, { at: number; supported: boolean }>();
+const gestureTimes: number[] = [];
+const gestureInFlight = new Set<string>();
+
+function rateOk(times: number[], max: number, windowMs: number, minGapMs = 0): boolean {
+  const now = Date.now();
+  while (times.length && now - times[0]! > windowMs) times.shift();
+  if (times.length >= max) return false;
+  if (minGapMs && times.length && now - times[times.length - 1]! < minGapMs) return false;
+  times.push(now);
+  return true;
 }
 
 function onRuntimeMessage(
-  msg: RuntimeMessage,
-  sender: { tab?: { id?: number; url?: string }; frameId?: number },
+  rawMsg: unknown,
+  sender: Sender,
   sendResponse: (r: unknown) => void,
 ): boolean {
-  switch (msg.type) {
-    case "alt-bypass":
-      registerBypass(sender.tab?.id, msg.url ?? "");
+  if (!rawMsg || typeof rawMsg !== "object" || Array.isArray(rawMsg)) return false;
+  if (!ownSender(sender)) return false;
+  const msg = rawMsg as Record<string, unknown>;
+  const type = str(msg.type, 32);
+  if (!type) return false;
+  const content = isContentSender(sender);
+  const extPage = isExtensionPage(sender);
+  const tabUrl = sender.tab?.url;
+  const frameUrl = sender.url ?? tabUrl;
+  const topFrame = sender.frameId === undefined || sender.frameId === 0;
+
+  switch (type) {
+    case "get-locale": {
+      if (!content && !extPage) return false;
+      const lang = normalizeExtLang(str(msg.lang, 16));
+      void ensureExtLanguage(lang).then(() =>
+        sendResponse({ dict: extDict(lang) ?? null }),
+      );
+      return true;
+    }
+    case "alt-bypass": {
+      if (!content) return false;
+      const url = str(msg.url);
+      if (url && isSendablePageUrl(url, frameUrl)) {
+        registerBypass(sender.tab?.id, url);
+      }
       return false;
-    case "media-found":
+    }
+    case "media-found": {
+      if (!content || !Array.isArray(msg.items)) return false;
+      const items = msg.items.slice(0, 50);
       void settingsReady.then(() => {
-        for (const item of msg.items ?? []) {
+        for (const raw of items) {
+          if (!raw || typeof raw !== "object") continue;
+          const item = raw as Record<string, unknown>;
+          const url = str(item.url);
+          const kind = str(item.kind, 16);
+          if (!url || !kind) continue;
           registerMedia({
-            ...item,
-            tabId: sender.tab?.id ?? item.tabId ?? -1,
-            pageUrl: item.pageUrl || sender.tab?.url || "",
+            url,
+            kind: kind as MediaItem["kind"],
+            mime: str(item.mime, 128),
+            size: typeof item.size === "number" ? item.size : undefined,
+            title: str(item.title, 200),
+            tabId: sender.tab?.id ?? -1,
+            pageUrl: frameUrl ?? "",
           });
         }
       });
       return false;
+    }
     case "pill-preset":
-      if (msg.pageUrl) {
-        // "More formats" is not a download: deep-link the app's Media
-        // view so it probes the page and shows the format picker
-        // (docs/05 §11.1.3). Concrete presets still probe + start here.
-        if (msg.preset === "more") {
-          void tabsCreate({ url: mediaRouteUrl(msg.pageUrl) })
-            .then(() => sendResponse({ ok: true }))
-            .catch(() => sendResponse({ ok: false, code: "app_error" }));
-          return true;
-        }
-        // A07: media_probe is preset-only for extension callers —
-        // sending headers/cookie_header gets the whole request
-        // rejected as `forbidden` before yt-dlp ever runs.
-        void settingsReady.then((s) =>
+    case "pill-probe": {
+      // Gesture-initiated (pill click; content side checks
+      // isTrusted). Page URL is the sender tab's, top frame only.
+      if (!content || !topFrame || !tabUrl || !isHttpUrl(tabUrl)) return false;
+      const preset = type === "pill-preset" ? str(msg.preset, 16) : undefined;
+      if (type === "pill-preset" && (!preset || !PRESET_RE.test(preset))) return false;
+      const flightKey = `${type}:${preset ?? ""}:${tabUrl}`;
+      if (gestureInFlight.has(flightKey) || !rateOk(gestureTimes, 30, 60_000)) {
+        sendResponse({ ok: false, code: "rate_limited" });
+        return false;
+      }
+      gestureInFlight.add(flightKey);
+      const done = () => gestureInFlight.delete(flightKey);
+      if (preset === "more") {
+        void tabsCreate({ url: mediaRouteUrl(tabUrl) })
+          .then(() => sendResponse({ ok: true }))
+          .catch(() => sendResponse({ ok: false, code: "app_error" }))
+          .finally(done);
+        return true;
+      }
+      void settingsReady
+        .then((s) =>
           mediaProbe({
-            url: msg.pageUrl as string,
-            preset: msg.preset,
+            url: tabUrl,
+            ...(type === "pill-preset" ? { preset } : { open_picker: false }),
             ...(s.sendCookies && browserId()
               ? { browser_cookies: browserId() as string }
               : {}),
           }),
         )
-          .then((resp) =>
-            // C-11: start failure arrives inside an OK reply.
-            resp?.start_error
-              ? sendResponse({ ok: false, code: "start_error", message: resp.start_error })
-              : sendResponse({ ok: true }),
-          )
-          .catch((e: unknown) =>
-            sendResponse({
-              ok: false,
-              code: e instanceof NmRequestError ? e.code : "app_error",
-              message: e instanceof Error ? e.message : undefined,
-            }),
-          );
-        return true; // async response
-      }
-      return false;
-    case "open-media-route":
-      // Pill dead-end escape (A8): "Set up video tools" opens the app's
-      // Media view / Settings → Downloads (media tools live there).
-      void tabsCreate({ url: mediaRouteUrl(msg.url) })
-        .then(() => sendResponse({ ok: true }))
-        .catch(() => sendResponse({ ok: false, code: "app_error" }));
-      return true;
-    case "pill-probe":
-      // Format-menu probe for the pill / corner tab (docs/05 §11.5):
-      // metadata only — no download starts without a preset.
-      if (msg.pageUrl) {
-        void settingsReady.then((s) =>
-        mediaProbe({
-          url: msg.pageUrl as string,
-          open_picker: false,
-          ...(s.sendCookies && browserId()
-            ? { browser_cookies: browserId() as string }
-            : {}),
-        }),
-      )
-          .then((resp) =>
+        .then((resp) => {
+          if (type === "pill-probe") {
             sendResponse({
               ok: true,
               probe: (resp as { probe?: unknown } | undefined)?.probe ?? null,
-            }),
-          )
-          .catch((e: unknown) =>
-            sendResponse({
-              ok: false,
-              code: e instanceof NmRequestError ? e.code : "app_error",
-              message: e instanceof Error ? e.message : undefined,
-            }),
-          );
-        return true; // async response
+            });
+          } else if (resp?.start_error) {
+            // C-11: start failure arrives inside an OK reply.
+            sendResponse({ ok: false, code: "start_error", message: resp.start_error });
+          } else {
+            sendResponse({ ok: true });
+          }
+        })
+        .catch((e: unknown) =>
+          sendResponse({
+            ok: false,
+            code: e instanceof NmRequestError ? e.code : "app_error",
+            message: e instanceof Error ? e.message : undefined,
+          }),
+        )
+        .finally(done);
+      return true;
+    }
+    case "open-media-route": {
+      if (!content || !topFrame || !tabUrl || !isHttpUrl(tabUrl)) return false;
+      void tabsCreate({ url: mediaRouteUrl(tabUrl) })
+        .then(() => sendResponse({ ok: true }))
+        .catch(() => sendResponse({ ok: false, code: "app_error" }));
+      return true;
+    }
+    case "page-supported": {
+      // Automatic probe path (finding 16): opt-in setting, pill on,
+      // top frame, public page, sender-bound URL, cached + capped.
+      // Anything else answers from cache/allowlist-free "no" without
+      // contacting the app.
+      if (!content || !topFrame || !tabUrl || !isHttpUrl(tabUrl)) return false;
+      if (msg.live !== true) {
+        sendResponse({ supported: false });
+        return false;
       }
-      return false;
-    case "page-supported":
-      // Content script can't open native-messaging ports itself.
-      // Live probes get a longer timeout (yt-dlp ≤10 s, docs/06 §4).
-      if (msg.url) {
-        void (async () => {
-          const settings = await settingsReady;
-          // C-14: a live probe makes the app fetch the visited URL;
-          // only from the top frame and only when the pill is on.
-          const live =
-            msg.live === true &&
-            settings.pillEnabled &&
-            (sender.frameId === undefined || sender.frameId === 0);
-          if (msg.live === true && !live) return false;
-          return mediaSupported(msg.url!, {
-            live,
-            timeoutMs: live ? 15000 : 4000,
-          });
-        })().then((supported) => sendResponse({ supported }));
-        return true; // async response
+      void (async () => {
+        const settings = await settingsReady;
+        let host = "";
+        try {
+          host = new URL(tabUrl).hostname;
+        } catch {
+          /* handled by isHttpUrl above */
+        }
+        if (
+          !settings.autoProbeEnabled ||
+          !settings.pillEnabled ||
+          !host ||
+          isPrivateHost(host)
+        ) {
+          return false;
+        }
+        const cached = liveProbeCache.get(tabUrl);
+        if (cached && Date.now() - cached.at < 10 * 60_000) return cached.supported;
+        if (!rateOk(liveProbeTimes, 6, 60_000, 1500)) return false;
+        const supported = await mediaSupported(tabUrl, {
+          live: true,
+          timeoutMs: 15000,
+        }).catch(() => false);
+        if (liveProbeCache.size >= 200) {
+          const oldest = liveProbeCache.keys().next().value;
+          if (oldest !== undefined) liveProbeCache.delete(oldest);
+        }
+        liveProbeCache.set(tabUrl, { at: Date.now(), supported });
+        return supported;
+      })().then((supported) => sendResponse({ supported }));
+      return true;
+    }
+    case "pill-download": {
+      if (!content) return false;
+      const url = str(msg.url);
+      if (!url || !isSendablePageUrl(url, frameUrl)) {
+        sendResponse({ ok: false });
+        return false;
       }
-      return false;
-    case "pill-download":
-      if (msg.url) {
-        void manualSend(msg.url, { referer: msg.pageUrl }).then((ok) => {
-          sendResponse({ ok });
-        });
-        return true; // async response
-      }
-      return false;
+      void manualSend(url, { referer: frameUrl, pageDerived: true }).then((ok) => {
+        sendResponse({ ok });
+      });
+      return true;
+    }
     case "pill-playlist": {
-      // A6: playlist pill/tab item — open the picker scoped to video links.
+      if (!content || !topFrame) return false;
       const tid = sender.tab?.id;
       if (tid !== undefined) openPicker(tid, "links", { videos: true });
       return false;
     }
-    case "get-media":
-      sendResponse(mediaForTab(msg.tabId ?? sender.tab?.id ?? -1));
+    case "get-media": {
+      // Extension pages only (popup/picker); a content script must
+      // not read another tab's detected media.
+      if (!extPage) return false;
+      const tabId =
+        typeof msg.tabId === "number" && Number.isInteger(msg.tabId)
+          ? msg.tabId
+          : -1;
+      sendResponse(tabId >= 0 ? mediaForTab(tabId) : []);
       return false;
+    }
     default:
       return false;
   }

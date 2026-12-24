@@ -10,7 +10,8 @@ use crate::error::EngineError;
 use crate::model::{DownloadOptions, Progress, Sidecar};
 use crate::plan::{lease_size, validate_completed, Planner};
 use crate::probe::{
-    download_client_with_proxy, probe_client_with_proxy, probe_with_headers, ProbeResult,
+    download_client_with_proxy_guarded, probe_client_with_proxy_guarded, probe_with_headers,
+    send_following_redirects, url_needs_ssrf_guard, ProbeResult,
 };
 use crate::util::{self, PositionalWriter, TokenBucket};
 use crate::Segment;
@@ -352,6 +353,8 @@ struct Shared {
     speed: Mutex<(u64, Instant, f64)>,
     /// Extra request headers from DownloadOptions (Cookie, Referer, ...).
     headers: Vec<(String, String)>,
+    /// Destination directory (unknown-length disk bound checks).
+    dest_dir: PathBuf,
     /// Configured proxy, reused for signed-URL re-probes.
     proxy: Option<String>,
     /// Lowercased host for session concurrency caps.
@@ -377,6 +380,7 @@ struct Shared {
 }
 
 /// Applies extra headers, skipping Range/If-Range (engine-managed).
+#[allow(dead_code)]
 fn apply_extra_headers(
     mut req: reqwest::blocking::RequestBuilder,
     headers: &[(String, String)],
@@ -443,6 +447,12 @@ impl Shared {
             .fetch_add((seg.end - seg.start) as usize, Ordering::SeqCst);
         let mut g = self.completed.lock().unwrap_or_else(|e| e.into_inner());
         g.push(seg);
+        // Merge adjacent/overlapping ranges before persisting:
+        // serializing every 4 MiB lease on every completion is
+        // quadratic in file size (sidecar persistence finding).
+        if let Some(merged) = validate_completed(&g, self.total_known.unwrap_or(u64::MAX)) {
+            *g = merged;
+        }
         // Persist sidecar after bytes are written and synced, so the
         // journal never claims ranges that are not durable (C06). A
         // failure is fatal and visible, not silently ignored.
@@ -483,7 +493,10 @@ impl Shared {
             }
             *last = Some(Instant::now());
         }
-        let Ok(client) = probe_client_with_proxy(self.proxy.as_deref()) else {
+        let Ok(client) = probe_client_with_proxy_guarded(
+            self.proxy.as_deref(),
+            url_needs_ssrf_guard(&self.orig_url),
+        ) else {
             return false;
         };
         let Ok(probed) = probe_with_headers(&self.orig_url, &client, &self.headers) else {
@@ -706,8 +719,11 @@ fn run(
         let probe_headers = opts.headers.clone();
         let probe_proxy = opts.proxy.clone();
         let _ = std::thread::Builder::new().spawn(move || {
-            let result = probe_client_with_proxy(probe_proxy.as_deref())
-                .and_then(|client| probe_with_headers(&probe_url, &client, &probe_headers));
+            let result = probe_client_with_proxy_guarded(
+                probe_proxy.as_deref(),
+                url_needs_ssrf_guard(&probe_url),
+            )
+            .and_then(|client| probe_with_headers(&probe_url, &client, &probe_headers));
             let _ = tx.send(result);
         });
         loop {
@@ -840,14 +856,21 @@ fn run(
     };
     let mut completed: Vec<Segment> = Vec::new();
     if let Some(sc) = &existing_sidecar {
-        let validator_ok = match (&sc.etag, &probed.etag) {
+        // Resume requires a matching validator: with neither ETag
+        // nor Last-Modified on both sides, same-size different
+        // content would splice silently, so restart cleanly.
+        // A weak ETag is not a validator (RFC 9110 If-Range rules).
+        let strong = |e: &Option<String>| {
+            e.as_deref()
+                .filter(|v| !v.trim_start().starts_with("W/"))
+                .map(str::to_owned)
+        };
+        let validator_ok = match (strong(&sc.etag), strong(&probed.etag)) {
             (Some(old), Some(new)) => old == new,
-            (None, None) => match (&sc.last_modified, &probed.last_modified) {
+            _ => match (&sc.last_modified, &probed.last_modified) {
                 (Some(old), Some(new)) => old == new,
-                (None, None) => true,
                 _ => false,
             },
-            _ => false,
         };
         if sc.url == util::strip_url_userinfo(&url)
             && sc.total == probed.total
@@ -917,11 +940,12 @@ fn run(
         .min(session_host_cap(&host_key).unwrap_or(usize::MAX))
         .max(1);
     let shared = Arc::new(Shared {
-        client: download_client_with_proxy(
+        client: download_client_with_proxy_guarded(
             opts.stall_timeout
                 .saturating_mul(2)
                 .saturating_add(Duration::from_secs(5)),
             opts.proxy.as_deref(),
+            url_needs_ssrf_guard(&url),
         )?,
         url: Mutex::new(probed.final_url.clone()),
         final_url: probed.final_url.clone(),
@@ -943,6 +967,7 @@ fn run(
         last_url_refresh: Mutex::new(None),
         speed: Mutex::new((resumed_bytes, Instant::now(), 0.0)),
         headers: opts.headers.clone(),
+        dest_dir: opts.dest_dir.clone(),
         proxy: opts.proxy.clone(),
         host: host_key,
         target_concurrency,
@@ -1591,19 +1616,35 @@ fn spawn_reader(resp: reqwest::blocking::Response) -> mpsc::Receiver<Result<Vec<
 }
 
 /// Sends a request on a side thread so cancellation acts promptly even
-/// while response headers are outstanding (C12). The abandoned thread
-/// is bounded by the client's connect/read timeouts.
-fn send_with_cancel(
+/// while response headers are outstanding (C12), with a hard header
+/// deadline (Medium-5): a server that never finishes its response
+/// headers cannot stall the worker forever. The abandoned thread is
+/// bounded by the client's connect/TCP timeouts.
+fn send_with_cancel<F>(
     shared: &Shared,
-    req: reqwest::blocking::RequestBuilder,
-) -> Result<reqwest::blocking::Response, RangeOutcome> {
+    send: F,
+) -> Result<reqwest::blocking::Response, RangeOutcome>
+where
+    F: FnOnce() -> Result<reqwest::blocking::Response, EngineError> + Send + 'static,
+{
     let (tx, rx) = mpsc::channel();
     let _ = std::thread::Builder::new().spawn(move || {
-        let _ = tx.send(req.send());
+        let _ = tx.send(send());
     });
+    // Slow first-byte generation is legitimate; a minute-plus of
+    // header silence is not. Derived from the stall timer, floored
+    // and capped.
+    let deadline = Instant::now()
+        + shared
+            .stall_timeout
+            .saturating_mul(2)
+            .clamp(Duration::from_secs(30), Duration::from_secs(120));
     loop {
         if shared.is_cancelled() {
             return Err(RangeOutcome::Fatal(EngineError::Cancelled));
+        }
+        if Instant::now() >= deadline {
+            return Err(RangeOutcome::Retry);
         }
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(Ok(resp)) => return Ok(resp),
@@ -1612,6 +1653,20 @@ fn send_with_cancel(
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err(RangeOutcome::Retry),
         }
     }
+}
+
+/// Build the send closure for one download request: manual redirect
+/// following with downgrade/private-target refusal and custom
+/// headers confined to the original host.
+fn download_send(
+    shared: &Shared,
+    extra: Vec<(String, String)>,
+) -> impl FnOnce() -> Result<reqwest::blocking::Response, EngineError> + Send + 'static {
+    let client = shared.client.clone();
+    let url = shared.current_url();
+    let headers = shared.headers.clone();
+    let guard = url_needs_ssrf_guard(&shared.orig_url);
+    move || send_following_redirects(&client, reqwest::Method::GET, &url, &headers, &extra, guard)
 }
 
 /// RAII subtraction of in-flight bytes on every exit path (C15).
@@ -1635,15 +1690,16 @@ fn download_range_once(
 ) -> Result<(), RangeOutcome> {
     let attempt_start = Instant::now();
     shared.wait_retry_after();
-    let mut req = apply_extra_headers(shared.client.get(shared.current_url()), &shared.headers);
-    let range = format!("bytes={}-{}", seg.start, seg.end - 1);
-    req = req.header("Range", range);
+    let mut extra = vec![(
+        "Range".to_string(),
+        format!("bytes={}-{}", seg.start, seg.end - 1),
+    )];
     if let Some(etag) = strong_etag(&shared.etag) {
-        req = req.header("If-Range", etag.to_owned());
+        extra.push(("If-Range".to_string(), etag.to_owned()));
     } else if let Some(lm) = &shared.last_modified {
-        req = req.header("If-Range", lm.clone());
+        extra.push(("If-Range".to_string(), lm.clone()));
     }
-    let resp = send_with_cancel(shared, req)?;
+    let resp = send_with_cancel(shared, download_send(shared, extra))?;
     let status = resp.status();
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
         let ra = resp
@@ -1849,6 +1905,19 @@ fn download_single(
     let rng = util::rng_seed(0);
     let mut attempt: u32 = 0;
     let mut ranged_response = false;
+    // Unknown-length bound (Medium-6): never fill the disk. Cap the
+    // body at the free space observed now minus a reserve for the
+    // OS/other apps; when free space is unknowable, an absolute
+    // 64 GiB ceiling still bounds a runaway stream.
+    let unknown_cap: Option<u64> = if total_known.is_none() {
+        const RESERVE: u64 = 256 * 1024 * 1024;
+        Some(match util::free_space_bytes(&shared.dest_dir) {
+            Some(free) => offset.saturating_add(free.saturating_sub(RESERVE)),
+            None => 64 * 1024 * 1024 * 1024,
+        })
+    } else {
+        None
+    };
     // Outer retry loop; `offset` is the durable prefix length.
     'attempts: loop {
         if shared.is_cancelled() {
@@ -1861,16 +1930,16 @@ fn download_single(
             break 'attempts;
         }
         shared.wait_retry_after();
-        let mut req = apply_extra_headers(shared.client.get(shared.current_url()), &shared.headers);
+        let mut extra: Vec<(String, String)> = Vec::new();
         if offset > 0 {
-            req = req.header("Range", format!("bytes={offset}-"));
+            extra.push(("Range".to_string(), format!("bytes={offset}-")));
             if let Some(etag) = strong_etag(&shared.etag) {
-                req = req.header("If-Range", etag.to_owned());
+                extra.push(("If-Range".to_string(), etag.to_owned()));
             } else if let Some(lm) = &shared.last_modified {
-                req = req.header("If-Range", lm.clone());
+                extra.push(("If-Range".to_string(), lm.clone()));
             }
         }
-        let resp = match send_with_cancel(&shared, req) {
+        let resp = match send_with_cancel(&shared, download_send(&shared, extra)) {
             Ok(resp) => resp,
             Err(RangeOutcome::Fatal(e)) => {
                 persist_single_prefix(&shared, offset);
@@ -2015,6 +2084,15 @@ fn download_single(
                             ));
                         }
                         write = &chunk[..remaining.min(chunk.len() as u64) as usize];
+                    }
+                    if let Some(cap) = unknown_cap {
+                        if offset.saturating_add(write.len() as u64) > cap {
+                            persist_single_prefix(&shared, offset);
+                            return Err(EngineError::NoSpace {
+                                need: offset.saturating_add(write.len() as u64),
+                                have: cap,
+                            });
+                        }
                     }
                     let n = write.len() as u64;
                     if !shared.limiter.consume_until(n, || shared.is_cancelled()) {

@@ -3,6 +3,7 @@
 import {
   api,
   permissionsContains,
+  permissionsRemove,
   permissionsRequest,
 } from "../shared/platform";
 import { hello, openApp, NmRequestError } from "../shared/protocol";
@@ -103,6 +104,7 @@ function applyToControls(s: ExtensionSettings): void {
     s.pillMinDurationSec,
   );
   ($("mediaDetectEnabled") as HTMLInputElement).checked = s.mediaDetectEnabled;
+  ($("autoProbeEnabled") as HTMLInputElement).checked = s.autoProbeEnabled;
   ($("badgeMode") as HTMLSelectElement).value = s.badgeMode;
   ($("notifyOnTakeoverFailure") as HTMLInputElement).checked =
     s.notifyOnTakeoverFailure;
@@ -145,8 +147,13 @@ async function init(): Promise<void> {
   bindToggle("sendUserAgent", "sendUserAgent");
   bindToggle("pillEnabled", "pillEnabled");
   bindToggle("mediaDetectEnabled", "mediaDetectEnabled");
-  $("badgeMode").addEventListener("change", () => {
+  bindToggle("autoProbeEnabled", "autoProbeEnabled");
+  $("badgeMode").addEventListener("change", async () => {
     const v = ($("badgeMode") as HTMLSelectElement).value as BadgeMode;
+    // alarms is optional: only active-count badge modes need it.
+    if (v === "active" || v === "both") {
+      await permissionsRequest({ permissions: ["alarms"] }).catch(() => false);
+    }
     void saveSettings({ badgeMode: v });
   });
   // C-12: notifications is an optional permission — request it when
@@ -176,6 +183,10 @@ async function init(): Promise<void> {
         cookiesToggle.checked = false;
         return;
       }
+    } else {
+      // Turning cookies off revokes the optional permission too,
+      // so the grant does not linger after the feature is off.
+      await permissionsRemove({ permissions: ["cookies"] }).catch(() => false);
     }
     void saveSettings({ sendCookies: cookiesToggle.checked });
   });

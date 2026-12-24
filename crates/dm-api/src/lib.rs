@@ -132,8 +132,8 @@ pub fn login_cookies_file() -> Option<std::path::PathBuf> {
 
 pub use manager::DownloadManager;
 pub use media::{
-    auto_update_media_components, ensure_media_components, media_components_ready,
-    seed_bundled_media,
+    auto_update_media_components, components_auto_update_enabled, ensure_media_components,
+    media_components_ready, seed_bundled_media,
 };
 
 /// Platform default download folder — the OS Downloads directory when it

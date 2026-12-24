@@ -17,6 +17,8 @@ import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import org.json.JSONObject
 
 /**
@@ -260,6 +262,7 @@ object FileActions {
             return runCatching {
                 val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 BitmapFactory.decodeFile(path, bounds)
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
                 var sample = 1
                 while (bounds.outWidth / sample > 720 || bounds.outHeight / sample > 720) {
                     sample *= 2
@@ -278,12 +281,82 @@ object FileActions {
                     .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                     ?.toLongOrNull() ?: 0L
                 val atUs = if (durationMs > 2000) 1_000_000L else 0L
-                retriever.getFrameAtTime(atUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                    ?: retriever.embeddedPicture?.let {
-                        BitmapFactory.decodeByteArray(it, 0, it.size)
-                    }
+                val frame = if (Build.VERSION.SDK_INT >= 27) {
+                    retriever.getScaledFrameAtTime(
+                        atUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 720, 720,
+                    )
+                } else {
+                    retriever.getFrameAtTime(
+                        atUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    )?.let { scaleDown(it, 720) }
+                }
+                frame ?: retriever.embeddedPicture?.let {
+                    decodeBounded(it, 720)
+                }
             } finally {
                 runCatching { retriever.release() }
+            }
+        }.getOrNull()
+    }
+
+    // ---- Bounded remote/embedded image decode (audit Android
+    // low: unbounded thumbnail decode OOM x3). Byte cap first,
+    // then bounds-only decode + power-of-two sampling, so a
+    // hostile/huge image never allocates at full size. ----
+    private const val MAX_THUMB_BYTES = 4 * 1024 * 1024
+    private const val MAX_THUMB_PIXELS = 4096
+
+    fun decodeBounded(bytes: ByteArray, maxDim: Int): Bitmap? {
+        if (bytes.isEmpty() || bytes.size > MAX_THUMB_BYTES) return null
+        return runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0 ||
+                bounds.outWidth > MAX_THUMB_PIXELS * 4 ||
+                bounds.outHeight > MAX_THUMB_PIXELS * 4
+            ) {
+                return null
+            }
+            var sample = 1
+            while (bounds.outWidth / sample > maxDim ||
+                bounds.outHeight / sample > maxDim
+            ) {
+                sample *= 2
+            }
+            BitmapFactory.decodeByteArray(
+                bytes, 0, bytes.size,
+                BitmapFactory.Options().apply { inSampleSize = sample },
+            )
+        }.getOrNull()
+    }
+
+    /** Fetch an http(s) thumbnail with byte/time caps; null on any failure. */
+    fun fetchBoundedBitmap(url: String, maxDim: Int): Bitmap? {
+        val parsed = runCatching { URL(url) }.getOrNull() ?: return null
+        if (parsed.protocol != "http" && parsed.protocol != "https") return null
+        return runCatching {
+            val conn = parsed.openConnection() as HttpURLConnection
+            conn.connectTimeout = 8000; conn.readTimeout = 8000
+            conn.instanceFollowRedirects = true
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Android) Getrix")
+            try {
+                if (conn.responseCode !in 200..299) return null
+                if (conn.contentLengthLong > MAX_THUMB_BYTES) return null
+                val out = ByteArrayOutputStream()
+                conn.inputStream.use { input ->
+                    val buf = ByteArray(32 * 1024)
+                    var total = 0
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read < 0) break
+                        total += read
+                        if (total > MAX_THUMB_BYTES) return null
+                        out.write(buf, 0, read)
+                    }
+                }
+                decodeBounded(out.toByteArray(), maxDim)
+            } finally {
+                conn.disconnect()
             }
         }.getOrNull()
     }

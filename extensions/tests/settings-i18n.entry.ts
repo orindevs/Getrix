@@ -66,7 +66,7 @@ test("locale files: 25 languages, exact key parity (C-15)", () => {
   );
   const en = JSON.parse(readFileSync("src/shared/locales/en.json", "utf8"));
   const enKeys = Object.keys(en).sort();
-  assert.equal(enKeys.length, 183);
+  assert.equal(enKeys.length, 185);
   for (const f of files) {
     const dict = JSON.parse(readFileSync(`src/shared/locales/${f}`, "utf8"));
     assert.deepEqual(Object.keys(dict).sort(), enKeys, f);

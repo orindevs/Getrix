@@ -52,11 +52,28 @@ class MainActivity : TauriActivity() {
   // user remains in the app they shared from (1.0.4). Restored on
   // the next normal resume.
   private var quickHidden: Boolean = false
+  private var quickResumeSeen: Boolean = false
+
+  /** Fresh persisted quick-start (written only by the sheet's
+   *  Start tap). Intent extras are NEVER trusted for this:
+   *  MainActivity is exported, so any app could forge the extra
+   *  and silently start downloads (audit 2026-12-24 High 1). */
+  private fun freshPendingQuickStart(): String? {
+    val prefs = getSharedPreferences("getrix_quick", MODE_PRIVATE)
+    val req = prefs.getString("pendingQuickStart", null) ?: return null
+    val at = prefs.getLong("pendingQuickStartAt", 0L)
+    if (System.currentTimeMillis() - at > 15 * 60 * 1000L) {
+      prefs.edit().remove("pendingQuickStart")
+        .remove("pendingQuickStartAt").apply()
+      return null
+    }
+    return req
+  }
 
   override fun onCreate(savedInstanceState: Bundle?) {
     GetrixBridge.coreRunning = true
     GetrixBridge.appContext = applicationContext
-    val quickCold = intent?.getStringExtra(QuickShareActivity.EXTRA_QUICK_START) != null
+    val quickCold = freshPendingQuickStart() != null
     if (quickCold) {
       // BEFORE super.onCreate / first paint: transparent window and
       // move the task behind the previous app immediately. The
@@ -125,7 +142,48 @@ class MainActivity : TauriActivity() {
     // GPU raster is safe again and scrolls at display rate.
     // Cold-start share/view intent; queued in GetrixBridge until the
     // Rust side registers its listener.
-    if (!handleQuickStart(intent)) GetrixBridge.handleIntent(this, intent)
+    dispatchIntent(intent)
+  }
+
+  private fun dispatchIntent(intent: Intent?) {
+    if (handleQuickStart()) return
+    if (handlePendingOpenLink()) return
+    // Unconsented SEND text sent straight to this exported
+    // activity (bypassing the share chooser) goes to the quick
+    // sheet, where the user taps Start — never straight to the
+    // core. Torrent streams keep the in-app flow (visible UI).
+    if ((intent?.action == Intent.ACTION_SEND ||
+        intent?.action == Intent.ACTION_SEND_MULTIPLE) &&
+      intent.type?.startsWith("text/") == true
+    ) {
+      val sheet = Intent(this, QuickShareActivity::class.java).apply {
+        action = intent.action
+        type = intent.type
+        putExtra(Intent.EXTRA_TEXT, intent.getStringExtra(Intent.EXTRA_TEXT))
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+      runCatching { startActivity(sheet) }
+      return
+    }
+    GetrixBridge.handleIntent(this, intent)
+  }
+
+  /** Link handed over by the quick sheet via private prefs
+   *  (quick download disabled, or a .torrent file for the in-app
+   *  sheet). One-shot and short-lived, like the quick-start. */
+  private fun handlePendingOpenLink(): Boolean {
+    val prefs = getSharedPreferences("getrix_quick", MODE_PRIVATE)
+    val link = prefs.getString("pendingOpenLink", null) ?: return false
+    val at = prefs.getLong("pendingOpenLinkAt", 0L)
+    prefs.edit().remove("pendingOpenLink").remove("pendingOpenLinkAt").apply()
+    if (System.currentTimeMillis() - at > 15 * 60 * 1000L) return false
+    if (!QuickShareActivity.isSheetLink(this, link) &&
+      !link.startsWith("getrix://")
+    ) {
+      return false
+    }
+    GetrixBridge.emitLink(link, "quick-share-open")
+    return true
   }
 
   // No visible scrollbar anywhere (Qasim, 2026-12-22): the native
@@ -175,14 +233,18 @@ class MainActivity : TauriActivity() {
   // Seal-style quick sheet confirmed a download: queue it for the UI
   // store (starts directly, no add sheet), then move Getrix to the
   // back so the user lands back in the app they shared from.
-  private fun handleQuickStart(intent: Intent?): Boolean {
-    // Intent extra first; persisted copy covers process death
-    // between sheet Start and here.
+  private fun handleQuickStart(): Boolean {
+    // Private-prefs copy only (see freshPendingQuickStart). The
+    // request is re-validated here — scheme/host/Play allowlist/
+    // bounds — before the core executes it.
+    val req = freshPendingQuickStart() ?: return false
     val prefs = getSharedPreferences("getrix_quick", MODE_PRIVATE)
-    val req = intent?.getStringExtra(QuickShareActivity.EXTRA_QUICK_START)
-      ?: prefs.getString("pendingQuickStart", null)
-      ?: return false
-    prefs.edit().remove("pendingQuickStart").apply()
+    prefs.edit().remove("pendingQuickStart")
+      .remove("pendingQuickStartAt").apply()
+    if (!QuickShareActivity.isValidQuickRequest(this, req)) {
+      android.util.Log.w("GetrixQuick", "dropping invalid quick-start request")
+      return true
+    }
     android.util.Log.i("GetrixQuick", "MainActivity quick-start received")
     // FGS while foreground so the background download (executed by
     // the Rust core poller, not the WebView) survives moveTaskToBack.
@@ -227,16 +289,15 @@ class MainActivity : TauriActivity() {
   override fun onResume() {
     super.onResume()
     if (quickHidden) {
-      // A later normal open: restore visibility. (The quick launch
-      // itself resumes once before moveTaskToBack settles; only
-      // restore when the intent no longer carries a quick start.)
-      if (intent?.getStringExtra(QuickShareActivity.EXTRA_QUICK_START) == null) {
+      // A later normal open: restore visibility. The quick launch
+      // itself resumes once before moveTaskToBack settles; stay in
+      // the back for that first resume, restore on the next.
+      if (quickResumeSeen) {
         quickHidden = false
+        quickResumeSeen = false
         runCatching { window.decorView.alpha = 1f }
       } else {
-        // Consume the extra so the next resume restores, and stay
-        // in the back.
-        intent?.removeExtra(QuickShareActivity.EXTRA_QUICK_START)
+        quickResumeSeen = true
         moveTaskToBack(true)
       }
     }
@@ -255,6 +316,6 @@ class MainActivity : TauriActivity() {
   override fun onNewIntent(intent: Intent) {
     super.onNewIntent(intent)
     setIntent(intent)
-    if (!handleQuickStart(intent)) GetrixBridge.handleIntent(this, intent)
+    dispatchIntent(intent)
   }
 }

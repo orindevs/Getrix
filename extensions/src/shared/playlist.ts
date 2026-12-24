@@ -84,7 +84,7 @@ function videoKey(url: string): string {
 /** Unique video links visible in the page (best-effort playlist size). */
 export function countPlaylistVideos(root: ParentNode = document): number {
   const seen = new Set<string>();
-  for (const a of root.querySelectorAll("a[href]")) {
+  for (const a of [...root.querySelectorAll("a[href]")].slice(0, 2000)) {
     const href = (a as HTMLAnchorElement).href;
     if (href && isVideoUrl(href)) seen.add(videoKey(href));
   }

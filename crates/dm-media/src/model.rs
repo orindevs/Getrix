@@ -343,32 +343,65 @@ pub struct Progress {
 /// Host-based so it works before/without a probe; unknown hosts use
 /// their registrable label, capitalised ("example.com" -> "Example").
 pub fn site_name_for_url(url: &str) -> String {
-    let host = url.split("://").nth(1).unwrap_or(url)
-        .split(['/', '?', '#', ':']).next().unwrap_or("")
+    let host = url
+        .split("://")
+        .nth(1)
+        .unwrap_or(url)
+        .split(['/', '?', '#', ':'])
+        .next()
+        .unwrap_or("")
         .to_ascii_lowercase();
     let host = host.strip_prefix("www.").unwrap_or(&host);
     const MAP: &[(&str, &str)] = &[
-        ("tiktok.com", "TikTok"), ("instagram.com", "Instagram"),
-        ("facebook.com", "Facebook"), ("fb.watch", "Facebook"), ("fb.com", "Facebook"),
-        ("youtube.com", "YouTube"), ("youtu.be", "YouTube"),
-        ("x.com", "X"), ("twitter.com", "X"), ("t.co", "X"),
-        ("reddit.com", "Reddit"), ("redd.it", "Reddit"),
-        ("pinterest.com", "Pinterest"), ("pin.it", "Pinterest"),
-        ("vimeo.com", "Vimeo"), ("tumblr.com", "Tumblr"),
-        ("imgur.com", "Imgur"), ("flickr.com", "Flickr"), ("flic.kr", "Flickr"),
-        ("streamable.com", "Streamable"), ("archive.org", "Archive.org"),
-        ("wikimedia.org", "Wikimedia"), ("rumble.com", "Rumble"),
-        ("odysee.com", "Odysee"), ("lbry.tv", "Odysee"),
-        ("linkedin.com", "LinkedIn"), ("lnkd.in", "LinkedIn"),
-        ("snapchat.com", "Snapchat"), ("bsky.app", "Bluesky"),
-        ("mastodon.social", "Mastodon"), ("mastodon.online", "Mastodon"),
-        ("pixelfed.social", "Pixelfed"), ("giphy.com", "Giphy"),
-        ("tenor.com", "Tenor"), ("9gag.com", "9GAG"), ("ifunny.co", "iFunny"),
-        ("coub.com", "Coub"), ("likee.video", "Likee"), ("vk.com", "VK"),
-        ("vkvideo.ru", "VK"), ("weibo.com", "Weibo"), ("douyin.com", "Douyin"),
-        ("audius.co", "Audius"), ("threads.net", "Threads"), ("threads.com", "Threads"),
-        ("soundcloud.com", "SoundCloud"), ("twitch.tv", "Twitch"),
-        ("dailymotion.com", "Dailymotion"), ("bilibili.com", "Bilibili"),
+        ("tiktok.com", "TikTok"),
+        ("instagram.com", "Instagram"),
+        ("facebook.com", "Facebook"),
+        ("fb.watch", "Facebook"),
+        ("fb.com", "Facebook"),
+        ("youtube.com", "YouTube"),
+        ("youtu.be", "YouTube"),
+        ("x.com", "X"),
+        ("twitter.com", "X"),
+        ("t.co", "X"),
+        ("reddit.com", "Reddit"),
+        ("redd.it", "Reddit"),
+        ("pinterest.com", "Pinterest"),
+        ("pin.it", "Pinterest"),
+        ("vimeo.com", "Vimeo"),
+        ("tumblr.com", "Tumblr"),
+        ("imgur.com", "Imgur"),
+        ("flickr.com", "Flickr"),
+        ("flic.kr", "Flickr"),
+        ("streamable.com", "Streamable"),
+        ("archive.org", "Archive.org"),
+        ("wikimedia.org", "Wikimedia"),
+        ("rumble.com", "Rumble"),
+        ("odysee.com", "Odysee"),
+        ("lbry.tv", "Odysee"),
+        ("linkedin.com", "LinkedIn"),
+        ("lnkd.in", "LinkedIn"),
+        ("snapchat.com", "Snapchat"),
+        ("bsky.app", "Bluesky"),
+        ("mastodon.social", "Mastodon"),
+        ("mastodon.online", "Mastodon"),
+        ("pixelfed.social", "Pixelfed"),
+        ("giphy.com", "Giphy"),
+        ("tenor.com", "Tenor"),
+        ("9gag.com", "9GAG"),
+        ("ifunny.co", "iFunny"),
+        ("coub.com", "Coub"),
+        ("likee.video", "Likee"),
+        ("vk.com", "VK"),
+        ("vkvideo.ru", "VK"),
+        ("weibo.com", "Weibo"),
+        ("douyin.com", "Douyin"),
+        ("audius.co", "Audius"),
+        ("threads.net", "Threads"),
+        ("threads.com", "Threads"),
+        ("soundcloud.com", "SoundCloud"),
+        ("twitch.tv", "Twitch"),
+        ("dailymotion.com", "Dailymotion"),
+        ("bilibili.com", "Bilibili"),
     ];
     for (domain, name) in MAP {
         if host == *domain || host.ends_with(&format!(".{domain}")) {
@@ -376,8 +409,13 @@ pub fn site_name_for_url(url: &str) -> String {
         }
     }
     let label = host.split('.').rev().nth(1).unwrap_or(host);
-    let clean: String = label.chars().filter(|c| c.is_alphanumeric() || *c == '-').collect();
-    if clean.is_empty() { return "Web".to_string(); }
+    let clean: String = label
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == '-')
+        .collect();
+    if clean.is_empty() {
+        return "Web".to_string();
+    }
     let mut chars = clean.chars();
     match chars.next() {
         Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
@@ -739,8 +777,7 @@ pub fn quality_options(info: &MediaInfo, ffmpeg_available: bool) -> Vec<QualityO
             (Some(v), Some(a)) if ffmpeg_available => {
                 let better = combined.is_none_or(|c| {
                     v.tbr.unwrap_or(0.0) > c.tbr.unwrap_or(0.0)
-                        || (v.tbr.is_none() && c.tbr.is_none()
-                            && format_rank(v) > format_rank(c))
+                        || (v.tbr.is_none() && c.tbr.is_none() && format_rank(v) > format_rank(c))
                 });
                 better.then_some((v, a))
             }
@@ -921,9 +958,17 @@ pub fn parse_progress_line(line: &str) -> Option<Progress> {
     let value: Value = serde_json::from_str(candidate).ok()?;
     let object = value.as_object()?;
     const PROGRESS_KEYS: &[&str] = &[
-        "downloaded_bytes", "total_bytes", "total_bytes_estimate", "speed",
-        "eta_seconds", "fragment_index", "fragment_count", "filename",
-        "status", "overall_percent", "phase",
+        "downloaded_bytes",
+        "total_bytes",
+        "total_bytes_estimate",
+        "speed",
+        "eta_seconds",
+        "fragment_index",
+        "fragment_count",
+        "filename",
+        "status",
+        "overall_percent",
+        "phase",
     ];
     if !object.contains_key("downloaded_bytes")
         || !matches!(
@@ -1132,10 +1177,22 @@ mod tests {
     fn quality_options_instagram_dash_plus_combined() {
         // Instagram shape: DASH video-only + audio-only, plus
         // progressive combined with acodec=null (has_audio true).
-        let mut dash_v = fmt("dash-v1080", Some(1080), Some(1920), Some("avc1"), Some("none"));
+        let mut dash_v = fmt(
+            "dash-v1080",
+            Some(1080),
+            Some(1920),
+            Some("avc1"),
+            Some("none"),
+        );
         dash_v.tbr = Some(4500.0);
         dash_v.filesize = Some(9_000_000);
-        let mut dash_v720 = fmt("dash-v720", Some(720), Some(1280), Some("avc1"), Some("none"));
+        let mut dash_v720 = fmt(
+            "dash-v720",
+            Some(720),
+            Some(1280),
+            Some("avc1"),
+            Some("none"),
+        );
         dash_v720.tbr = Some(2200.0);
         dash_v720.filesize_approx = Some(4_500_000);
         let mut dash_a = fmt("dash-a", None, None, Some("none"), Some("mp4a"));
@@ -1196,7 +1253,13 @@ mod tests {
 
         // Silent source (no audio anywhere): offered honestly.
         let info = MediaInfo {
-            formats: vec![fmt("v720", Some(1280), Some(720), Some("avc1"), Some("none"))],
+            formats: vec![fmt(
+                "v720",
+                Some(1280),
+                Some(720),
+                Some("avc1"),
+                Some("none"),
+            )],
             ..MediaInfo::default()
         };
         let options = quality_options(&info, true);
@@ -1207,8 +1270,10 @@ mod tests {
 
     #[test]
     fn progress_na_inside_string_is_kept() {
-        let p = parse_progress_line("download:{\"downloaded_bytes\":1,\"filename\":\"x:NA, y\",\"status\":\"downloading\"}")
-            .expect("progress");
+        let p = parse_progress_line(
+            "download:{\"downloaded_bytes\":1,\"filename\":\"x:NA, y\",\"status\":\"downloading\"}",
+        )
+        .expect("progress");
         assert_eq!(p.filename.as_deref(), Some("x:NA, y"));
     }
 }

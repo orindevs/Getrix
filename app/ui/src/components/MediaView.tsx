@@ -533,7 +533,7 @@ function MediaJobRow({ job, stale, onChanged }: { job: MediaJob; stale: boolean;
     <div className="media-row job-card">
       <FileTypeIcon name={job.final_path ?? job.progress.filename ?? title} kind={tileKind === "file" ? "video" : tileKind} />
       <div className="media-row-main name-stack">
-        <div className="name-line"><span className="name" title={job.final_path ?? job.url}>{title}</span></div>
+        <div className="name-line"><span className="name" title={title}>{title}</span></div>
         <div className="sub-line">
           <span className={`sub-text ${job.state === "failed" ? "is-error" : ""}`}>
             {stage}

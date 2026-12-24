@@ -24,7 +24,10 @@ pub enum CookiesMode {
     /// Netscape cookies.txt file via `--cookies`.
     File(PathBuf),
     /// Raw `Cookie:` header forwarded by the extension (consented).
-    /// Passed as `--add-header`; NEVER logged (redacted everywhere).
+    /// Materialized into a domain-scoped Netscape cookies file for
+    /// the page host (see `scoped_for`); NEVER passed as
+    /// `--add-header`, which yt-dlp sends to every host it touches,
+    /// and NEVER logged (redacted everywhere).
     Header(String),
 }
 
@@ -53,9 +56,11 @@ impl CookiesMode {
             CookiesMode::File(path) => {
                 vec!["--cookies".into(), path.display().to_string()]
             }
-            CookiesMode::Header(value) => {
-                vec!["--add-header".into(), format!("Cookie: {value}")]
-            }
+            // Fail closed: a raw header has no domain scope, so it
+            // must never reach argv directly. Spawn paths call
+            // `scoped_for(url)` first and pass the resulting
+            // cookies-file mode here instead.
+            CookiesMode::Header(_) => Vec::new(),
         }
     }
 
@@ -67,6 +72,153 @@ impl CookiesMode {
             CookiesMode::File(_) => "cookies-file".into(),
             CookiesMode::Header(_) => "extension-header".into(),
         }
+    }
+}
+
+/// A cookies mode resolved for one page URL. For `Header` mode this
+/// owns a private temp directory holding a Netscape cookies file
+/// scoped to the page host (and its subdomains), so yt-dlp's cookie
+/// jar only sends the values to that site — never to redirect,
+/// embed or CDN hosts. The directory is removed on drop; keep the
+/// guard alive for the whole yt-dlp run.
+pub struct ScopedCookies {
+    mode: CookiesMode,
+    temp_dir: Option<PathBuf>,
+}
+
+impl ScopedCookies {
+    /// The mode to pass to yt-dlp (never `Header`).
+    pub fn mode(&self) -> &CookiesMode {
+        &self.mode
+    }
+}
+
+impl Drop for ScopedCookies {
+    fn drop(&mut self) {
+        if let Some(dir) = &self.temp_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+impl CookiesMode {
+    /// Resolve this mode for `url`: `Header` becomes a domain-scoped
+    /// cookies file; other modes pass through unchanged.
+    pub fn scoped_for(&self, url: &str) -> Result<ScopedCookies, MediaError> {
+        let CookiesMode::Header(value) = self else {
+            return Ok(ScopedCookies {
+                mode: self.clone(),
+                temp_dir: None,
+            });
+        };
+        let host = url_host(url)
+            .ok_or_else(|| MediaError::InvalidSpec("cookie scope needs a page host".into()))?;
+        // Scope to the registrable-ish site: strip a leading `www.`
+        // so api./m. subdomains of the same site still receive the
+        // cookies the browser held for it, but no other site does.
+        let base = host.strip_prefix("www.").unwrap_or(&host);
+        let secure = url
+            .split("://")
+            .next()
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https"));
+        let expiry = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() + 86_400)
+            .unwrap_or(4_102_444_800);
+        let mut lines = String::from("# Netscape HTTP Cookie File\n");
+        let mut count = 0usize;
+        for pair in value.split(';') {
+            let pair = pair.trim();
+            if pair.is_empty() {
+                continue;
+            }
+            let Some((name, val)) = pair.split_once('=') else {
+                continue;
+            };
+            let name = name.trim();
+            let val = val.trim();
+            // Cookie names are RFC 6265 tokens; values must not break
+            // the tab-separated file format.
+            if name.is_empty()
+                || name.len() > 256
+                || !name.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(
+                            b,
+                            b'!' | b'#'
+                                | b'$'
+                                | b'%'
+                                | b'&'
+                                | b'\''
+                                | b'*'
+                                | b'+'
+                                | b'-'
+                                | b'.'
+                                | b'^'
+                                | b'_'
+                                | b'`'
+                                | b'|'
+                                | b'~'
+                        )
+                })
+                || val.chars().any(|c| c.is_control() || c == '\t')
+            {
+                continue;
+            }
+            lines.push_str(&format!(
+                ".{base}\tTRUE\t/\t{}\t{expiry}\t{name}\t{val}\n",
+                if secure { "TRUE" } else { "FALSE" }
+            ));
+            count += 1;
+            if count >= 200 {
+                break;
+            }
+        }
+        if count == 0 {
+            return Err(MediaError::InvalidSpec(
+                "cookie header contained no usable cookies".into(),
+            ));
+        }
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "getrix-cookies-{}-{}-{}",
+            std::process::id(),
+            nanos,
+            SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir(&dir)
+            .map_err(|e| MediaError::Io(format!("cannot stage scoped cookies: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let file = dir.join("cookies.txt");
+        let write_result = (|| -> std::io::Result<()> {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            use std::io::Write;
+            let mut f = opts.open(&file)?;
+            f.write_all(lines.as_bytes())
+        })();
+        if let Err(e) = write_result {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(MediaError::Io(format!("cannot stage scoped cookies: {e}")));
+        }
+        Ok(ScopedCookies {
+            mode: CookiesMode::File(file),
+            temp_dir: Some(dir),
+        })
     }
 }
 
@@ -181,7 +333,9 @@ pub fn is_youtube_host(host: &str) -> bool {
 
 fn host_matches(host: &str, domains: &[&str]) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
-    domains.iter().any(|d| host == *d || host.ends_with(&format!(".{d}")))
+    domains
+        .iter()
+        .any(|d| host == *d || host.ends_with(&format!(".{d}")))
 }
 
 /// Play flavor media allowlist (fail-closed): social/creator platforms
@@ -193,31 +347,54 @@ fn host_matches(host: &str, domains: &[&str]) -> bool {
 /// unaffected. Full flavor ignores this list.
 pub const PLAY_SAFE_ALLOWED_HOSTS: &[&str] = &[
     // Social / creator platforms (original Play list).
-    "facebook.com", "fb.watch", "fb.com",
-    "instagram.com", "threads.net", "threads.com",
-    "tiktok.com", "vm.tiktok.com",
-    "x.com", "twitter.com", "t.co",
-    "reddit.com", "redd.it",
-    "pinterest.com", "pinterest.co.uk", "pinterest.ca", "pinterest.de",
-    "pinterest.fr", "pinterest.es", "pinterest.it", "pinterest.com.au",
+    "facebook.com",
+    "fb.watch",
+    "fb.com",
+    "instagram.com",
+    "threads.net",
+    "threads.com",
+    "tiktok.com",
+    "vm.tiktok.com",
+    "x.com",
+    "twitter.com",
+    "t.co",
+    "reddit.com",
+    "redd.it",
+    "pinterest.com",
+    "pinterest.co.uk",
+    "pinterest.ca",
+    "pinterest.de",
+    "pinterest.fr",
+    "pinterest.es",
+    "pinterest.it",
+    "pinterest.com.au",
     "pin.it",
     "vimeo.com",
     // Social / user-uploaded / open-content additions.
     "tumblr.com",
     "imgur.com",
-    "flickr.com", "flic.kr",
+    "flickr.com",
+    "flic.kr",
     "streamable.com",
     "archive.org",
     "wikimedia.org", // incl. commons.wikimedia.org / upload.wikimedia.org
     // PeerTube is federated: only named public instances are allowed,
     // never an open pattern — an unlisted instance stays blocked.
-    "peertube.social", "tilvids.com", "diode.zone", "makertube.net",
-    "spectra.video", "tube.tchncs.de", "video.blender.org",
-    "peertube.wtf", "video.hardlimit.com",
+    "peertube.social",
+    "tilvids.com",
+    "diode.zone",
+    "makertube.net",
+    "spectra.video",
+    "tube.tchncs.de",
+    "video.blender.org",
+    "peertube.wtf",
+    "video.hardlimit.com",
     // More social / creator platforms.
     "rumble.com",
-    "odysee.com", "lbry.tv",
-    "linkedin.com", "lnkd.in",
+    "odysee.com",
+    "lbry.tv",
+    "linkedin.com",
+    "lnkd.in",
     "snapchat.com",
     // Batch 2 (2026-12-22): safe social/user-content platforms with a
     // yt-dlp extractor or reliable generic og:video handling.
@@ -225,17 +402,178 @@ pub const PLAY_SAFE_ALLOWED_HOSTS: &[&str] = &[
     // SnackVideo, Kuaishou, Lemon8, Clapper, Triller.
     "bsky.app",
     // Mastodon/Pixelfed are federated: named public instances only.
-    "mastodon.social", "mastodon.online", "mstdn.social",
-    "fosstodon.org", "hachyderm.io",
-    "pixelfed.social", "pixelfed.de", "pixelfed.art", "pixelfed.online",
-    "giphy.com", "tenor.com",
-    "9gag.com", "ifunny.co", "coub.com", "likee.video",
-    "vk.com", "vkvideo.ru", "weibo.com", "douyin.com",
+    "mastodon.social",
+    "mastodon.online",
+    "mstdn.social",
+    "fosstodon.org",
+    "hachyderm.io",
+    "pixelfed.social",
+    "pixelfed.de",
+    "pixelfed.art",
+    "pixelfed.online",
+    "giphy.com",
+    "tenor.com",
+    "9gag.com",
+    "ifunny.co",
+    "coub.com",
+    "likee.video",
+    "vk.com",
+    "vkvideo.ru",
+    "weibo.com",
+    "douyin.com",
     "audius.co",
 ];
 
 pub fn is_play_safe_allowed_host(host: &str) -> bool {
     host_matches(host, PLAY_SAFE_ALLOWED_HOSTS)
+}
+
+/// yt-dlp extractor names matching [`PLAY_SAFE_ALLOWED_HOSTS`], as a
+/// `--use-extractors` regex (yt-dlp's extractor allowlist; there is
+/// no `--allowed-extractors` flag). Anchored, with an optional
+/// `:sub-extractor` suffix. Names that do not exist in a given
+/// yt-dlp build simply never match. `generic` is included because
+/// several allowlisted platforms (Mastodon/Pixelfed/PeerTube
+/// instances, Wikimedia) resolve through it; the generic extractor
+/// can only return embeds, and re-extraction of an embed URL is
+/// still bound by this same list, so a Reddit/t.co link to YouTube
+/// cannot reach the YouTube extractor in a play-safe build.
+pub const PLAY_SAFE_EXTRACTOR_PATTERN: &str = "^(facebook|instagram|threads|twitter|x|reddit|pinterest|vimeo|tiktok|douyin|tumblr|imgur|flickr|streamable|archiveorg|wikimedia|peertube|rumble|lbry|odysee|linkedin|snapchat|bluesky|mastodon|pixelfed|giphy|tenor|9gag|ifunny|coub|likee|vk|weibo|audius|generic)(:.*)?$";
+
+/// Normalized extractor names accepted in a play-safe probe result
+/// (lowercase, alphanumeric only: `ArchiveOrg` -> `archiveorg`).
+const PLAY_SAFE_EXTRACTORS: &[&str] = &[
+    "facebook",
+    "instagram",
+    "threads",
+    "twitter",
+    "x",
+    "reddit",
+    "pinterest",
+    "vimeo",
+    "tiktok",
+    "douyin",
+    "tumblr",
+    "imgur",
+    "flickr",
+    "streamable",
+    "archiveorg",
+    "wikimedia",
+    "peertube",
+    "rumble",
+    "lbry",
+    "odysee",
+    "linkedin",
+    "snapchat",
+    "bluesky",
+    "mastodon",
+    "pixelfed",
+    "giphy",
+    "tenor",
+    "9gag",
+    "ifunny",
+    "coub",
+    "likee",
+    "vk",
+    "weibo",
+    "audius",
+    "generic",
+    "nativeopengraph",
+];
+
+fn normalize_extractor(name: &str) -> String {
+    name.split(':')
+        .next()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// Play-safe final-result validation (High-2): the initial URL
+/// allowlist is not enough, because yt-dlp follows redirects and
+/// re-extracts embed/link-post URLs. A probe result is only
+/// accepted when the extractor that produced it is allowlisted,
+/// the canonical page host is allowlisted, every playlist entry
+/// points at an allowlisted host, and no format URL is on a
+/// blocked (YouTube/googlevideo) or non-public host. Format CDN
+/// hosts are otherwise unrestricted — they are where allowlisted
+/// platforms serve their media. Pure; flavor-independent so the
+/// repro logic is unit-testable in either build.
+pub fn validate_play_safe_result(
+    info: &crate::model::MediaInfo,
+    initial_url: &str,
+) -> Result<(), MediaError> {
+    let reject = || {
+        MediaError::InvalidSpec(
+            "this link leads to a site that is not supported in this build. Direct file links and torrents still work.".into(),
+        )
+    };
+    if let Some(extractor) = info
+        .extractor_key
+        .as_deref()
+        .or(info.extractor.as_deref())
+        .filter(|e| !e.trim().is_empty())
+    {
+        if !PLAY_SAFE_EXTRACTORS.contains(&normalize_extractor(extractor).as_str()) {
+            return Err(reject());
+        }
+    }
+    // Canonical page host: the extractor's own webpage_url when it
+    // reports one, else the (already allowlisted) initial URL.
+    let page_url = info.webpage_url.as_deref().unwrap_or(initial_url);
+    match url_host(page_url) {
+        Some(host) if is_play_safe_allowed_host(&host) => {}
+        _ => return Err(reject()),
+    }
+    for entry in &info.entries {
+        if let Some(entry_url) = entry.url.as_deref() {
+            if let Some(host) = url_host(entry_url) {
+                if !is_play_safe_allowed_host(&host) {
+                    return Err(reject());
+                }
+            }
+        }
+        if let Some(webpage) = entry.extra.get("webpage_url").and_then(|v| v.as_str()) {
+            match url_host(webpage) {
+                Some(host) if is_play_safe_allowed_host(&host) => {}
+                _ => return Err(reject()),
+            }
+        }
+        if let Some(extractor) = entry
+            .extra
+            .get("extractor_key")
+            .or_else(|| entry.extra.get("extractor"))
+            .and_then(|v| v.as_str())
+            .filter(|e| !e.trim().is_empty())
+        {
+            if !PLAY_SAFE_EXTRACTORS.contains(&normalize_extractor(extractor).as_str()) {
+                return Err(reject());
+            }
+        }
+    }
+    for format in &info.formats {
+        if let Some(format_url) = format.url.as_deref() {
+            if let Some(host) = url_host(format_url) {
+                if is_youtube_host(&host) || validate_public_host(&host).is_err() {
+                    return Err(reject());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Sanitize an extractor-controlled format extension: a short
+/// alphanumeric token only, so `mp4.exe`-style spoofing (or path
+/// separators) can never reach a filename. `None` when unusable.
+pub fn sanitize_media_ext(ext: Option<&str>) -> Option<String> {
+    let ext = ext?.trim().trim_start_matches('.').to_ascii_lowercase();
+    if ext.is_empty() || ext.len() > 10 || !ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(ext)
 }
 
 /// Validate a user/extension-supplied media URL before it reaches
@@ -278,6 +616,27 @@ pub fn validate_media_url(url: &str) -> Result<(), MediaError> {
 /// Reject localhost names and non-public IP literals.
 pub fn validate_public_host(host: &str) -> Result<(), MediaError> {
     let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    // Intranet names (Medium-10): single-label hosts and private
+    // suffixes resolve inside the LAN through yt-dlp, which cannot
+    // pin DNS. Public media hosts are always FQDNs.
+    if !lower.contains('.')
+        || [
+            ".localhost",
+            ".local",
+            ".internal",
+            ".intranet",
+            ".corp",
+            ".home",
+            ".lan",
+            ".home.arpa",
+        ]
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
+    {
+        return Err(MediaError::InvalidSpec(
+            "local media URLs are not supported".into(),
+        ));
+    }
     if lower == "localhost" || lower.ends_with(".localhost") {
         return Err(MediaError::InvalidSpec(
             "local media URLs are not supported".into(),
@@ -482,7 +841,8 @@ impl Default for ProbeOptions {
 /// Fixed argument array for probing one URL (docs/06 section 4).
 /// Never build shell strings from user input (AGENTS.md golden rule 6).
 pub fn probe_args(url: &str) -> Vec<String> {
-    vec![
+    #[allow(unused_mut)]
+    let mut args = vec![
         "-J".into(),
         "--ignore-config".into(),
         "--no-playlist".into(),
@@ -501,7 +861,21 @@ pub fn probe_args(url: &str) -> Vec<String> {
         // Defence in depth (C1): even a validated URL is positional.
         "--".into(),
         url.into(),
-    ]
+    ];
+    #[cfg(feature = "play-safe")]
+    {
+        // High-2: bind re-extraction/redirects to allowlisted
+        // extractors, not just the initial URL host.
+        let pos = args.len() - 2;
+        args.splice(
+            pos..pos,
+            [
+                "--use-extractors".to_string(),
+                PLAY_SAFE_EXTRACTOR_PATTERN.to_string(),
+            ],
+        );
+    }
+    args
 }
 
 /// Full argument array for a probe with options.
@@ -520,6 +894,11 @@ pub fn build_probe_args(url: &str, opts: &ProbeOptions) -> Vec<String> {
     args.push("2".into());
     args.push("--extractor-retries".into());
     args.push("1".into());
+    #[cfg(feature = "play-safe")]
+    {
+        args.push("--use-extractors".into());
+        args.push(PLAY_SAFE_EXTRACTOR_PATTERN.into());
+    }
     args.extend(opts.cookies.args());
     if let Some(proxy) = &opts.proxy {
         args.push("--proxy".into());
@@ -551,6 +930,9 @@ pub fn parse_probe(json: &str) -> Result<MediaInfo, MediaError> {
     let trimmed = json.trim();
     match serde_json::from_str::<MediaInfo>(trimmed) {
         Ok(mut info) => {
+            for format in &mut info.formats {
+                format.ext = sanitize_media_ext(format.ext.as_deref());
+            }
             info.format_count = info.formats.len();
             info.annotate_formats();
             Ok(info)
@@ -560,6 +942,9 @@ pub fn parse_probe(json: &str) -> Result<MediaInfo, MediaError> {
             if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) {
                 if end > start {
                     if let Ok(mut info) = serde_json::from_str::<MediaInfo>(&trimmed[start..=end]) {
+                        for format in &mut info.formats {
+                            format.ext = sanitize_media_ext(format.ext.as_deref());
+                        }
                         info.format_count = info.formats.len();
                         info.annotate_formats();
                         return Ok(info);
@@ -671,7 +1056,10 @@ fn run_probe_once(_ytdlp: &Path, url: &str, opts: &ProbeOptions) -> Result<Media
     if let Some(proxy) = &opts.proxy {
         validate_proxy(proxy)?;
     }
-    let args = build_probe_args(url, opts);
+    let scoped = opts.cookies.scoped_for(url)?;
+    let mut opts = opts.clone();
+    opts.cookies = scoped.mode().clone();
+    let args = build_probe_args(url, &opts);
     let (code, output) = crate::android::run_ytdlp(&args, "", Some(opts.timeout))?;
     if code != 0 {
         return Err(MediaError::from_exit(
@@ -679,17 +1067,34 @@ fn run_probe_once(_ytdlp: &Path, url: &str, opts: &ProbeOptions) -> Result<Media
             output.trim().to_owned(),
         ));
     }
-    parse_probe(&output)
+    let info = parse_probe(&output)?;
+    #[cfg(feature = "play-safe")]
+    validate_play_safe_result(&info, url)?;
+    Ok(info)
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(target_os = "ios")]
+fn run_probe_once(_ytdlp: &Path, url: &str, opts: &ProbeOptions) -> Result<MediaInfo, MediaError> {
+    // iOS: no yt-dlp/Python (App Store 2.5.2/5.2.3). Native
+    // OpenGraph extractor, public-archive hosts only.
+    validate_media_url(url)?;
+    let info = crate::native_extract::probe_native(url, opts.timeout)?;
+    #[cfg(feature = "play-safe")]
+    validate_play_safe_result(&info, url)?;
+    Ok(info)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn run_probe_once(ytdlp: &Path, url: &str, opts: &ProbeOptions) -> Result<MediaInfo, MediaError> {
     validate_media_url(url)?;
     validate_cookies(&opts.cookies)?;
     if let Some(proxy) = &opts.proxy {
         validate_proxy(proxy)?;
     }
-    let args = build_probe_args(url, opts);
+    let scoped = opts.cookies.scoped_for(url)?;
+    let mut scoped_opts = opts.clone();
+    scoped_opts.cookies = scoped.mode().clone();
+    let args = build_probe_args(url, &scoped_opts);
     let mut child = scrubbed_command(ytdlp, &opts.env_extra)
         .args(&args)
         .spawn()
@@ -815,7 +1220,10 @@ fn run_probe_once(ytdlp: &Path, url: &str, opts: &ProbeOptions) -> Result<MediaI
             String::from_utf8_lossy(&stderr).trim().to_owned(),
         ));
     }
-    parse_probe(&String::from_utf8_lossy(&stdout))
+    let info = parse_probe(&String::from_utf8_lossy(&stdout))?;
+    #[cfg(feature = "play-safe")]
+    validate_play_safe_result(&info, url)?;
+    Ok(info)
 }
 
 /// Probe stdout cap: `-J` for large playlists is a few MiB; 32 MiB is
@@ -1068,6 +1476,101 @@ mod tests {
     }
 
     #[test]
+    fn play_safe_result_rejects_reextracted_youtube() {
+        // High-2 repro logic: a Reddit link post / t.co shortener
+        // that yt-dlp re-extracts as YouTube must be rejected even
+        // though the initial host is allowlisted.
+        let yt = parse_probe(
+            r#"{"id":"x","extractor":"youtube","extractor_key":"Youtube","webpage_url":"https://www.youtube.com/watch?v=x","formats":[{"ext":"mp4","url":"https://rr1---sn-x.googlevideo.com/videoplayback"}]}"#,
+        )
+        .unwrap();
+        assert!(validate_play_safe_result(&yt, "https://www.reddit.com/r/a/comments/1").is_err());
+        assert!(validate_play_safe_result(&yt, "https://t.co/abc").is_err());
+        // Twitch via shortener: extractor + page host both unlisted.
+        let tw = parse_probe(
+            r#"{"id":"x","extractor_key":"TwitchVod","webpage_url":"https://www.twitch.tv/videos/1","formats":[]}"#,
+        )
+        .unwrap();
+        assert!(validate_play_safe_result(&tw, "https://t.co/abc").is_err());
+        // Allowlisted extractor + page, CDN format host: accepted.
+        let ig = parse_probe(
+            r#"{"id":"x","extractor_key":"Instagram","webpage_url":"https://www.instagram.com/reel/abc/","formats":[{"ext":"mp4","url":"https://scontent.cdninstagram.com/v.mp4"}]}"#,
+        )
+        .unwrap();
+        assert!(validate_play_safe_result(&ig, "https://www.instagram.com/reel/abc/").is_ok());
+        // Generic on an allowlisted page (Mastodon) is accepted;
+        // generic that landed on YouTube is not.
+        let generic_ok = parse_probe(
+            r#"{"id":"x","extractor_key":"Generic","webpage_url":"https://mastodon.social/@a/1","formats":[{"ext":"mp4","url":"https://files.mastodon.social/v.mp4"}]}"#,
+        )
+        .unwrap();
+        assert!(validate_play_safe_result(&generic_ok, "https://mastodon.social/@a/1").is_ok());
+        let generic_yt = parse_probe(
+            r#"{"id":"x","extractor_key":"Generic","webpage_url":"https://www.youtube.com/watch?v=x","formats":[]}"#,
+        )
+        .unwrap();
+        assert!(validate_play_safe_result(&generic_yt, "https://mastodon.social/@a/1").is_err());
+        // Playlist entry pointing off-allowlist rejects the probe.
+        let playlist = parse_probe(
+            r#"{"id":"x","extractor_key":"Reddit","webpage_url":"https://www.reddit.com/r/a","entries":[{"url":"https://www.youtube.com/watch?v=x"}]}"#,
+        )
+        .unwrap();
+        assert!(validate_play_safe_result(&playlist, "https://www.reddit.com/r/a").is_err());
+        // Private format host rejects (SSRF via extractor result).
+        let ssrf = parse_probe(
+            r#"{"id":"x","extractor_key":"Instagram","webpage_url":"https://www.instagram.com/reel/abc/","formats":[{"ext":"mp4","url":"http://169.254.169.254/latest/meta-data"}]}"#,
+        )
+        .unwrap();
+        assert!(validate_play_safe_result(&ssrf, "https://www.instagram.com/reel/abc/").is_err());
+    }
+
+    #[test]
+    fn header_cookies_are_domain_scoped_never_add_header() {
+        let mode = CookiesMode::Header("sid=secret; theme=dark".into());
+        // Raw mode emits no argv at all (fail closed).
+        assert!(mode.args().is_empty());
+        let scoped = mode
+            .scoped_for("https://www.instagram.com/reel/abc/")
+            .unwrap();
+        let args = scoped.mode().args();
+        assert_eq!(args[0], "--cookies");
+        assert!(!args.iter().any(|a| a.contains("secret")));
+        let text = std::fs::read_to_string(&args[1]).unwrap();
+        assert!(text.contains(".instagram.com\tTRUE\t/\tTRUE\t"));
+        assert!(text.contains("\tsid\tsecret"));
+        let path = PathBuf::from(&args[1]);
+        drop(scoped);
+        assert!(!path.exists(), "scoped cookie file removed on drop");
+    }
+
+    #[test]
+    fn intranet_media_hosts_rejected() {
+        for bad in [
+            "https://nas/video",
+            "https://router.local/video",
+            "https://wiki.internal/video",
+            "https://host.home.arpa/video",
+            "https://server.lan/video",
+        ] {
+            assert!(validate_media_url(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn extractor_ext_sanitized() {
+        assert_eq!(sanitize_media_ext(Some("mp4")).as_deref(), Some("mp4"));
+        assert_eq!(sanitize_media_ext(Some("MP4")).as_deref(), Some("mp4"));
+        assert_eq!(sanitize_media_ext(Some("mp4.exe")), None);
+        assert_eq!(sanitize_media_ext(Some("../../exe")), None);
+        assert_eq!(sanitize_media_ext(Some("")), None);
+        let info = parse_probe(
+            r#"{"id":"x","formats":[{"ext":"mp4.exe","url":"https://cdn.example.com/v"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(info.formats[0].ext, None);
+    }
+
+    #[test]
     fn read_capped_bounds_and_keeps_tail() {
         let data = vec![b'x'; 100_000];
         let (kept, overflow) = read_capped(&mut &data[..], 1024, false);
@@ -1211,40 +1714,69 @@ mod tests {
         // Allowlisted social media accepted in both flavors — one
         // sample per supported platform, incl. every Play addition.
         for u in [
-            "https://vimeo.com/12345", "https://www.tiktok.com/@a/video/1",
-            "https://www.facebook.com/watch?v=1", "https://x.com/a/status/1",
-            "https://www.instagram.com/reel/abc/", "https://www.threads.net/@a/post/1",
-            "https://www.threads.com/@a/post/1", "https://www.reddit.com/r/a/comments/1",
-            "https://www.pinterest.com/pin/1/", "https://www.pinterest.co.uk/pin/1/",
-            "https://a.tumblr.com/post/1", "https://imgur.com/gallery/abc",
-            "https://www.flickr.com/photos/a/1", "https://streamable.com/abc",
-            "https://archive.org/details/item", "https://commons.wikimedia.org/wiki/File:A.webm",
-            "https://peertube.social/w/abc", "https://tilvids.com/w/abc",
-            "https://rumble.com/vabc.html", "https://odysee.com/@a/video",
-            "https://www.linkedin.com/posts/a", "https://www.snapchat.com/add/a",
-            "https://bsky.app/profile/a/post/1", "https://mastodon.social/@a/1",
-            "https://mastodon.online/@a/1", "https://mstdn.social/@a/1",
-            "https://fosstodon.org/@a/1", "https://hachyderm.io/@a/1",
-            "https://pixelfed.social/p/a/1", "https://pixelfed.de/p/a/1",
-            "https://giphy.com/gifs/abc", "https://tenor.com/view/abc",
-            "https://9gag.com/gag/abc", "https://ifunny.co/video/abc",
-            "https://coub.com/view/abc", "https://likee.video/@a/video/1",
-            "https://vk.com/video1_2", "https://weibo.com/123/abc",
-            "https://www.douyin.com/video/1", "https://audius.co/a/track",
+            "https://vimeo.com/12345",
+            "https://www.tiktok.com/@a/video/1",
+            "https://www.facebook.com/watch?v=1",
+            "https://x.com/a/status/1",
+            "https://www.instagram.com/reel/abc/",
+            "https://www.threads.net/@a/post/1",
+            "https://www.threads.com/@a/post/1",
+            "https://www.reddit.com/r/a/comments/1",
+            "https://www.pinterest.com/pin/1/",
+            "https://www.pinterest.co.uk/pin/1/",
+            "https://a.tumblr.com/post/1",
+            "https://imgur.com/gallery/abc",
+            "https://www.flickr.com/photos/a/1",
+            "https://streamable.com/abc",
+            "https://archive.org/details/item",
+            "https://commons.wikimedia.org/wiki/File:A.webm",
+            "https://peertube.social/w/abc",
+            "https://tilvids.com/w/abc",
+            "https://rumble.com/vabc.html",
+            "https://odysee.com/@a/video",
+            "https://www.linkedin.com/posts/a",
+            "https://www.snapchat.com/add/a",
+            "https://bsky.app/profile/a/post/1",
+            "https://mastodon.social/@a/1",
+            "https://mastodon.online/@a/1",
+            "https://mstdn.social/@a/1",
+            "https://fosstodon.org/@a/1",
+            "https://hachyderm.io/@a/1",
+            "https://pixelfed.social/p/a/1",
+            "https://pixelfed.de/p/a/1",
+            "https://giphy.com/gifs/abc",
+            "https://tenor.com/view/abc",
+            "https://9gag.com/gag/abc",
+            "https://ifunny.co/video/abc",
+            "https://coub.com/view/abc",
+            "https://likee.video/@a/video/1",
+            "https://vk.com/video1_2",
+            "https://weibo.com/123/abc",
+            "https://www.douyin.com/video/1",
+            "https://audius.co/a/track",
         ] {
             assert!(validate_media_url(u).is_ok(), "{u}");
         }
         #[cfg(feature = "play-safe")]
         for u in [
-            "https://www.netflix.com/watch/1", "https://open.spotify.com/track/1",
-            "https://www.twitch.tv/a", "https://example.com/video",
-            "https://music.youtube.com/watch?v=1", "https://www.youtube.com/watch?v=1",
-            "https://www.dailymotion.com/video/x1", "https://soundcloud.com/a/b",
-            "https://www.disneyplus.com/video/1", "https://unknown-peertube.example/w/abc",
-            "https://facebook.com.evil.example/watch", "https://notimgur.com/gallery/abc",
-            "https://unknown-mastodon.example/@a/1", "https://bsky.app.evil.example/post/1",
-            "https://www.bilibili.com/video/1", "https://kick.com/a",
-            "https://bandcamp.com/track/a", "https://vsco.co/a/media/1",
+            "https://www.netflix.com/watch/1",
+            "https://open.spotify.com/track/1",
+            "https://www.twitch.tv/a",
+            "https://example.com/video",
+            "https://music.youtube.com/watch?v=1",
+            "https://www.youtube.com/watch?v=1",
+            "https://www.dailymotion.com/video/x1",
+            "https://soundcloud.com/a/b",
+            "https://www.disneyplus.com/video/1",
+            "https://unknown-peertube.example/w/abc",
+            "https://facebook.com.evil.example/watch",
+            "https://notimgur.com/gallery/abc",
+            "https://unknown-mastodon.example/@a/1",
+            "https://bsky.app.evil.example/post/1",
+            "https://www.bilibili.com/video/1",
+            "https://kick.com/a",
+            "https://bandcamp.com/track/a",
+            "https://vsco.co/a/media/1",
         ] {
             assert!(validate_media_url(u).is_err(), "play-safe must reject {u}");
         }

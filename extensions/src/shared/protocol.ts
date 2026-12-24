@@ -5,6 +5,7 @@
 
 import { browserId } from "./browserId";
 import { api } from "./platform";
+import { isHttpUrl, isSendableManualUrl } from "./urlSafety";
 import type {
   AddDownloadParams,
   DownloadRowLite,
@@ -178,13 +179,21 @@ export function openApp(timeoutMs = 4000): Promise<{ started: boolean }> {
 
 /** Deep link into the app's Media view (yt-dlp probe + video tools). */
 export function mediaRouteUrl(pageUrl?: string): string {
-  return pageUrl ? `getrix://media?url=${encodeURIComponent(pageUrl)}` : "getrix://media";
+  return pageUrl && isHttpUrl(pageUrl)
+    ? `getrix://media?url=${encodeURIComponent(pageUrl)}`
+    : "getrix://media";
 }
 
 export function addDownload(
   params: AddDownloadParams,
   timeoutMs = 2800,
 ): Promise<DownloadRowLite> {
+  // Last-line scheme allowlist (finding 19) for every caller.
+  if (!isSendableManualUrl(params.url)) {
+    return Promise.reject(
+      new NmRequestError("unsupported_scheme", "Only web and magnet links can be sent.", false),
+    );
+  }
   return request<DownloadRowLite>("add_download", params, timeoutMs);
 }
 
@@ -201,6 +210,7 @@ export async function addBatch(
   // A shared filename would name every row identically (C-21); only
   // a single-URL batch may carry one. Chunked so a picker-sized
   // batch cannot exceed the 1 MiB NM frame (C-19).
+  urls = urls.filter((u) => isSendableManualUrl(u)).slice(0, 500);
   const { filename, ...rest } = shared;
   const merged: BatchResult = { added: [], failed: [] };
   const CHUNK = 200;
@@ -291,6 +301,7 @@ export async function mediaSupported(
   url: string,
   opts?: { live?: boolean; timeoutMs?: number },
 ): Promise<boolean> {
+  if (!isHttpUrl(url)) return false;
   try {
     const res = await request<{ supported?: boolean }>(
       "media_supported",
@@ -305,6 +316,11 @@ export async function mediaSupported(
 
 /** Asks the app to probe a page URL with yt-dlp (docs/05 §11, docs/06 §4). */
 export function mediaProbe(params: MediaProbeParams): Promise<MediaProbeResult> {
+  if (!isHttpUrl(params.url)) {
+    return Promise.reject(
+      new NmRequestError("unsupported_scheme", "Only web pages can be probed.", false),
+    );
+  }
   return request<MediaProbeResult>("media_probe", mediaProbePayload(params), 95000);
 }
 

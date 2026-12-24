@@ -76,3 +76,19 @@ test("zipDir is deterministic and sorted (C-20)", () => {
   assert.deepEqual(files, ["a.txt", "b.txt", "sub/c.txt"]);
   assert.equal(readFileSync(z1, "latin1"), readFileSync(z2, "latin1"));
 });
+
+test("validateManifest rejects fingerprinting/external surfaces (audit low)", () => {
+  const war = manifestForTarget("chrome", "direct", sources);
+  war.web_accessible_resources = [{ resources: ["locales/*.json"], matches: ["*://*/*"] }];
+  assert.throws(() => validateManifest("chrome", "direct", war, pkg.version), /web_accessible/);
+  const ext = manifestForTarget("chrome", "direct", sources);
+  ext.externally_connectable = { matches: ["*://*/*"] };
+  assert.throws(() => validateManifest("chrome", "direct", ext, pkg.version), /externally_connectable/);
+  for (const t of TARGETS) {
+    const m = manifestForTarget(t, "direct", sources);
+    assert.equal(m.web_accessible_resources, undefined, t);
+    assert.equal(m.permissions.includes("alarms"), false, `${t}: alarms optional`);
+    assert.ok(m.optional_permissions.includes("alarms"), t);
+    assert.ok(m.optional_permissions.includes("cookies"), t);
+  }
+});

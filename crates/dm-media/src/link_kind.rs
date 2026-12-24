@@ -66,11 +66,10 @@ pub fn is_file_host(host: &str) -> bool {
 /// Extensions that make a URL a direct file download regardless of
 /// host (a CDN `.mp4` on a media domain is a file, not a page).
 pub const DIRECT_EXTENSIONS: &[&str] = &[
-    "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "iso", "img", "dmg", "pkg", "exe", "msi",
-    "apk", "aab", "deb", "rpm", "appimage", "pdf", "epub", "mobi", "doc", "docx", "xls", "xlsx",
-    "ppt", "pptx", "csv", "txt", "mp3", "flac", "wav", "ogg", "m4a", "mp4", "mkv", "webm",
-    "mov", "avi", "jpg", "jpeg", "png", "gif", "webp", "svg", "bin", "dat", "ova", "vmdk",
-    "qcow2",
+    "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "iso", "img", "dmg", "pkg", "exe", "msi", "apk",
+    "aab", "deb", "rpm", "appimage", "pdf", "epub", "mobi", "doc", "docx", "xls", "xlsx", "ppt",
+    "pptx", "csv", "txt", "mp3", "flac", "wav", "ogg", "m4a", "mp4", "mkv", "webm", "mov", "avi",
+    "jpg", "jpeg", "png", "gif", "webp", "svg", "bin", "dat", "ova", "vmdk", "qcow2",
 ];
 
 fn url_path(url: &str) -> &str {
@@ -160,8 +159,14 @@ mod tests {
         // allowlist (Twitch) is a direct link, not media; in full
         // builds it is media. Instagram is media in both.
         #[cfg(feature = "play-safe")]
-        assert_eq!(classify_link("https://www.twitch.tv/videos/1"), LinkKind::Direct);
+        assert_eq!(
+            classify_link("https://www.twitch.tv/videos/1"),
+            LinkKind::Direct
+        );
         #[cfg(not(feature = "play-safe"))]
-        assert_eq!(classify_link("https://www.twitch.tv/videos/1"), LinkKind::Media);
+        assert_eq!(
+            classify_link("https://www.twitch.tv/videos/1"),
+            LinkKind::Media
+        );
     }
 }

@@ -186,19 +186,19 @@ export function validateManifest(target, channel, manifest, pkgVersion) {
   // Least-privilege allowlists (phase2 permissions audit): every
   // shipped permission is justified in PERMISSIONS.md against a
   // concrete API call in src/. Adding one must update both, not
-  // slip in via a manifest edit. cookies/notifications stay
+  // slip in via a manifest edit. cookies/notifications/alarms stay
   // optional (runtime-requested); nothing else may move to
   // optional either, because no runtime request flow exists for
   // the required set and takeover/native messaging would break.
   const ALLOWED_PERMS = new Set([
-    "alarms", "downloads", "contextMenus", "storage",
+    "downloads", "contextMenus", "storage",
     "nativeMessaging", "scripting", "webRequest", "sidePanel",
     "clipboardWrite",
   ]);
   for (const p of perms) {
     if (!ALLOWED_PERMS.has(p)) errors.push(`unjustified permission: ${p}`);
   }
-  const ALLOWED_OPTIONAL = new Set(["cookies", "notifications"]);
+  const ALLOWED_OPTIONAL = new Set(["cookies", "notifications", "alarms"]);
   for (const p of manifest.optional_permissions ?? []) {
     if (!ALLOWED_OPTIONAL.has(p)) {
       errors.push(`unjustified optional_permission: ${p}`);
@@ -214,21 +214,36 @@ export function validateManifest(target, channel, manifest, pkgVersion) {
   if (hostPerms.length !== 1 || hostPerms[0] !== "<all_urls>") {
     errors.push(`host_permissions must be exactly ["<all_urls>"], got ${JSON.stringify(hostPerms)}`);
   }
-  // Content script + web-accessible locales: http/https only.
-  // <all_urls> here would also inject into file:// pages if the
-  // user enables file-URL access; the pill has no file:// role.
+  // Content script: http/https only. <all_urls> here would also
+  // inject into file:// pages if the user enables file-URL
+  // access; the pill has no file:// role.
   for (const cs of manifest.content_scripts ?? []) {
     if (JSON.stringify(cs.matches ?? []) !== JSON.stringify(["*://*/*"])) {
       errors.push(`content_scripts matches must be ["*://*/*"], got ${JSON.stringify(cs.matches)}`);
     }
+    if (cs.world && cs.world !== "ISOLATED") {
+      errors.push(`content_scripts world must stay ISOLATED, got ${cs.world}`);
+    }
   }
-  for (const warEntry of manifest.web_accessible_resources ?? []) {
-    if (JSON.stringify(warEntry.matches ?? []) !== JSON.stringify(["*://*/*"])) {
-      errors.push(`web_accessible_resources matches must be ["*://*/*"], got ${JSON.stringify(warEntry.matches)}`);
-    }
-    for (const r of warEntry.resources ?? []) {
-      if (r !== "locales/*.json") errors.push(`unjustified web-accessible resource: ${r}`);
-    }
+  // No web-accessible resources at all (audit low): locales are
+  // served to content scripts by the background, so no site can
+  // fingerprint the extension by probing locale URLs.
+  if ((manifest.web_accessible_resources ?? []).length) {
+    errors.push("web_accessible_resources must be absent (fingerprinting)");
+  }
+  // No external messaging surface, no remote code / eval CSP, no
+  // update URL override, no sandbox pages.
+  if (manifest.externally_connectable) {
+    errors.push("externally_connectable must be absent");
+  }
+  if (manifest.update_url) errors.push("update_url must be absent");
+  if (manifest.sandbox) errors.push("sandbox must be absent");
+  const csp = JSON.stringify(manifest.content_security_policy ?? "");
+  if (/unsafe-eval|unsafe-inline|https?:\/\//.test(csp)) {
+    errors.push(`content_security_policy must not allow eval/inline/remote: ${csp}`);
+  }
+  if (manifest.declarative_net_request) {
+    errors.push("declarative_net_request is unjustified");
   }
   if (manifest.incognito !== "not_allowed") {
     errors.push("incognito must stay not_allowed (takeover must not run in private windows)");
@@ -244,10 +259,6 @@ export function validateManifest(target, channel, manifest, pkgVersion) {
     if (!manifest.sidebar_action) errors.push("missing sidebar_action");
   }
   if (channel === "store" && manifest.key) errors.push("store build must not carry key");
-  const war = JSON.stringify(manifest.web_accessible_resources ?? []);
-  if (!war.includes("locales/*.json")) {
-    errors.push("locales/*.json must be web-accessible (lazy i18n)");
-  }
   if (errors.length) {
     throw new Error(`manifest validation failed for ${target} (${channel}): ${errors.join("; ")}`);
   }

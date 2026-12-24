@@ -2,6 +2,12 @@
 [advisories]
 version = 2
 yanked = "deny"
+# CI gate (audit 2026-12-24 supply lows): advisories + licenses run in
+# CI on every push/PR (.github/workflows/ci.yml supply-chain job) and in
+# scripts/check. Unsound crates are denied outright; unmaintained ones
+# warn so they get reviewed instead of silently accumulating.
+unsound = "deny"
+unmaintained = "warn"
 ignore = [
   { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; retained transitively by Tauri serde_with, review upgrade before release", expiry = "2027-03-06" },
 ]

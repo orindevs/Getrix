@@ -22,8 +22,15 @@ import java.net.URI
  * In-app sign-in: a plain WebView the user logs into (YouTube or
  * any site). Getrix never sees the password — it only exports the
  * resulting cookies (see [LoginCookies]) when the user taps
- * "Save & done", or automatically on exit once a Google/YouTube
- * auth cookie exists / a previous export is being refreshed.
+ * "Save & done". There is no auto-export on exit.
+ *
+ * Origin safety (audit 2026-12-24 Medium 12): HTTPS only (an
+ * http:// start URL is upgraded, cleartext navigation and mixed
+ * content are blocked), the current host is always shown in the
+ * bar above the page, and navigation is host-locked to the start
+ * site (same registrable domain, plus Google/YouTube auth hosts
+ * for those logins) so a page cannot silently bounce the user to
+ * a look-alike phishing origin.
  *
  * Google rejects sign-in from WebViews that identify as embedded
  * ("disallowed_useragent"), so the UA is the stock WebView UA with
@@ -33,20 +40,27 @@ import java.net.URI
  */
 class LoginActivity : Activity() {
     private lateinit var webView: WebView
+    private lateinit var originView: TextView
     private var cookiesPath: String = ""
+    private var startHost: String = ""
     private val visitedHosts = LinkedHashSet<String>()
-    private var exported = false
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val startUrl = intent.getStringExtra(EXTRA_URL)
-            ?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
-            ?: "https://www.youtube.com/"
+        // HTTPS only: upgrade an http:// start URL, reject the rest.
+        val requested = intent.getStringExtra(EXTRA_URL)?.trim().orEmpty()
+        val startUrl = when {
+            requested.startsWith("https://") -> requested
+            requested.startsWith("http://") ->
+                "https://" + requested.removePrefix("http://")
+            else -> "https://www.youtube.com/"
+        }
         cookiesPath = intent.getStringExtra(EXTRA_COOKIES_PATH)
             ?.takeIf { it.isNotBlank() }
             ?: File(filesDir, "login-cookies/cookies.txt").absolutePath
-        hostOf(startUrl)?.let { visitedHosts.add(it) }
+        startHost = hostOf(startUrl) ?: ""
+        if (startHost.isNotEmpty()) visitedHosts.add(startHost)
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -75,6 +89,17 @@ class LoginActivity : Activity() {
         bar.addView(done)
         bar.addView(close)
         root.addView(bar)
+        // Always-visible origin: the user can see exactly which
+        // site is asking for their password.
+        originView = TextView(this).apply {
+            text = "Secure connection · $startHost"
+            textSize = 13f
+            setTextColor(Color.rgb(190, 175, 155))
+            setPadding(24, 0, 24, 12)
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+        }
+        root.addView(originView)
 
         webView = WebView(this).apply {
             layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
@@ -82,6 +107,13 @@ class LoginActivity : Activity() {
             settings.domStorageEnabled = true
             settings.databaseEnabled = true
             settings.cacheMode = WebSettings.LOAD_DEFAULT
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            @Suppress("DEPRECATION")
+            settings.saveFormData = false
+            settings.allowFileAccess = false
+            settings.allowContentAccess = false
+            settings.allowFileAccessFromFileURLs = false
+            settings.allowUniversalAccessFromFileURLs = false
             settings.userAgentString =
                 settings.userAgentString.replace("; wv)", ")")
             webChromeClient = WebChromeClient()
@@ -90,15 +122,39 @@ class LoginActivity : Activity() {
                     view: WebView,
                     request: WebResourceRequest,
                 ): Boolean {
-                    val scheme = request.url.scheme?.lowercase()
-                    // Only web navigation inside the login view;
-                    // app deep links (intent:, market:, ...) are
-                    // dropped instead of leaving the flow.
-                    return scheme != "http" && scheme != "https"
+                    val url = request.url
+                    val scheme = url.scheme?.lowercase()
+                    // HTTPS only, host-locked (see class doc). App
+                    // deep links (intent:, market:, ...) and
+                    // cleartext are dropped, never followed.
+                    if (scheme != "https") return true
+                    val host = url.host?.lowercase() ?: return true
+                    if (!isAllowedHost(host)) {
+                        Toast.makeText(
+                            this@LoginActivity,
+                            "Blocked sign-in navigation to $host",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                        return true
+                    }
+                    return false
+                }
+
+                override fun onPageStarted(
+                    view: WebView,
+                    url: String,
+                    favicon: android.graphics.Bitmap?,
+                ) {
+                    hostOf(url)?.let { host ->
+                        originView.text = "Secure connection · $host"
+                    }
                 }
 
                 override fun onPageFinished(view: WebView, url: String) {
-                    hostOf(url)?.let { visitedHosts.add(it) }
+                    hostOf(url)?.let { host ->
+                        if (isAllowedHost(host)) visitedHosts.add(host)
+                        originView.text = "Secure connection · $host"
+                    }
                     CookieManager.getInstance().flush()
                 }
             }
@@ -112,7 +168,6 @@ class LoginActivity : Activity() {
 
     private fun saveAndFinish() {
         val count = LoginCookies.export(this, cookiesPath, visitedHosts)
-        exported = count > 0
         Toast.makeText(
             this,
             when {
@@ -127,15 +182,8 @@ class LoginActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
-        // Refresh on exit when a sign-in clearly happened (auth
-        // cookie present) or this session already exported, so
-        // backing out after login still saves. Anonymous browsing
-        // before login never creates a cookies file.
-        if (!exported && cookiesPath.isNotBlank() &&
-            (File(cookiesPath).isFile || LoginCookies.hasAuthCookie(visitedHosts))
-        ) {
-            exported = LoginCookies.export(this, cookiesPath, visitedHosts) > 0
-        }
+        // No auto-export on exit (audit Medium 13): cookies leave
+        // the WebView only when the user taps "Save & done".
         if (::webView.isInitialized) webView.onPause()
     }
 
@@ -161,8 +209,44 @@ class LoginActivity : Activity() {
     private fun hostOf(url: String): String? =
         runCatching { URI(url).host?.lowercase() }.getOrNull()
 
+    /** Host lock: the start site (same registrable domain) plus,
+     *  for Google/YouTube logins, the auth hosts that flow needs. */
+    private fun isAllowedHost(host: String): Boolean {
+        if (startHost.isEmpty()) return false
+        if (registrableDomain(host) == registrableDomain(startHost)) return true
+        val googleFlow = registrableDomain(startHost) in
+            setOf("youtube.com", "youtube-nocookie.com", "google.com")
+        return googleFlow && host in GOOGLE_AUTH_HOSTS
+    }
+
     companion object {
         const val EXTRA_URL = "com.getrix.orin.LOGIN_URL"
         const val EXTRA_COOKIES_PATH = "com.getrix.orin.LOGIN_COOKIES_PATH"
+        private val GOOGLE_AUTH_HOSTS = setOf(
+            "accounts.google.com", "www.google.com", "google.com",
+            "www.youtube.com", "youtube.com", "m.youtube.com",
+            "music.youtube.com", "www.youtube-nocookie.com",
+            "youtube-nocookie.com",
+        )
+
+        /** Last two labels, three for common second-level suffixes
+         *  (co.uk, com.au, ...). Approximation, fail-closed enough
+         *  for a login host lock. */
+        internal fun registrableDomain(host: String): String {
+            val labels = host.lowercase().trimEnd('.').split('.')
+                .filter { it.isNotEmpty() }
+            if (labels.size <= 2) return labels.joinToString(".")
+            val secondLevel = setOf(
+                "co", "com", "org", "net", "ac", "gov", "edu",
+            )
+            return if (labels[labels.size - 2] in secondLevel &&
+                labels.last().length == 2
+            ) {
+                labels.takeLast(3).joinToString(".")
+            } else {
+                labels.takeLast(2).joinToString(".")
+            }
+        }
     }
+
 }

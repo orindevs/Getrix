@@ -20,7 +20,7 @@ abstract class BuildTask : DefaultTask() {
     var target: String? = null
     @Input
     var release: Boolean? = null
-    // Getrix distribution flavor: "full" | "play" (null = stock Tauri).
+    // Getrix distribution flavor: "full" | "play" (null = play-safe).
     @Input
     var flavor: String? = null
 
@@ -60,8 +60,19 @@ abstract class BuildTask : DefaultTask() {
         val release = release ?: throw GradleException("release cannot be null")
         val args = listOf("../../../android-phase1/tools/node_modules/.bin/tauri", "android", "android-studio-script");
 
+        // Fail closed (audit Medium 29, Android part): an unset or
+        // unknown flavor defaults to play-safe, never full. The
+        // full build sets flavor="full" explicitly per Gradle
+        // variant in RustPlugin, so it is unaffected.
+        val effectiveFlavor = when (flavor?.lowercase()) {
+            "full" -> "full"
+            "play", null -> "play"
+            else -> throw GradleException(
+                "Unknown Getrix flavor '$flavor' (expected full|play)",
+            )
+        }
         execOperations.exec {
-            flavor?.let { environment("GETRIX_FLAVOR", it) }
+            environment("GETRIX_FLAVOR", effectiveFlavor)
             workingDir(File(projectDir, rootDirRel))
             executable(executable)
             args(args)

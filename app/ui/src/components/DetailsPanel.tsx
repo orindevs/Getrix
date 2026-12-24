@@ -6,7 +6,7 @@ import { useStore } from "../lib/store";
 import { headerNames } from "../lib/headerPrivacy";
 import { privateUrlSummary } from "../lib/urlPrivacy";
 import { plainError } from "../lib/plainError";
-import { errText, getTransport } from "../lib/transport";
+import { errText, getTransport, isDeveloperDetail } from "../lib/transport";
 import type { RuleRow, ViewDownload } from "../lib/types";
 import { Button, IconButton } from "./Button";
 import { ChevronDownIcon, CopyIcon, FolderIcon, OpenIcon, PauseIcon, PlayIcon, RetryIcon, XIcon } from "./icons";
@@ -252,7 +252,7 @@ export function DetailsPanel({ download, onClose }: { download: ViewDownload; on
                 {download.state === "failed" && download.error ? (
                   <>
                     <DlRow label="Error" value={`${plainError(download.error).title} — ${plainError(download.error).detail}`} error />
-                    {plainError(download.error).technical ? (
+                    {isDeveloperDetail() && plainError(download.error).technical ? (
                       <DlRow label="Technical detail" value={plainError(download.error).technical} />
                     ) : null}
                   </>

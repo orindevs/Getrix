@@ -42,6 +42,9 @@ pub enum StoreError {
     /// Invalid argument or integrity problem.
     #[error("invalid: {0}")]
     Invalid(String),
+    /// The database file could not be created/accessed.
+    #[error("Getrix could not open its database; check that the data folder exists and is writable ({0})")]
+    Io(#[from] std::io::Error),
 }
 
 /// Result alias.
@@ -111,6 +114,12 @@ impl StoreError {
                 format!("cannot move a download from {from} to {to}"),
             ),
             StoreError::Invalid(m) => DmError::new("invalid", m.clone()),
+            StoreError::Io(_) => DmError {
+                code: "database_unavailable".into(),
+                message: self.to_string(),
+                retryable: false,
+                hint: Some("check the data folder permissions".into()),
+            },
         }
     }
 }
@@ -871,13 +880,48 @@ impl Store {
     /// Opens (creating if needed) the database at `path`, applies pending
     /// migrations and ensures a default queue exists.
     pub fn open(path: &Path) -> Result<Self> {
-        let conn = Connection::open(path)?;
-        // The DB can hold signed URLs and header JSON: owner-only (C28).
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        // The DB can hold signed URLs and header JSON: owner-only.
+        // Pre-create with 0600 (create_new, never following a
+        // planted symlink) so there is no window where SQLite has
+        // created it with default permissions and we chmod after;
+        // an existing file is tightened before SQLite writes to it.
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(invalid(
+                    "database path is a symbolic link; refusing to open it",
+                ));
+            }
+            Ok(_) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                // A concurrent creator winning the race is fine; the
+                // symlink check above ran first either way.
+                match opts.open(path) {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(StoreError::Io(e)),
+                }
+            }
+            Err(e) => return Err(StoreError::Io(e)),
         }
+        // No CREATE flag: the file exists by now, and opening a
+        // foreign database must not create sidecars for it.
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
         let store = Self::init(conn)?;
         // WAL sidecars hold the same signed URLs/headers as the main
         // file; keep them owner-only too (they are created by init).
@@ -903,10 +947,10 @@ impl Store {
     }
 
     fn init(conn: Connection) -> Result<Self> {
-        conn.execute_batch(
-            "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; \
-             PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;",
-        )?;
+        // Identity checks run BEFORE any mutating pragma: setting
+        // journal_mode=WAL on a foreign database would modify it
+        // (and create -wal/-shm sidecars) before we refuse it.
+        conn.execute_batch("PRAGMA busy_timeout=5000;")?;
         // Refuse foreign/corrupt databases with a clear error instead of
         // adopting them or failing later per-query (C41).
         let app_id: i64 = conn.query_row("PRAGMA application_id", [], |r| r.get(0))?;
@@ -928,6 +972,11 @@ impl Store {
             ));
         }
         let user_version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if user_version > SCHEMA_VERSION {
+            return Err(StoreError::Invalid(format!(
+                "database schema v{user_version} is newer than supported v{SCHEMA_VERSION}"
+            )));
+        }
         if user_version == 0 && app_id == 0 {
             let tables: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
@@ -940,6 +989,12 @@ impl Store {
                 ));
             }
         }
+        // Ours (or a fresh/legacy database): now apply the
+        // mutating pragmas and stamp the application id.
+        conn.execute_batch(
+            "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; \
+             PRAGMA synchronous=FULL;",
+        )?;
         conn.pragma_update(None, "application_id", GETRIX_APP_ID)?;
         let mut store = Self { conn };
         store.migrate()?;
@@ -3640,6 +3695,44 @@ mod tests {
         assert!(!store.auto_resume().unwrap());
         store.set_setting("auto_resume", "1").unwrap();
         assert!(store.auto_resume().unwrap());
+    }
+
+    #[test]
+    fn foreign_sqlite_refused_without_mutation_and_symlink_refused() {
+        let base = std::env::temp_dir().join(format!(
+            "getrix-store-foreign-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let foreign = base.join("other.db");
+        {
+            let conn = rusqlite::Connection::open(&foreign).unwrap();
+            conn.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1);")
+                .unwrap();
+        }
+        let before = std::fs::read(&foreign).unwrap();
+        assert!(Store::open(&foreign).is_err());
+        assert_eq!(
+            std::fs::read(&foreign).unwrap(),
+            before,
+            "foreign DB mutated"
+        );
+        assert!(!base.join("other.db-wal").exists(), "wal sidecar created");
+        #[cfg(unix)]
+        {
+            let link = base.join("link.db");
+            std::os::unix::fs::symlink(&foreign, &link).unwrap();
+            assert!(Store::open(&link).is_err());
+            // Fresh DB is owner-only from creation.
+            let fresh = base.join("fresh.db");
+            let store = Store::open(&fresh).unwrap();
+            drop(store);
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

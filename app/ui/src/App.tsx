@@ -30,6 +30,8 @@ import { Button } from "./components/Button";
 import { hostOf, parseSizeInput } from "./lib/format";
 import { resolveThemePref, useStore } from "./lib/store";
 import { errText, getTransport } from "./lib/transport";
+import { csvCell } from "./lib/csv";
+import { clearThumbnailCache } from "./lib/thumbCache";
 import type { SidebarFilter, ViewDownload, ViewName } from "./lib/types";
 
 // ---------- search query language (docs/04 §4.2) ----------
@@ -407,7 +409,7 @@ export default function App() {
       onConfirm: () => {
         void getTransport()
           .command("history_clear", {})
-          .then(() => toast.success("History cleared"))
+          .then(() => { clearThumbnailCache(); toast.success("History cleared"); })
           .catch((e) => toast.error(errText(e)));
       },
     });

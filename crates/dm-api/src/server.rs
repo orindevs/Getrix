@@ -19,7 +19,9 @@ use crate::manager::{AddParams, DownloadManager};
 use crate::{Envelope, MAX_MESSAGE_BYTES, PROTOCOL_VERSION};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use dm_core::{DmError, DownloadState, PatternType};
-use dm_engine::probe::{probe, probe_client_with_proxy};
+use dm_engine::probe::{
+    probe, probe_client_with_proxy_guarded, send_following_redirects, url_needs_ssrf_guard,
+};
 use dm_store::{ListFilter, Store};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -1197,6 +1199,82 @@ pub fn dispatch_command_for_caller(
     Ok(result)
 }
 
+/// Non-desktop callers must not see or act on private rows.
+/// Unknown and private ids are indistinguishable (no oracle).
+fn ensure_row_visible(manager: &DownloadManager, caller: Caller, id: &str) -> Result<(), DmError> {
+    if caller == Caller::Desktop {
+        return Ok(());
+    }
+    match manager.get_row(id) {
+        Ok(row) if !row.private => Ok(()),
+        _ => Err(DmError::new("not_found", "download not found")),
+    }
+}
+
+/// Duplicate-add oracle: a non-desktop caller probing a URL that
+/// is already downloading privately must learn neither that it
+/// exists nor its row id. Public duplicates keep the useful
+/// duplicate signal (the row is visible to that caller anyway).
+fn scrub_duplicate(manager: &DownloadManager, caller: Caller, e: DmError) -> DmError {
+    if caller == Caller::Desktop || e.code != "duplicate" {
+        return e;
+    }
+    let private_hit = e
+        .hint
+        .as_deref()
+        .and_then(|id| manager.get_row(id).ok())
+        .is_some_and(|row| row.private);
+    if private_hit {
+        DmError::new("invalid", "This link could not be added.")
+    } else {
+        e
+    }
+}
+
+/// Auxiliary windows may only save into folders the user already
+/// configured in the main window (default folder or a category
+/// folder, or a subfolder of one) — never an arbitrary path a
+/// compromised tray/add-dialog webview invents.
+fn validate_aux_save_path(
+    manager: &DownloadManager,
+    caller: Caller,
+    p: &Value,
+) -> Result<(), DmError> {
+    if caller != Caller::Auxiliary {
+        return Ok(());
+    }
+    let Some(raw) = p.get("save_path").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    if raw.is_empty() {
+        return Ok(());
+    }
+    let wanted = Path::new(raw);
+    let store = manager.store().lock().unwrap_or_else(|e| e.into_inner());
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(default) = crate::normalize_save_path(store.default_save_path().ok()) {
+        roots.push(std::path::PathBuf::from(default));
+    } else {
+        roots.push(std::path::PathBuf::from(crate::default_download_dir()));
+    }
+    if let Ok(cats) = store.list_categories() {
+        for cat in cats {
+            if let Some(path) = cat.save_path.filter(|s| !s.is_empty()) {
+                roots.push(std::path::PathBuf::from(path));
+            }
+        }
+    }
+    if roots.iter().any(|root| wanted.starts_with(root)) {
+        Ok(())
+    } else {
+        Err(DmError::new(
+            "forbidden",
+            "save folder is not one of the configured download folders",
+        )
+        .with_hint("choose the folder in the main Getrix window"))
+    }
+}
+
 fn dispatch_inner(
     manager: &DownloadManager,
     caller: Caller,
@@ -1312,6 +1390,7 @@ fn dispatch_inner(
             }
         }
         "torrent_add_magnet" => {
+            validate_aux_save_path(manager, caller, p)?;
             let magnet = req_str(p, "magnet")?;
             let mut payload = p.clone();
             payload["url"] = json!(magnet);
@@ -1329,6 +1408,7 @@ fn dispatch_inner(
             ));
         }
         "torrent_add_file" => {
+            validate_aux_save_path(manager, caller, p)?;
             let encoded = req_str(p, "metainfo_base64")?;
             if encoded.len() > MAX_TORRENT_PREVIEW_BYTES.div_ceil(3) * 4 {
                 return Err(invalid("torrent file exceeds 512 KiB"));
@@ -1372,13 +1452,26 @@ fn dispatch_inner(
                     DmError::new("invalid_proxy", format!("invalid proxy setting: {e}"))
                 })?
             };
-            let client =
-                probe_client_with_proxy(proxy.as_deref()).map_err(|e| e.to_dm_error())?;
-            let mut resp = client
-                .get(&url)
-                .send()
-                .and_then(|r| r.error_for_status())
-                .map_err(|e| DmError::new("fetch_failed", format!("could not fetch .torrent file: {}", e.without_url())))?;
+            let client = probe_client_with_proxy_guarded(proxy.as_deref(), true)
+                .map_err(|e| e.to_dm_error())?;
+            let mut resp = send_following_redirects(
+                &client,
+                reqwest::Method::GET,
+                &url,
+                &[],
+                &[],
+                true,
+            )
+            .and_then(|r| {
+                r.error_for_status()
+                    .map_err(|e| dm_engine::EngineError::Probe(e.without_url().to_string()))
+            })
+            .map_err(|e| {
+                DmError::new(
+                    "fetch_failed",
+                    format!("could not fetch .torrent file: {e}"),
+                )
+            })?;
             check_not_private_host(resp.url().as_str())?;
             let mut raw = Vec::new();
             resp.by_ref()
@@ -1403,9 +1496,12 @@ fn dispatch_inner(
             ));
         }
         "add_download" => {
+            validate_aux_save_path(manager, caller, p)?;
             let mut params = parse_add_params(p)?;
             apply_private_default(manager, caller, p, &mut params);
-            let row = manager.add_download(&params)?;
+            let row = manager
+                .add_download(&params)
+                .map_err(|e| scrub_duplicate(manager, caller, e))?;
             Ok(json!(row))
         }
         "add_batch" => {
@@ -1418,6 +1514,7 @@ fn dispatch_inner(
                     "urls must contain 1..={MAX_BATCH_URLS} entries"
                 )));
             }
+            validate_aux_save_path(manager, caller, p)?;
             let mut added = Vec::new();
             let mut failed = Vec::new();
             for u in urls {
@@ -1431,6 +1528,7 @@ fn dispatch_inner(
                 match manager.add_download(&params) {
                     Ok(row) => added.push(json!(row)),
                     Err(e) => {
+                        let e = scrub_duplicate(manager, caller, e);
                         // Duplicates carry the existing row id so the dialog
                         // can focus it instead of treating it as a failure.
                         let is_dup = e.code == "duplicate";
@@ -1485,14 +1583,28 @@ fn dispatch_inner(
         }
         "torrent_remove" => {
             let id = req_str(p, "id")?;
+            ensure_row_visible(manager, caller, &id)?;
             manager.remove(&id, strict_opt_bool(p, "delete_files")?.unwrap_or(false))?;
             Ok(json!({"removed":true,"id":id}))
         }
-        "pause" => Ok(json!(manager.pause(&req_str(p, "id")?)?)),
-        "resume" | "retry" => Ok(json!(manager.resume(&req_str(p, "id")?)?)),
-        "cancel" => Ok(json!(manager.cancel(&req_str(p, "id")?)?)),
+        "pause" => {
+            let id = req_str(p, "id")?;
+            ensure_row_visible(manager, caller, &id)?;
+            Ok(json!(manager.pause(&id)?))
+        }
+        "resume" | "retry" => {
+            let id = req_str(p, "id")?;
+            ensure_row_visible(manager, caller, &id)?;
+            Ok(json!(manager.resume(&id)?))
+        }
+        "cancel" => {
+            let id = req_str(p, "id")?;
+            ensure_row_visible(manager, caller, &id)?;
+            Ok(json!(manager.cancel(&id)?))
+        }
         "remove" => {
             let id = req_str(p, "id")?;
+            ensure_row_visible(manager, caller, &id)?;
             manager.remove(&id, strict_opt_bool(p, "delete_file")?.unwrap_or(false))?;
             Ok(json!({"removed": true, "id": id}))
         }
@@ -1607,6 +1719,7 @@ fn dispatch_inner(
         }
         "get_details" => {
             let id = req_str(p, "id")?;
+            ensure_row_visible(manager, caller, &id)?;
             let row = manager.get_row(&id)?;
             let store = manager.store().lock().unwrap_or_else(|e| e.into_inner());
             let segments = store.list_segments(&id).map_err(|e| e.to_dm_error())?;
@@ -1632,8 +1745,11 @@ fn dispatch_inner(
                     DmError::new("invalid_proxy", format!("invalid proxy setting: {e}"))
                 })?
             };
-            let client =
-                probe_client_with_proxy(proxy.as_deref()).map_err(|e| e.to_dm_error())?;
+            let client = probe_client_with_proxy_guarded(
+                proxy.as_deref(),
+                url_needs_ssrf_guard(&url),
+            )
+            .map_err(|e| e.to_dm_error())?;
             let probed = probe(&url, &client).map_err(|e| e.to_dm_error())?;
             Ok(json!({
                 "final_url": probed.final_url,
@@ -1647,7 +1763,7 @@ fn dispatch_inner(
         }
         "get_settings" => {
             let full = settings_payload(manager)?;
-            Ok(if caller == Caller::Extension {
+            Ok(if matches!(caller, Caller::Extension | Caller::Auxiliary) {
                 extension_settings_subset(&full)
             } else {
                 full
@@ -2095,7 +2211,7 @@ fn dispatch_inner(
                 })
                 .map_err(|e| e.to_dm_error())?
                 .into_iter()
-                .filter(|r| r.url == url)
+                .filter(|r| r.url == url && (caller == Caller::Desktop || !r.private))
                 .map(|r| json!(r))
                 .collect::<Vec<_>>();
             Ok(json!({ "items": items }))
@@ -2307,7 +2423,8 @@ fn site_grab(manager: &DownloadManager, p: &Value) -> Result<Value, DmError> {
         crate::configured_proxy(&store)
             .map_err(|e| DmError::new("invalid_proxy", format!("invalid proxy setting: {e}")))?
     };
-    let client = probe_client_with_proxy(proxy.as_deref()).map_err(|e| e.to_dm_error())?;
+    let client =
+        probe_client_with_proxy_guarded(proxy.as_deref(), true).map_err(|e| e.to_dm_error())?;
     // Known file hosts (MediaFire, Drive, Dropbox, GoFile, ...):
     // resolve the share link to direct file(s). Scraping the share
     // page only ever yielded navigation links / HTML.
@@ -2322,17 +2439,19 @@ fn site_grab(manager: &DownloadManager, p: &Value) -> Result<Value, DmError> {
             }));
         }
     }
-    let mut resp = client
-        .get(&url)
-        .header("Accept", "text/html,application/xhtml+xml")
-        .send()
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| {
-            DmError::new(
-                "fetch_failed",
-                format!("could not fetch page: {}", e.without_url()),
-            )
-        })?;
+    let mut resp = send_following_redirects(
+        &client,
+        reqwest::Method::GET,
+        &url,
+        &[("Accept".into(), "text/html,application/xhtml+xml".into())],
+        &[],
+        true,
+    )
+    .and_then(|r| {
+        r.error_for_status()
+            .map_err(|e| dm_engine::EngineError::Probe(e.without_url().to_string()))
+    })
+    .map_err(|e| DmError::new("fetch_failed", format!("could not fetch page: {e}")))?;
     let final_url = resp.url().as_str().to_owned();
     check_not_private_host(&final_url)?;
     if let Some(ct) = resp
@@ -2386,9 +2505,8 @@ fn resolved_item_json(f: &dm_grabber::resolvers::ResolvedFile) -> Value {
         url::Url::parse(&f.url)
             .ok()
             .and_then(|u| {
-                u.path_segments().and_then(|seg| {
-                    seg.filter(|s| !s.is_empty()).next_back().map(str::to_owned)
-                })
+                u.path_segments()
+                    .and_then(|seg| seg.filter(|s| !s.is_empty()).next_back().map(str::to_owned))
             })
             .map(|seg| percent_decode(&seg))
             .filter(|n| !n.is_empty())
@@ -2859,6 +2977,10 @@ fn settings_payload(manager: &DownloadManager) -> Result<Value, DmError> {
             .filter(|n| (0..=36_500).contains(n))
             .unwrap_or(0),
         "ui_language": read("ui_language").unwrap_or_default(),
+        // Managed-component (yt-dlp/deno/ffmpeg) background
+        // auto-update opt-out; default on (existing behaviour),
+        // manual install/check always remain available.
+        "components_auto_update": read("components_auto_update").as_deref() != Some("0"),
         // Validated at save time; a corrupt stored value reads as
         // off here but fails closed at dispatch (configured_proxy).
         "proxy_url": dm_core::proxy::proxy_setting(read("proxy_url").as_deref())
@@ -2967,6 +3089,15 @@ fn apply_settings(
                     .ok_or_else(|| invalid("auto_extract must be a boolean"))?;
                 writes.push(("auto_extract", if b { "1".into() } else { "0".into() }));
             }
+            "components_auto_update" => {
+                let b = value
+                    .as_bool()
+                    .ok_or_else(|| invalid("components_auto_update must be a boolean"))?;
+                writes.push((
+                    "components_auto_update",
+                    if b { "1".into() } else { "0".into() },
+                ));
+            }
             "history_retention_days" => {
                 let n = value
                     .as_i64()
@@ -3000,7 +3131,7 @@ fn apply_settings(
             }
             other => {
                 return Err(invalid(format!("unknown setting: {other}"))
-                    .with_hint("supported: auto_resume, max_parallel, global_speed_limit_bps, media_speed_limit_bps, ui_private_mode, default_connections, default_save_path, on_complete, auto_extract, history_retention_days, torrent_listen_port, torrent_dht_enabled, ui_language, proxy_url"));
+                    .with_hint("supported: auto_resume, max_parallel, global_speed_limit_bps, media_speed_limit_bps, ui_private_mode, default_connections, default_save_path, on_complete, auto_extract, history_retention_days, torrent_listen_port, torrent_dht_enabled, ui_language, proxy_url, components_auto_update"));
             }
         }
     }
@@ -3049,6 +3180,12 @@ pub enum Caller {
     Extension,
     /// Loopback token client (dm-cli / REST).
     Cli,
+    /// Auxiliary Tauri windows (tray popup, add dialog). These run
+    /// web content that is not the main window; they get only the
+    /// commands their UI needs, never full Desktop authority
+    /// (no private rows, no proxy credentials, no arbitrary
+    /// save_path, no settings writes).
+    Auxiliary,
 }
 
 fn forbidden(cmd: &str) -> DmError {
@@ -3109,9 +3246,19 @@ pub(crate) fn check_not_private_host(url: &str) -> Result<(), DmError> {
     };
     let host_lower = host.to_ascii_lowercase();
     let blocked_name = host_lower == "localhost"
-        || host_lower.ends_with(".localhost")
-        || host_lower.ends_with(".local")
-        || host_lower.ends_with(".internal");
+        || !host_lower.contains('.')
+        || [
+            ".localhost",
+            ".local",
+            ".internal",
+            ".intranet",
+            ".corp",
+            ".home",
+            ".lan",
+            ".home.arpa",
+        ]
+        .iter()
+        .any(|suffix| host_lower.ends_with(suffix));
     let blocked_ip = host
         .trim_matches(['[', ']'])
         .parse::<std::net::IpAddr>()
@@ -3282,6 +3429,81 @@ fn authorize(caller: Caller, cmd: &str, p: &Value) -> Result<(), DmError> {
                 // Answered by dm-nmhost itself; never forwarded. Listed
                 // so the allowlist is the complete extension surface.
                 "hello" | "ping" | "open_app" => {}
+                _ => return Err(forbidden(cmd)),
+            }
+            Ok(())
+        }
+        Caller::Auxiliary => {
+            // Tray popup + add dialog surface only. save_path is
+            // field-allowed here but value-checked in dispatch
+            // against configured folders (authorize has no store).
+            const ADD_FIELDS: &[&str] = &[
+                "url",
+                "save_path",
+                "filename",
+                "category_id",
+                "queue_id",
+                "connections",
+                "speed_limit_bps",
+                "priority",
+                "referer",
+                "headers",
+                "private",
+            ];
+            match cmd {
+                "add_download" => {
+                    keys_subset(p, ADD_FIELDS, cmd)?;
+                    check_url_field(p, "url", 65_536)?;
+                }
+                "add_batch" => {
+                    let mut fields = ADD_FIELDS.to_vec();
+                    fields.push("urls");
+                    keys_subset(p, &fields, cmd)?;
+                    let urls = p
+                        .get("urls")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| invalid("urls must be an array"))?;
+                    if urls.is_empty() || urls.len() > MAX_BATCH_URLS {
+                        return Err(invalid(format!(
+                            "urls must contain 1..={MAX_BATCH_URLS} entries"
+                        )));
+                    }
+                }
+                "torrent_add_magnet" => {
+                    let mut fields = ADD_FIELDS.to_vec();
+                    fields.extend([
+                        "magnet",
+                        "torrent_file_priorities",
+                        "torrent_limits",
+                        "torrent_sequential",
+                        "torrent_start_paused",
+                    ]);
+                    keys_subset(p, &fields, cmd)?;
+                    check_url_field(p, "magnet", 65_536)?;
+                }
+                "torrent_add_file" => {
+                    let mut fields = ADD_FIELDS.to_vec();
+                    fields.extend([
+                        "metainfo_base64",
+                        "torrent_file_priorities",
+                        "torrent_limits",
+                        "torrent_sequential",
+                        "torrent_start_paused",
+                    ]);
+                    keys_subset(p, &fields, cmd)?;
+                }
+                "pause" | "resume" => keys_subset(p, &["id"], cmd)?,
+                "probe_url" | "lookup_source" => {
+                    keys_subset(p, &["url"], cmd)?;
+                    check_http_url(p, "url")?;
+                }
+                "media_supported" => {
+                    keys_subset(p, &["url", "live"], cmd)?;
+                    check_http_url(p, "url")?;
+                }
+                "get_settings" | "queue_list" | "category_list" | "rule_list" => {
+                    keys_subset(p, &[], cmd)?
+                }
                 _ => return Err(forbidden(cmd)),
             }
             Ok(())
@@ -3557,6 +3779,85 @@ mod tests {
                 dispatch_command_for_caller(&mgr, Caller::Extension, cmd, &json!({})).unwrap_err();
             assert_eq!(err.code, "forbidden", "{cmd}");
         }
+    }
+
+    #[test]
+    fn auxiliary_windows_get_no_desktop_authority() {
+        let mgr = manager();
+        // Privileged commands are forbidden outright.
+        for cmd in [
+            "remove",
+            "set_settings",
+            "get_details",
+            "list",
+            "site_grab",
+            "components_install",
+            "media_download",
+            "history_search",
+            "remote_pair_begin",
+        ] {
+            let err =
+                dispatch_command_for_caller(&mgr, Caller::Auxiliary, cmd, &json!({})).unwrap_err();
+            assert_eq!(err.code, "forbidden", "{cmd}");
+        }
+        // Settings are the redacted subset (no proxy credentials).
+        dispatch_command(
+            &mgr,
+            "set_settings",
+            &json!({"values": {"proxy_url": "socks5h://user:SECRET@127.0.0.1:1080"}}),
+        )
+        .unwrap();
+        let settings =
+            dispatch_command_for_caller(&mgr, Caller::Auxiliary, "get_settings", &json!({}))
+                .unwrap();
+        assert!(settings.get("proxy_url").is_none(), "{settings}");
+        assert!(settings.get("default_save_path").is_some());
+        // Arbitrary save_path is refused; configured default is fine
+        // (authorize-level only here, no download is started).
+        let err = dispatch_command_for_caller(
+            &mgr,
+            Caller::Auxiliary,
+            "add_download",
+            &json!({"url": "https://example.com/f.zip", "save_path": "/etc/cron.d"}),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "forbidden");
+        // Private rows: invisible and unactionable, and duplicate
+        // adds do not reveal existence or id.
+        let private_id = {
+            let store = mgr.store().lock().unwrap_or_else(|e| e.into_inner());
+            let mut nd = dm_store::NewDownload::direct("https://example.com/secret.zip", "/tmp");
+            nd.private = true;
+            store.insert_download(&nd).unwrap().id
+        };
+        for cmd in ["pause", "resume"] {
+            let err = dispatch_command_for_caller(
+                &mgr,
+                Caller::Auxiliary,
+                cmd,
+                &json!({"id": private_id}),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "not_found", "{cmd}");
+        }
+        let lookup = dispatch_command_for_caller(
+            &mgr,
+            Caller::Auxiliary,
+            "lookup_source",
+            &json!({"url": "https://example.com/secret.zip"}),
+        )
+        .unwrap();
+        assert_eq!(lookup["items"].as_array().unwrap().len(), 0);
+        let err = dispatch_command_for_caller(
+            &mgr,
+            Caller::Extension,
+            "add_download",
+            &json!({"url": "https://example.com/secret.zip"}),
+        )
+        .unwrap_err();
+        assert_ne!(err.code, "duplicate");
+        assert!(err.hint.is_none());
+        assert!(!err.message.contains(&private_id));
     }
 
     #[test]

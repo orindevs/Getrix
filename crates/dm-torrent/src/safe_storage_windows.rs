@@ -7,13 +7,44 @@ use fs_at::{OpenOptions, OpenOptionsWriteMode};
 use std::{
     collections::HashSet,
     fs::File,
-    os::windows::fs::{FileExt, OpenOptionsExt},
+    os::windows::{
+        ffi::OsStrExt,
+        fs::{FileExt, OpenOptionsExt},
+    },
     path::{Component, Path, PathBuf},
 };
 
 const REPARSE: u64 = 0x400; // FILE_ATTRIBUTE_REPARSE_POINT
 const OPEN_REPARSE: u32 = 0x0020_0000; // FILE_FLAG_OPEN_REPARSE_POINT
 const BACKUP_SEMANTICS: u32 = 0x0200_0000; // FILE_FLAG_BACKUP_SEMANTICS
+/// Free bytes on the volume holding `path` (GetDiskFreeSpaceExW).
+fn free_bytes_of(path: &Path) -> Option<u64> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            directory: *const u16,
+            free_available: *mut u64,
+            total: *mut u64,
+            total_free: *mut u64,
+        ) -> i32;
+    }
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut available: u64 = 0;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(available)
+}
+
 fn fail(e: impl std::fmt::Display) -> TorrentError {
     TorrentError::Failed(e.to_string())
 }
@@ -213,6 +244,14 @@ impl SafeFiles {
             removal: std::sync::Mutex::new(RemovalProgress::default()),
         };
         if prepare {
+            if !resume {
+                crate::metainfo::check_prepare_fits(
+                    &this.layout,
+                    selected,
+                    free_bytes_of(path),
+                    None,
+                )?;
+            }
             this.prepare(resume, selected)?;
         }
         Ok(this)
@@ -361,6 +400,44 @@ impl SafeFiles {
         }
         Ok(())
     }
+    /// Open a layout file only if it already exists (no creation,
+    /// no length preparation). `Ok(None)` = missing.
+    fn file_existing(&self, index: usize) -> Result<Option<File>, TorrentError> {
+        let info = self
+            .layout
+            .files
+            .get(index)
+            .ok_or_else(|| reject("unknown file"))?;
+        let mut parent = self.root.try_clone().map_err(fail)?;
+        for part in &info.path[..info.path.len() - 1] {
+            parent = match child_dir(&parent, part.as_ref()) {
+                Ok(dir) => dir,
+                Err(e) => {
+                    // Missing parent directory = file cannot exist.
+                    let text = e.to_string();
+                    if text.contains("os error 2") || text.contains("os error 3") {
+                        return Ok(None);
+                    }
+                    return Err(e);
+                }
+            };
+        }
+        let name = info.path.last().expect("validated path");
+        let mut options = OpenOptions::default();
+        options
+            .read(true)
+            .write(OpenOptionsWriteMode::Write)
+            .follow(false);
+        match options.open_at(&parent, name) {
+            Ok(file) => {
+                check_file(&file)?;
+                Ok(Some(file))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(fail(e)),
+        }
+    }
+
     pub fn remove_known_files(&self) -> Result<(), TorrentError> {
         // Missing files are already removed (C22 parity with Linux).
         self.remove_known_files_impl()
@@ -387,8 +464,16 @@ impl SafeFiles {
             if progress.files.contains(&i) {
                 continue;
             }
-            match self.file(i, 0, 0) {
-                Ok(checked) => drop(checked),
+            // Medium-8: deletion must never create the file it is
+            // about to delete (the old path lazily created skipped
+            // files at full declared length first). Open existing
+            // only; a missing file is already removed.
+            match self.file_existing(i) {
+                Ok(Some(checked)) => drop(checked),
+                Ok(None) => {
+                    progress.files.insert(i);
+                    continue;
+                }
                 Err(e) if missing(&e) => {
                     progress.files.insert(i);
                     continue;

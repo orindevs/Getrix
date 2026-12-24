@@ -75,7 +75,17 @@ object AndroidSystem {
     fun clipboardSetText(context: Context, text: String): Boolean {
         val cm = context.getSystemService(ClipboardManager::class.java) ?: return false
         return runCatching {
-            cm.setPrimaryClip(ClipData.newPlainText("Getrix", text))
+            val clip = ClipData.newPlainText("Getrix", text)
+            // Mark sensitive (links may carry tokens): hides the
+            // content from the clipboard preview on Android 13+.
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                clip.description.extras = android.os.PersistableBundle().apply {
+                    putBoolean(
+                        android.content.ClipDescription.EXTRA_IS_SENSITIVE, true,
+                    )
+                }
+            }
+            cm.setPrimaryClip(clip)
             true
         }.getOrDefault(false)
     }
@@ -201,6 +211,14 @@ object AndroidSystem {
             .setContentTitle(title.ifEmpty { "Download complete" })
             .setContentText("Download complete — tap to open")
             .setAutoCancel(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(
+                NotificationCompat.Builder(context, CHANNEL_DONE)
+                    .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                    .setContentTitle("Getrix")
+                    .setContentText("Download complete")
+                    .build(),
+            )
             .setContentIntent(pending)
         // Real thumbnail as large icon when we can make one.
         runCatching {
@@ -280,6 +298,14 @@ object AndroidSystem {
             .setSmallIcon(android.R.drawable.stat_notify_error)
             .setContentTitle(title.ifEmpty { "Download failed" })
             .setAutoCancel(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(
+                NotificationCompat.Builder(context, CHANNEL_FAILED)
+                    .setSmallIcon(android.R.drawable.stat_notify_error)
+                    .setContentTitle("Getrix")
+                    .setContentText("Download failed")
+                    .build(),
+            )
             .setContentIntent(openApp)
         if (downloadId.isNotEmpty()) {
             // Retry only for a real download id. An empty id means

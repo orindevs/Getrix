@@ -108,7 +108,10 @@ pub fn epsv_port(reply: &Reply) -> Result<u16, FtpReplyError> {
         .map_err(|_| FtpReplyError::Invalid)?
         .parse::<u16>()
         .map_err(|_| FtpReplyError::Invalid)?;
-    if port == 0 {
+    // Privileged ports are refused: a hostile server must not aim
+    // the data connection at a well-known service on the control
+    // host (passive-mode bounce to e.g. SSH/SMTP).
+    if port < 1024 {
         return Err(FtpReplyError::Invalid);
     }
     Ok(port)
@@ -144,7 +147,7 @@ pub fn pasv_port(reply: &Reply) -> Result<u16, FtpReplyError> {
             .map_err(|_| FtpReplyError::Invalid)? as u16;
     }
     let port = nums[4] * 256 + nums[5];
-    if port == 0 {
+    if port < 1024 {
         return Err(FtpReplyError::Invalid);
     }
     Ok(port)
@@ -168,5 +171,10 @@ mod tests {
             lines: vec![b"227 Entering Passive Mode (127,0,0,1,4,1)\r\n".to_vec()],
         };
         assert_eq!(pasv_port(&reply).unwrap(), 1025);
+        let bounce = Reply {
+            code: 227,
+            lines: vec![b"227 Entering Passive Mode (127,0,0,1,0,22)\r\n".to_vec()],
+        };
+        assert!(pasv_port(&bounce).is_err(), "privileged port refused");
     }
 }

@@ -27,6 +27,12 @@ pub mod private_failover;
     any(target_os = "linux", target_os = "macos", target_os = "android", windows)
 ))]
 pub mod rqbit_backend;
+#[cfg(not(all(
+    feature = "rqbit",
+    any(target_os = "linux", target_os = "macos", target_os = "android", windows)
+)))]
+#[path = "rqbit_backend_stub.rs"]
+pub mod rqbit_backend;
 #[cfg(all(feature = "rqbit", target_os = "linux"))]
 pub mod safe_storage_linux;
 #[cfg(all(feature = "rqbit", target_os = "macos"))]

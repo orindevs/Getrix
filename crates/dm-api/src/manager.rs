@@ -12,7 +12,7 @@ use crate::when_done::{Countdown, CountdownEvent, Executor};
 use crate::when_done_setting::{self, WhenDone};
 use dm_core::{scheme_accepted, url_host, DmError, DownloadState};
 use dm_engine::{
-    probe::{probe_client_with_proxy, probe_with_headers},
+    probe::{probe_client_with_proxy_guarded, probe_with_headers, url_needs_ssrf_guard},
     start, DownloadOptions, EngineError, Running, Sidecar,
 };
 use dm_store::{DownloadRow, ListFilter, NewDownload, SegmentRow, Store, StoreError};
@@ -3422,14 +3422,15 @@ fn monitor_run(
     };
     // Probe to learn final URL / filename / validators (with the same
     // forwarded headers the engine will use for range requests).
-    let client = match probe_client_with_proxy(proxy.as_deref()) {
-        Ok(c) => c,
-        Err(e) => {
-            finish_unsuccessful(&store_arc, &running, &id, Some(e.to_dm_error()));
-            manager.pump();
-            return;
-        }
-    };
+    let client =
+        match probe_client_with_proxy_guarded(proxy.as_deref(), url_needs_ssrf_guard(&row.url)) {
+            Ok(c) => c,
+            Err(e) => {
+                finish_unsuccessful(&store_arc, &running, &id, Some(e.to_dm_error()));
+                manager.pump();
+                return;
+            }
+        };
     let probed = match probe_with_headers(&row.url, &client, &engine_headers) {
         Ok(p) => p,
         Err(e) => {

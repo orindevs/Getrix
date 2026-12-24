@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { clockTime, dateTime, formatBytes, formatEta, formatSpeed, hostOf, orDash } from "../lib/format";
 import { plainError } from "../lib/plainError";
-import { getTransport, errText } from "../lib/transport";
+import { getTransport, errText, isDeveloperDetail } from "../lib/transport";
 import { useStore } from "../lib/store";
 import { headerNames } from "../lib/headerPrivacy";
 import { privateUrlSummary } from "../lib/urlPrivacy";
@@ -212,7 +212,7 @@ export function DownloadDetailView({ id }: { id: string }) {
           <span>
             <strong>{plainError(download.error).title}.</strong>{" "}
             {plainError(download.error).detail}
-            {plainError(download.error).technical ? (
+            {isDeveloperDetail() && plainError(download.error).technical ? (
               <span className="muted-note"> ({plainError(download.error).technical})</span>
             ) : null}
           </span>

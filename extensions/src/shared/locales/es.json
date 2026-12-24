@@ -181,5 +181,7 @@
   "popup.try_again": "Reintentar",
   "popup.try_page": "Probar en esta página",
   "pill.retry": "Retry",
-  "pill.open_getrix": "Open in Getrix"
+  "pill.open_getrix": "Open in Getrix",
+  "opt.auto_probe": "Check pages automatically for downloadable video",
+  "opt.auto_probe_d": "Off by default. When on, pages that look like they contain video are checked with the Getrix app (rate-limited) so the download button can appear. When off, nothing is checked until you click the pill or use the menu; well-known video sites still work."
 }

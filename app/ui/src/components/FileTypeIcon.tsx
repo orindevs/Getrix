@@ -5,6 +5,8 @@
 // saturated field. No real thumbnail bytes exist for a row (no poster
 // asset is fetched), so this tile is the honest stand-in.
 import { useState, type ReactNode } from "react";
+import { cachedThumbnail } from "../lib/thumbCache";
+import { hasSensitiveQuery, safeThumbnailUrl } from "../lib/urlPrivacy";
 import { ArchiveIcon, CodeIcon, FileIcon, FileTextIcon, FilmIcon, ImageIcon, MagnetIcon, MusicIcon, PackageIcon } from "./icons";
 
 export type FileKind =
@@ -82,17 +84,17 @@ export function FileTypeIcon({ name, source, kind: kindProp }: {
  *  image download itself), honest type tile fallback on absence/error. */
 export function RowThumb({ name, source, url }: { name?: string | null; source?: string | null; url?: string | null }) {
   const [failed, setFailed] = useState(false);
-  let src: string | null = null;
-  try {
-    const m = JSON.parse(localStorage.getItem("getrix-thumbs") ?? "{}");
-    if (url && m[url]) src = m[url];
-    else if (name && m[`name:${name}`]) src = m[`name:${name}`];
-  } catch { /* ignore */ }
-  if (!src && url && /\.(png|jpe?g|gif|webp|avif|bmp|ico)(\?|#|$)/i.test(url)) src = url;
+  let src: string | null = cachedThumbnail(url, name);
+  // Direct image URL only when unsigned https public: rendering a
+  // row must not consume a signed link or probe a LAN host.
+  if (!src && url && /\.(png|jpe?g|gif|webp|avif|bmp|ico)$/i.test(url.split(/[?#]/)[0] ?? "")
+      && !url.includes("?") && !hasSensitiveQuery(url)) {
+    src = safeThumbnailUrl(url);
+  }
   if (!src || failed) return <FileTypeIcon name={name} source={source} />;
   return (
     <span className="row-thumb" aria-hidden="true">
-      <img src={src} alt="" loading="lazy" onError={() => setFailed(true)} />
+      <img src={src} alt="" loading="lazy" referrerPolicy="no-referrer" onError={() => setFailed(true)} />
     </span>
   );
 }

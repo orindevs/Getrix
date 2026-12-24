@@ -14,9 +14,6 @@ import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import java.net.HttpURLConnection
-import java.net.URL
 
 /**
  * Foreground service (dataSync) keeping the Rust engine alive while
@@ -35,12 +32,9 @@ class GetrixDownloadService : Service() {
     private fun fetchThumb(url: String) {
         cachedThumbUrl = url
         Thread {
-            val bmp = runCatching {
-                val conn = URL(url).openConnection() as HttpURLConnection
-                conn.connectTimeout = 8000; conn.readTimeout = 8000
-                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Android) Getrix")
-                conn.inputStream.use { BitmapFactory.decodeStream(it) }
-            }.getOrNull()
+            // Bounded fetch+decode (audit Android low: unbounded
+            // remote thumbnail decode is an OOM vector).
+            val bmp = FileActions.fetchBoundedBitmap(url, 256)
             if (bmp != null) {
                 cachedThumb = FileActions.scaleDown(bmp, 256)
                 // Refresh the ongoing notification with the large icon.
@@ -166,7 +160,16 @@ class GetrixDownloadService : Service() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setCategory(NotificationCompat.CATEGORY_PROGRESS)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            // Lock screen: generic public version only; the real
+            // title/detail stay private (audit Android low).
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(
+                NotificationCompat.Builder(this, CHANNEL_ID)
+                    .setSmallIcon(R.mipmap.ic_launcher)
+                    .setContentTitle("Getrix")
+                    .setContentText("Downloading…")
+                    .build(),
+            )
             // Show as soon as the download starts, not after
             // Android's deferred-FGS-notification delay.
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)

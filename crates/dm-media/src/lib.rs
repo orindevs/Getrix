@@ -42,13 +42,15 @@ pub use error::{classify, redact, ErrorKind, MediaError};
 pub use ffmpeg::{bundled_ffmpeg_in, bundled_ffmpeg_pair_in};
 pub use link_kind::{classify_link, is_file_host, LinkKind};
 pub use model::{
-    parse_progress_line, preset_audio_format, quality_options, site_name_for_url, preset_labels,
-    preset_selector, Chapter, EntryInfo, Format, MediaInfo, PresetLabel, Progress, QualityOption,
+    parse_progress_line, preset_audio_format, preset_labels, preset_selector, quality_options,
+    site_name_for_url, Chapter, EntryInfo, Format, MediaInfo, PresetLabel, Progress, QualityOption,
     Subtitle,
 };
 pub use probe::{
-    build_probe_args, is_play_safe_allowed_host, is_youtube_host, parse_probe, probe_args, run_probe, validate_cookies,
-    validate_media_url, validate_proxy, CookiesMode, JsRuntime, ProbeOptions,
+    build_probe_args, is_play_safe_allowed_host, is_youtube_host, parse_probe, probe_args,
+    run_probe, sanitize_media_ext, validate_cookies, validate_media_url, validate_play_safe_result,
+    validate_proxy, CookiesMode, JsRuntime, ProbeOptions, ScopedCookies,
+    PLAY_SAFE_EXTRACTOR_PATTERN,
 };
 pub use proc::scrubbed_command;
 

@@ -1,7 +1,12 @@
 // Mobile layout + build-flavor detection (Android Phase 1, Workstream B).
 //
 // Flavor is a build-time flag: the Play-safe AAB is built with
-// VITE_GETRIX_FLAVOR=play, the Full (GitHub) APK with =full (default).
+// VITE_GETRIX_FLAVOR=play, the Full (GitHub) APK with =full.
+// Fail closed (finding 29): a missing flag on a phone/tablet
+// webview defaults to the store-safe flavor, and an unrecognised
+// value defaults to play everywhere — a forgotten switch must
+// never silently produce a full-featured store build. Desktop
+// (non-mobile UA, no flag) keeps full, as before.
 // This is a UI gate only — the Rust side must enforce the same rule at
 // compile time (see deliverables/ANDROID_FEASIBILITY.md §4); a webview
 // check alone is not a policy boundary.
@@ -13,8 +18,21 @@ const rawFlavor = (import.meta.env["VITE_GETRIX_FLAVOR"] as string | undefined)
   ?.trim()
   .toLowerCase();
 
-export const GETRIX_FLAVOR: GetrixFlavor =
-  rawFlavor === "play" ? "play" : rawFlavor === "ios" ? "ios" : "full";
+export function resolveFlavor(
+  raw: string | undefined,
+  userAgent: string,
+): GetrixFlavor {
+  if (raw === "play" || raw === "ios" || raw === "full") return raw;
+  const mobile = /Android|iPhone|iPad|iPod/i.test(userAgent);
+  if (raw) return "play"; // unrecognised value: fail closed
+  if (!mobile) return "full"; // desktop build, no flag
+  return /iPhone|iPad|iPod/i.test(userAgent) ? "ios" : "play";
+}
+
+export const GETRIX_FLAVOR: GetrixFlavor = resolveFlavor(
+  rawFlavor,
+  typeof navigator === "undefined" ? "" : navigator.userAgent ?? "",
+);
 /** Play + iOS store flavors share the fail-closed allowlist UI. */
 export const IS_PLAY_SAFE = GETRIX_FLAVOR !== "full";
 /** iOS App Store flavor: no torrent, no social-media downloading

@@ -28,7 +28,6 @@
     "default_path": "popup/sidepanel.html"
   },
   "permissions": [
-    "alarms",
     "downloads",
     "contextMenus",
     "storage",
@@ -39,6 +38,7 @@
     "clipboardWrite"
   ],
   "optional_permissions": [
+    "alarms",
     "cookies",
     "notifications"
   ],
@@ -85,15 +85,5 @@
   "options_ui": {
     "page": "options/index.html",
     "open_in_tab": true
-  },
-  "web_accessible_resources": [
-    {
-      "resources": [
-        "locales/*.json"
-      ],
-      "matches": [
-        "*://*/*"
-      ]
-    }
-  ]
+  }
 }

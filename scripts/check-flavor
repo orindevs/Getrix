@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Play/full flavor consistency gate (audit 2026-12-24 #29, scripts part).
+# The flavor is selected by several switches that must agree; a Play
+# artifact built with any switch left on "full" would ship YouTube /
+# self-update code to the Play Store. This read-only check fails closed
+# when the switches disagree. It does not change any switch.
+#
+# Checks (when the generated Android project is present):
+#   1. app build.gradle.kts defines BOTH "play" and "full" flavors.
+#   2. BuildTask.kt / RustPlugin.kt wire the Cargo "play-safe" feature
+#      for the play flavor (and mention the flavor by name).
+#   3. crates/dm-media/Cargo.toml defines the play-safe feature.
+#   4. No script or workflow hard-codes a Play artifact name together
+#      with the full flavor.
+# If gen/android is absent (fresh clone; it is generated), the Android
+# checks are skipped with a warning and only check 3/4 run.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+fail=0
+err() { echo "check-flavor: $1" >&2; fail=1; }
+
+grep -q '^play-safe' crates/dm-media/Cargo.toml \
+  || err "crates/dm-media/Cargo.toml no longer defines the play-safe feature"
+
+GEN="app/src-tauri/gen/android"
+if [ -f "$GEN/app/build.gradle.kts" ]; then
+  grep -q 'create("play")' "$GEN/app/build.gradle.kts" \
+    || err "play product flavor missing in $GEN/app/build.gradle.kts"
+  grep -q 'create("full")' "$GEN/app/build.gradle.kts" \
+    || err "full product flavor missing in $GEN/app/build.gradle.kts"
+  wired=0
+  for f in "$GEN/buildSrc/src/main/java/com/getrix/app/kotlin/BuildTask.kt" \
+           "$GEN/buildSrc/src/main/java/com/getrix/app/kotlin/RustPlugin.kt"; do
+    if [ -f "$f" ] && grep -q 'play-safe' "$f" && grep -qi 'play' "$f"; then
+      wired=1
+    fi
+  done
+  [ "$wired" -eq 1 ] \
+    || err "neither BuildTask.kt nor RustPlugin.kt wires Cargo play-safe for the play flavor"
+else
+  echo "check-flavor: $GEN not present (generated project) — Android flavor checks skipped" >&2
+fi
+
+# A Play-named artifact must never be produced by a full-flavor command.
+if grep -RInE '(play|Play)[^#]*\bfull\b|\bfull\b[^#]*(play|Play)' \
+     scripts .github/workflows 2>/dev/null \
+     | grep -v 'check-flavor' | grep -qiE 'assemble|bundle|build|apk|aab'; then
+  err "a script/workflow mentions Play artifacts together with the full flavor — review manually"
+fi
+
+[ "$fail" -eq 0 ] && echo "check-flavor: flavor switches consistent"
+exit "$fail"

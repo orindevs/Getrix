@@ -43,10 +43,30 @@ function parse(e: unknown): Parsed {
   return { code: "error", message: "", hint: "" };
 }
 
-/** Raw technical text for the detail view / log. Never show in cards/toasts. */
+/** Redact signed URLs, credentials and home paths from technical
+ *  text so even developer detail cannot leak them in a screenshot. */
+export function redactTechnical(text: string): string {
+  return text
+    .replace(/https?:\/\/[^\s"'<>]+/gi, (m) => {
+      try {
+        const u = new URL(m);
+        return `${u.protocol}//${u.host}/…`;
+      } catch {
+        return "https://…";
+      }
+    })
+    .replace(/magnet:\?[^\s"'<>]+/gi, "magnet:?…")
+    .replace(/\b(cookie|token|password|authorization|secret|api[_-]?key)\b\s*[:=]\s*[^\s;,]+/gi, "$1=…")
+    .replace(/(\/(?:home|Users|data|storage)\/)[^\s"'<>]+/g, "$1…")
+    .replace(/[a-z]:\\users\\[^\s"'<>]+/gi, "C:\\Users\\…")
+    .slice(0, 300);
+}
+
+/** Technical text for developer-gated detail only. Redacted, and
+ *  callers must gate on developer mode (audit UI low). */
 export function technicalDetail(e: unknown): string {
   const { code, message } = parse(e);
-  const first = (message.split("\n")[0] ?? "").trim();
+  const first = redactTechnical((message.split("\n")[0] ?? "").trim());
   if (!first) return code === "error" ? "" : code;
   return code === "error" ? first : `${code}: ${first}`;
 }
@@ -106,7 +126,7 @@ const RULES: Rule[] = [
 // smells like a debug string — paths, OS/Rust errors, stack text,
 // long URLs — never does.
 const DEBUG_SMELL =
-  /::|\{|\}|wouldblock|errno|os error|stack|panic|undefined|\bnull\b|reqwest|hyper|sqlite|rusqlite|tauri|invoke|error_kind|\/home\/|\/data\/|\/storage\/|[a-z]:\\|https?:\/\/\S{40,}|debug|backtrace/i;
+  /::|\{|\}|wouldblock|errno|os error|stack|panic|undefined|\bnull\b|reqwest|hyper|sqlite|rusqlite|tauri|invoke|error_kind|\/home\/|\/data\/|\/storage\/|[a-z]:\\|https?:\/\/|magnet:\?|cookie|token|password|authorization|bearer|debug|backtrace/i;
 
 function isPlainMessage(message: string): boolean {
   const m = message.trim();

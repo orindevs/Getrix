@@ -110,8 +110,9 @@ const RowView = memo(function RowView({ d, selected, checked, advanced, queueNam
           style={enterDelay !== null ? { animationDelay: `${enterDelay}ms` } : undefined}
           draggable
           onDragStart={(e) => {
+            // Internal ids only: dragging a row out must not export
+            // the full (possibly signed) URL to other apps.
             e.dataTransfer.setData("application/x-getrix-ids", checked ? useStore.getState().checkedIds.join(",") : d.id);
-            e.dataTransfer.setData("text/plain", d.url);
             e.dataTransfer.effectAllowed = "move";
           }}
           onClick={(e) => onClick(e, d)}

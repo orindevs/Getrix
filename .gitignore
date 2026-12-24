@@ -39,3 +39,21 @@ app/src-tauri/resources/media-tools/*
 
 # Tauri externalBin sidecars are built per-OS (see release-bundles workflow)
 app/src-tauri/binaries/
+
+# Session state, heap dumps, signing material (audit 2026-12-24 #28)
+.revyl/
+hidden_signing/
+.wrangler/
+*.hprof
+java_pid*.hprof
+heapdump*
+hs_err_pid*
+*.dump
+core.*
+device-sessions.json
+discovery.json
+*.jks
+*.keystore
+*.p12
+*.pfx
+credentials*

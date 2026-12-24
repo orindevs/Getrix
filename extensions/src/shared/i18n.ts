@@ -52,6 +52,12 @@ export function normalizeExtLang(code: string | undefined | null): ExtLangCode {
   return "en";
 }
 
+/** Loaded dictionary for `code`, if any (background serves these
+ *  to content scripts so locales need no web-accessible entry). */
+export function extDict(code: string | undefined | null): Dict | undefined {
+  return loaded.get(normalizeExtLang(code));
+}
+
 /** Registers a dictionary (used by tests; runtime loads via fetch). */
 export function registerExtDict(code: string, dict: Dict): void {
   loaded.set(normalizeExtLang(code), dict);
@@ -64,8 +70,8 @@ export function extLanguageLoaded(code: string | undefined | null): boolean {
 /**
  * Loads locales/<code>.json for `lang` if not already loaded.
  * Never rejects: on any failure extT falls back to English.
- * Content scripts can fetch it because the manifest lists
- * locales/*.json in web_accessible_resources.
+ * Extension contexts fetch it directly; content scripts ask the
+ * background (no web_accessible_resources fingerprint).
  */
 export function ensureExtLanguage(
   lang: string | undefined | null,
@@ -77,11 +83,29 @@ export function ensureExtLanguage(
   const p = (async () => {
     try {
       const url = api?.runtime?.getURL?.(`locales/${code}.json`);
-      if (!url || typeof fetch !== "function") return;
-      const res = await fetch(url);
-      if (!res.ok) return;
-      const dict = (await res.json()) as Dict;
-      if (dict && typeof dict === "object") loaded.set(code, dict);
+      if (url && typeof fetch === "function") {
+        const res = await fetch(url).catch(() => null);
+        if (res?.ok) {
+          const dict = (await res.json()) as Dict;
+          if (dict && typeof dict === "object") loaded.set(code, dict);
+        }
+      }
+      if (!loaded.has(code) && typeof document !== "undefined" && api?.runtime?.sendMessage) {
+        // Content scripts cannot fetch extension resources without a
+        // web_accessible_resources entry — which would also let any
+        // site fingerprint the extension (audit low). Ask the
+        // background instead; it can fetch its own resources.
+        const r = (await api.runtime
+          .sendMessage({ type: "get-locale", lang: code })
+          .catch(() => null)) as { dict?: unknown } | null;
+        if (r?.dict && typeof r.dict === "object" && !Array.isArray(r.dict)) {
+          const dict: Dict = {};
+          for (const [k, v] of Object.entries(r.dict as Record<string, unknown>).slice(0, 500)) {
+            if (typeof v === "string" && k.length <= 64 && v.length <= 1000) dict[k] = v;
+          }
+          if (Object.keys(dict).length) loaded.set(code, dict);
+        }
+      }
     } catch {
       /* English fallback stays */
     } finally {
