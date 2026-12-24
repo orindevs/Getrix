@@ -28,7 +28,7 @@
     "@tauri-apps/plugin-dialog": "^2.2.0",
     "cmdk": "^1.1.1",
     "i18next": "^26.7.2",
-    "i18next-browser-languagedetector": "^8.3.1",
+    "i18next-browser-languagedetector": "^8.3.2",
     "motion": "^15.0.1",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
