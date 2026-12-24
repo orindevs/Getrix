@@ -23,7 +23,7 @@
     "@radix-ui/react-switch": "^1.4.2",
     "@radix-ui/react-tabs": "^1.2.2",
     "@radix-ui/react-tooltip": "^1.4.2",
-    "@tanstack/react-virtual": "^3.14.32",
+    "@tanstack/react-virtual": "^3.15.4",
     "@tauri-apps/api": "^2.13.0",
     "@tauri-apps/plugin-dialog": "^2.2.0",
     "cmdk": "^1.1.1",
