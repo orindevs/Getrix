@@ -4,6 +4,8 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
@@ -27,6 +29,70 @@ import org.json.JSONObject
 object AndroidSystem {
     private const val CHANNEL_DONE = "completed"
     private const val CHANNEL_FAILED = "failed"
+
+    /**
+     * Create every channel up front (called from MainActivity) so
+     * they exist in system settings before the first download.
+     * POST_NOTIFICATIONS itself is a runtime permission on
+     * Android 13+: declaring it in the manifest is not enough —
+     * MainActivity requests it, otherwise the FGS progress and
+     * completion/failure notifications are silently suppressed
+     * (the 1.0.4 "no download notification" root cause).
+     */
+    @JvmStatic
+    fun ensureChannels(context: Context) {
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        manager.createNotificationChannel(
+            NotificationChannel(
+                GetrixDownloadService.CHANNEL_ID, "Downloads",
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply { description = "Active download progress" },
+        )
+        ensureChannel(context, CHANNEL_DONE, "Completed downloads")
+        ensureChannel(context, CHANNEL_FAILED, "Failed downloads")
+    }
+
+    /**
+     * Native clipboard read for the Add sheet Paste button.
+     * navigator.clipboard.readText() is denied in the Android
+     * WebView (no clipboard permission grant), so Paste silently
+     * did nothing on the phone; ClipboardManager works because
+     * Getrix is the foreground app when the user taps Paste.
+     * Returns "" when the clipboard is empty or non-text.
+     */
+    @JvmStatic
+    fun clipboardText(context: Context): String {
+        val cm = context.getSystemService(ClipboardManager::class.java) ?: return ""
+        return runCatching {
+            val clip = cm.primaryClip ?: return ""
+            if (clip.itemCount == 0) return ""
+            clip.getItemAt(0).coerceToText(context)?.toString() ?: ""
+        }.getOrDefault("")
+    }
+
+    /** Native clipboard write (copy link/path); false on failure. */
+    @JvmStatic
+    fun clipboardSetText(context: Context, text: String): Boolean {
+        val cm = context.getSystemService(ClipboardManager::class.java) ?: return false
+        return runCatching {
+            cm.setPrimaryClip(ClipData.newPlainText("Getrix", text))
+            true
+        }.getOrDefault(false)
+    }
+
+    /** System per-app notification settings (permission recovery). */
+    @JvmStatic
+    fun openNotificationSettings(context: Context) {
+        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+            .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val fallback = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.parse("package:${context.packageName}"),
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { context.startActivity(intent) }
+            .recoverCatching { context.startActivity(fallback) }
+    }
 
     @JvmStatic
     fun updateDownloadService(
@@ -150,7 +216,9 @@ object AndroidSystem {
             if (bmp != null) builder.setLargeIcon(FileActions.scaleDown(bmp, 256))
         }
         val notification = builder.build()
-        notify(context, 2000 + (title.hashCode() and 0x3FF), notification)
+        // Full hash of title+path: the old 10-bit id made unrelated
+        // completions overwrite each other in the shade.
+        notify(context, notificationId("done:$title:$path"), notification)
     }
 
     /** Open a finished download in the system player/viewer.
@@ -202,31 +270,40 @@ object AndroidSystem {
     @JvmStatic
     fun notifyFailed(context: Context, title: String, downloadId: String) {
         ensureChannel(context, CHANNEL_FAILED, "Failed downloads")
-        val retryIntent = Intent(context, DownloadActionReceiver::class.java)
-            .setAction(GetrixDownloadService.ACTION_RETRY)
-            .putExtra(GetrixDownloadService.EXTRA_ID, downloadId)
-        val retry = PendingIntent.getBroadcast(
-            context,
-            3000 + (downloadId.hashCode() and 0x3FF),
-            retryIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
         val openApp = PendingIntent.getActivity(
             context,
             1,
             openAppIntent(context),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val notification = NotificationCompat.Builder(context, CHANNEL_FAILED)
+        val builder = NotificationCompat.Builder(context, CHANNEL_FAILED)
             .setSmallIcon(android.R.drawable.stat_notify_error)
             .setContentTitle(title.ifEmpty { "Download failed" })
-            .setContentText("Download failed")
             .setAutoCancel(true)
             .setContentIntent(openApp)
-            .addAction(0, "Retry", retry)
-            .build()
-        notify(context, 3000 + (downloadId.hashCode() and 0x3FF), notification)
+        if (downloadId.isNotEmpty()) {
+            // Retry only for a real download id. An empty id means
+            // "all" on the Rust side, so a Retry button on a
+            // quick-download start failure would resume everything.
+            val retryIntent = Intent(context, DownloadActionReceiver::class.java)
+                .setAction(GetrixDownloadService.ACTION_RETRY)
+                .putExtra(GetrixDownloadService.EXTRA_ID, downloadId)
+            val retry = PendingIntent.getBroadcast(
+                context,
+                notificationId("retry:$downloadId"),
+                retryIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            builder.setContentText("Download failed").addAction(0, "Retry", retry)
+        } else {
+            builder.setContentText("Tap to open Getrix and try again")
+        }
+        notify(context, notificationId("failed:$title:$downloadId"), builder.build())
     }
+
+    /** Stable non-zero notification id from a key string. */
+    private fun notificationId(key: String): Int =
+        key.hashCode().let { if (it == 0 || it == GetrixDownloadService.NOTIF_ID) 2001 else it }
 
     /** {"metered","wifi","connected","batteryOptimized","notifications"} */
     @JvmStatic
@@ -275,8 +352,19 @@ object AndroidSystem {
     }
 
     private fun notify(context: Context, id: Int, notification: android.app.Notification) {
-        // POST_NOTIFICATIONS may be denied; never crash the Rust caller.
-        runCatching { NotificationManagerCompat.from(context).notify(id, notification) }
+        // POST_NOTIFICATIONS may be denied; never crash the Rust
+        // caller, but log it — silent suppression hid the missing
+        // runtime-permission request for a whole release.
+        val manager = NotificationManagerCompat.from(context)
+        if (!manager.areNotificationsEnabled()) {
+            android.util.Log.w(
+                "GetrixNotify",
+                "notifications disabled (POST_NOTIFICATIONS not granted); dropping id=$id",
+            )
+            return
+        }
+        runCatching { manager.notify(id, notification) }
+            .onFailure { android.util.Log.w("GetrixNotify", "notify failed id=$id", it) }
     }
 }
 

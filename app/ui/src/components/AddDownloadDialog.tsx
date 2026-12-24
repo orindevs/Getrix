@@ -10,6 +10,7 @@ import { useStore } from "../lib/store";
 import { plainErrorLine } from "../lib/plainError";
 import { errCode, errText, getTransport, isTauriRuntime } from "../lib/transport";
 import { privateUrlSummary } from "../lib/urlPrivacy";
+import { classifyLink } from "../lib/linkKind";
 import type { DownloadRow, ProbeResult } from "../lib/types";
 import { Button } from "./Button";
 import { ChevronDownIcon, ChevronRightIcon, FilmIcon, LinkIcon, XIcon } from "./icons";
@@ -142,10 +143,14 @@ export function AddDownloadDialog({ standalone = false }: { standalone?: boolean
   const singleUrl = invalid === 0 && urls.length === 1 ? urls[0] : undefined;
   const isBatch = urls.length > 1;
 
-  // Auto-detect the link kind (docs/04 §7.3): magnets add a torrent from
-  // this dialog, yt-dlp-supported pages go to Media, everything else
-  // stays a normal HTTP download. The live check is debounced and the
-  // app caches its answers.
+  // Auto-detect the link kind: magnets/.torrent add a torrent,
+  // supported media sites go to Media (quality picker), and
+  // everything else — direct file URLs, file-host pages, unknown
+  // links — stays a normal HTTP download showing filename/size/
+  // save/start. Classification is instant (lib/linkKind); only an
+  // unknown Full-flavor host asks the backend yt-dlp site list
+  // (list-only, no live generic page probe that would upgrade
+  // almost any page to "media").
   const [detected, setDetected] = useState<"http" | "torrent" | "media">("http");
   const detectSeq = useRef(0);
   useEffect(() => {
@@ -153,17 +158,21 @@ export function AddDownloadDialog({ standalone = false }: { standalone?: boolean
       setDetected("http");
       return;
     }
+    const c = classifyLink(singleUrl);
+    if (!c || c.kind === "direct" || c.kind === "grabber") {
+      setDetected("http");
+      if (!c?.maybeMedia) return;
+    } else {
+      setDetected(c.kind === "media" ? "media" : "torrent");
+      return;
+    }
     const seq = ++detectSeq.current;
     const timer = window.setTimeout(() => {
       if (detectSeq.current !== seq) return;
-      if (singleUrl.startsWith("magnet:") || /\.torrent(?:$|\?)/i.test(singleUrl)) {
-        setDetected("torrent");
-        return;
-      }
       getTransport()
-        .command<{ supported?: boolean }>("media_supported", { url: singleUrl, live: true })
-        .then((res) => { if (detectSeq.current === seq) setDetected(res?.supported ? "media" : "http"); })
-        .catch(() => { if (detectSeq.current === seq) setDetected("http"); });
+        .command<{ supported?: boolean; kind?: string }>("media_supported", { url: singleUrl })
+        .then((res) => { if (detectSeq.current === seq && res?.kind === "media") setDetected("media"); })
+        .catch(() => { /* stays a direct download */ });
     }, 400);
     return () => { window.clearTimeout(timer); ++detectSeq.current; };
   }, [singleUrl, open]);

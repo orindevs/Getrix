@@ -11,3 +11,8 @@ import "../styles/tokens.css";
 import "../styles/base.css";
 import "../styles/motion.css";
 import "../styles/app.css";
+import "../styles/concept.css";
+// Sonner layout CSS first (was missing: raw numbered black box),
+// then Getrix amber-glass overrides.
+import "sonner/dist/styles.css";
+import "../styles/toast.css";

@@ -3,7 +3,7 @@ import "./i18n";
 import { StrictMode, useEffect } from "react";
 import { createRoot } from "react-dom/client";
 import { listen } from "@tauri-apps/api/event";
-import { Toaster } from "sonner";
+import { GetrixToaster } from "./components/GetrixToaster";
 import { AddDownloadDialog } from "./components/AddDownloadDialog";
 import { useStore } from "./lib/store";
 
@@ -58,7 +58,7 @@ function DialogApp() {
   return (
     <>
       <AddDownloadDialog standalone />
-      <Toaster position="top-center" richColors />
+      <GetrixToaster position="bottom-center" />
     </>
   );
 }

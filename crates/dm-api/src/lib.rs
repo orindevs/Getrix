@@ -31,17 +31,34 @@ pub mod remote_summary;
 /// Non-integrated HTTPS server configuration.
 pub mod remote_tls;
 pub mod server;
+/// File-host share-link resolution for `site_grab`.
+pub(crate) mod site_grab_hosts;
 /// Arbitration of stop requests for a single engine run.
 pub mod stop_intent;
 /// Non-integrated bridge to share a direct-download payload budget with torrents.
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android",
+    windows
+))]
 pub mod torrent_budget;
 /// Explicit, non-queue-integrated helpers for validated torrent restart records.
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android",
+    windows
+))]
 pub mod torrent_records;
 /// Loopback capability-URL HTTP endpoint + VLC/mpv handoff for
 /// playing a torrent file before it finishes downloading.
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android",
+    windows
+))]
 pub mod torrent_stream;
 /// Queue-idle countdown and execution primitives.
 pub mod when_done;
@@ -94,9 +111,7 @@ pub fn default_data_dir() -> std::path::PathBuf {
 /// A corrupt stored value is an error: callers must fail closed
 /// rather than silently connecting directly.
 pub fn configured_proxy(store: &dm_store::Store) -> Result<Option<String>, String> {
-    let raw = store
-        .get_setting("proxy_url")
-        .map_err(|e| e.to_string())?;
+    let raw = store.get_setting("proxy_url").map_err(|e| e.to_string())?;
     Ok(dm_core::proxy::proxy_setting(raw.as_deref())?.map(|p| p.url))
 }
 

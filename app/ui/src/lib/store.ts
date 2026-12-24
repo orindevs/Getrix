@@ -183,6 +183,7 @@ let settingsWrites: Promise<void> = Promise.resolve();
 // completions from racing into duplicate toasts.
 let firstDownloadTipPending = false;
 
+const mediaSpeedTracks = new Map<string, { downloaded: number; t: number; speed: number | null }>();
 const speedTracks = new Map<string, SpeedTrack>();
 const prevStates = new Map<string, string>();
 const prevViews = new Map<string, ViewDownload>();
@@ -274,11 +275,20 @@ function adaptRow(row: DownloadRow, now: number): ViewDownload {
   const active = row.state === "downloading" || row.state === "probing";
   const previouslyActive = prev?.state === "downloading" || prev?.state === "probing";
   let speed: number | null = null;
-  if (prev && active && previouslyActive && now > prev.t && row.downloaded >= prev.downloaded) {
+  if (prev && active && previouslyActive && row.downloaded > prev.downloaded && now > prev.t) {
     const instant = (row.downloaded - prev.downloaded) / ((now - prev.t) / 1000);
-    speed = prev.speed === null ? instant : prev.speed * 0.6 + instant * 0.4;
+    speed = prev.speed === null || prev.speed <= 0 ? instant : prev.speed * 0.6 + instant * 0.4;
+    speedTracks.set(row.id, { downloaded: row.downloaded, t: now, speed, state: row.state });
+  } else if (prev && active && previouslyActive && row.downloaded >= prev.downloaded) {
+    // No new bytes this tick (persist cadence): keep the last
+    // measured speed and the original timestamp so the next
+    // delta is averaged over the true window. Only a real
+    // 2s stall reads as 0.
+    speed = now - prev.t >= 2000 ? 0 : prev.speed;
+    speedTracks.set(row.id, { ...prev, speed, state: row.state });
+  } else {
+    speedTracks.set(row.id, { downloaded: row.downloaded, t: now, speed, state: row.state });
   }
-  speedTracks.set(row.id, { downloaded: row.downloaded, t: now, speed, state: row.state });
 
   const old = prevViews.get(row.id);
   if (old && old.speedBps === speed && sameSnapshotValue(prevRows.get(row.id), row)) {
@@ -752,6 +762,8 @@ export const useStore = create<State>()((set, get) => ({
           try {
             const q = JSON.parse(e.url.slice("getrixquick:".length)) as {
               kind?: string; url?: string; preset?: string; entries?: string[];
+              format_selector?: string; format_ids?: string[]; merge_output_format?: string;
+              title?: string; thumbnail?: string;
             };
             const preset = q.preset ?? "best";
             void (async () => {
@@ -761,7 +773,13 @@ export const useStore = create<State>()((set, get) => ({
                   for (const u of urls) {
                     await getTransport().command("media_download", {
                       url: u, preset,
-                      ...(preset === "1080p" || preset === "720p" ? { merge_output_format: "mp4" } : {}),
+                      // Real probed quality from the quick sheet:
+                      // selector already carries its audio leg.
+                      ...(q.format_selector ? { format_selector: q.format_selector } : {}),
+                      ...(q.format_ids?.length ? { format_ids: q.format_ids } : {}),
+                      ...(q.title ? { title: q.title } : {}),
+                      ...(q.thumbnail ? { thumbnail: q.thumbnail } : {}),
+                      merge_output_format: q.merge_output_format ?? (preset !== "audio" ? "mp4" : undefined),
                       mode: "delegate",
                     });
                   }
@@ -1119,7 +1137,47 @@ export const useStore = create<State>()((set, get) => ({
     try {
       const res = await getTransport().command<{ items: MediaJob[] }>("media_jobs");
       if (!res || !Array.isArray(res.items)) throw new Error("Media jobs were not returned");
-      set({ mediaJobs: res.items, mediaJobsStatus: "ready" });
+      const now = Date.now();
+      const prevById = new Map(get().mediaJobs.map((j) => [j.id, j]));
+      const items = res.items.map((job) => {
+        const prev = prevById.get(job.id);
+        if (!prev) { mediaSpeedTracks.set(job.id, { downloaded: job.progress.downloaded_bytes ?? 0, t: now, speed: job.progress.speed }); return job; }
+        const activeStates = ["queued", "extracting", "downloading_video", "downloading_audio", "merging", "post_processing", "paused"];
+        const bothActive = activeStates.includes(prev.state) && activeStates.includes(job.state);
+        const progress = { ...job.progress };
+        if (bothActive) {
+          // Monotonic: estimates/stream switches must not move
+          // the card backwards.
+          if (prev.progress.overall_percent != null && progress.overall_percent != null) {
+            progress.overall_percent = Math.max(prev.progress.overall_percent, progress.overall_percent);
+          }
+          if (prev.progress.downloaded_bytes != null && progress.downloaded_bytes != null) {
+            progress.downloaded_bytes = Math.max(prev.progress.downloaded_bytes, progress.downloaded_bytes);
+          }
+        }
+        // Speed: yt-dlp's field is often 0/null early; derive from
+        // the byte delta over the real window instead of 0 B/s.
+        const track = mediaSpeedTracks.get(job.id);
+        const downloaded = progress.downloaded_bytes ?? 0;
+        if (track && downloaded > track.downloaded && now > track.t) {
+          const instant = (downloaded - track.downloaded) / ((now - track.t) / 1000);
+          const derived = track.speed && track.speed > 0 ? track.speed * 0.6 + instant * 0.4 : instant;
+          mediaSpeedTracks.set(job.id, { downloaded, t: now, speed: derived });
+          if (!progress.speed || progress.speed <= 0) progress.speed = derived;
+        } else if (!track) {
+          mediaSpeedTracks.set(job.id, { downloaded, t: now, speed: progress.speed });
+        } else if ((!progress.speed || progress.speed <= 0) && track.speed && now - track.t < 2000) {
+          progress.speed = track.speed;
+        }
+        if ((!progress.eta_seconds || progress.eta_seconds <= 0)
+          && progress.speed && progress.speed > 10
+          && progress.total_bytes && progress.downloaded_bytes != null
+          && progress.total_bytes > progress.downloaded_bytes) {
+          progress.eta_seconds = (progress.total_bytes - progress.downloaded_bytes) / progress.speed;
+        }
+        return { ...job, progress };
+      });
+      set({ mediaJobs: items, mediaJobsStatus: "ready" });
     } catch {
       set({ mediaJobsStatus: "unavailable" });
     } finally {
@@ -1182,10 +1240,8 @@ export const useStore = create<State>()((set, get) => ({
       }
     }
     if (failures > 0) {
-      toast.error(`${failures} removal${failures === 1 ? "" : "s"} could not be confirmed`, {
-        description: deleteFile
-          ? `The outcome is uncertain and file cleanup may have occurred. Check the list and files before retrying. ${firstError}`.trim()
-          : `The outcome may be unknown. Check the list before retrying. ${firstError}`.trim(),
+      toast.error(failures === 1 ? "Couldn't remove that download" : `Couldn't remove ${failures} downloads`, {
+        description: firstError || "Try again in a moment.",
       });
       void get().refreshSnapshot();
     }

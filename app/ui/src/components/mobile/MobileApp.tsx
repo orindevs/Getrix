@@ -8,13 +8,15 @@ import "../../styles/mobile-density.css";
 import "../../styles/mobile-concept.css";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Toaster, toast } from "sonner";
+import { toast } from "sonner";
+import { GetrixToaster } from "../GetrixToaster";
 import { formatBytes, formatEta, formatSpeed, hostOf } from "../../lib/format";
 import { GETRIX_FLAVOR, IS_IOS_SAFE, IS_PLAY_SAFE, IOS_PLATFORMS, PLAY_YOUTUBE_MESSAGE, SUPPORTED_PLATFORMS, playBlocksUrl, type Platform } from "../../lib/platform";
 import { resolveThemePref, useStore } from "../../lib/store";
 import { errText, getTransport, isTauriRuntime } from "../../lib/transport";
 import { plainError, plainErrorLine } from "../../lib/plainError";
-import type { MediaFormat, MediaProbeInfo, ThemePref, ViewDownload } from "../../lib/types";
+import type { MediaFormat, MediaProbeInfo, QualityOption, ThemePref, ViewDownload } from "../../lib/types";
+import { classifyLink, DIRECT_EXT } from "../../lib/linkKind";
 import { LogoMark } from "../Logo";
 import {
   AlertIcon, BellIcon, CalendarIcon, CheckCircleIcon, CheckIcon, ChevronLeftIcon, ChevronRightIcon, CopyIcon, DownloadIcon,
@@ -136,15 +138,22 @@ function openFinishedMedia(job: MediaJobRow) {
 }
 
 async function pasteFromClipboard(): Promise<string | null> {
-  try {
-    const text = await navigator.clipboard.readText();
-    return text.trim() ? text.trim() : null;
-  } catch {
-    toast.info("Clipboard paste isn't available here", {
-      description: "Long-press the field and choose Paste instead.",
-    });
-    return null;
+  // Android WebView denies navigator.clipboard.readText(), so the
+  // Paste button did nothing on the phone. Read natively via
+  // ClipboardManager first (Getrix is foreground on tap), fall
+  // back to the web API (desktop/browser preview).
+  let text = "";
+  if (isTauriRuntime()) {
+    text = await invoke<string>("android_clipboard_text").catch(() => "");
   }
+  if (!text.trim()) {
+    text = await navigator.clipboard?.readText().catch(() => "") ?? "";
+  }
+  if (text.trim()) return text.trim();
+  toast.info("Clipboard is empty", {
+    description: "Copy a link first, then tap Paste.",
+  });
+  return null;
 }
 
 async function fileToBase64(file: File): Promise<string> {
@@ -432,6 +441,11 @@ function PrivateBadge() {
   return <span className="m-badge-private">Private</span>;
 }
 async function copyText(text: string, label: string) {
+  // Native first on Android (WebView clipboard is unreliable).
+  const nativeOk = isTauriRuntime()
+    ? await invoke<boolean>("android_clipboard_set_text", { text }).catch(() => false)
+    : false;
+  if (nativeOk) { toast.success(`${label} copied`); return; }
   try {
     await navigator.clipboard.writeText(text);
     toast.success(`${label} copied`);
@@ -1375,32 +1389,41 @@ function DetailSheet({ id, onClose }: { id: string; onClose: () => void }) {
   );
 }
 
-// Bundled ffmpeg (arm64) merges separate video+audio streams, so
-// presets promise merged quality. Where ffmpeg is absent (x86_64
-// emulator builds) the probe response reports ffmpeg_available=false
-// and hints fall back to honest combined-file wording.
-function mediaPresets(ffmpeg: boolean) {
-  return ffmpeg ? [
-    { id: "best", label: "Best", hint: IS_IOS_SAFE ? "Highest quality combined video and audio" : "Highest quality video with audio, merged" },
-    { id: "1080p", label: "1080p", hint: IS_IOS_SAFE ? "Up to 1080p combined video and audio" : "Up to 1080p video with audio, merged" },
-    { id: "720p", label: "720p", hint: IS_IOS_SAFE ? "Up to 720p combined video and audio" : "Up to 720p video with audio, merged" },
-    { id: "audio", label: "Audio", hint: "Audio only" },
-  ] : [
-    { id: "best", label: "Best", hint: "Best combined file with audio (no merging on this device)" },
-    { id: "1080p", label: "1080p", hint: "Up to 1080p combined file; may be lower where streams are split" },
-    { id: "720p", label: "720p", hint: "Up to 720p combined file; may be lower where streams are split" },
-    { id: "audio", label: "Audio", hint: "Audio only" },
-  ];
+// Quality options come from the backend probe (quality_options),
+// derived from the formats the site actually offers — the sheet
+// renders exactly those, never invented 1080p/720p chips. Each
+// option's selector already carries its audio leg (explicit
+// video+audio merge pair or a combined file), so "Best" can never
+// download a silent video-only stream.
+function pickDefaultOption(options: QualityOption[], defaultQuality: string): QualityOption | null {
+  if (options.length === 0) return null;
+  const exact = options.find((o) => o.preset === defaultQuality);
+  if (exact) return exact;
+  const cap = defaultQuality === "1080p" ? 1080 : defaultQuality === "720p" ? 720 : null;
+  if (cap) {
+    const under = options.find((o) => !o.audio_only && (o.quality_height ?? 0) <= cap && (o.quality_height ?? 0) > 0);
+    if (under) return under;
+  }
+  return options.find((o) => !o.audio_only) ?? options[0] ?? null;
+}
+function optionHint(o: QualityOption): string {
+  const size = o.size_bytes ? `${o.size_approx ? "≈ " : ""}${formatBytes(o.size_bytes)}` : null;
+  return [o.hint, size].filter(Boolean).join(" · ");
 }
 const SUB_LANG_CAP = 40;
 const PLAYLIST_SHOW_CAP = 100;
 
 function formatLabel(f: MediaFormat): string {
-  const res = f.height ? `${f.height}p` : f.resolution ?? f.format_note ?? "Format";
+  const dims = f.width && f.height ? `${f.width}×${f.height}`
+    : f.height ? `${f.height}p` : f.resolution ?? f.format_note ?? "Format";
+  const fps = f.fps && f.fps >= 48 ? `${Math.round(f.fps)}fps` : "";
   const ext = f.ext ? f.ext.toUpperCase() : "";
   const size = f.filesize ?? f.filesize_approx;
   const sizeLabel = size ? `${f.filesize ? "" : "≈ "}${formatBytes(size)}` : "size unknown";
-  return [res, ext, sizeLabel].filter(Boolean).join(" · ");
+  const kind = f.video_only ? "video only — audio merged in"
+    : f.audio_only ? "audio only"
+    : f.combined ? "video + audio" : "";
+  return [dims, fps, ext, sizeLabel, kind].filter(Boolean).join(" · ");
 }
 
 /** Preset/format picker for the smart Add sheet (auto-probes on paste).
@@ -1442,19 +1465,26 @@ function MediaForm({ initialUrl, onDone, embedded = false, quick = QUICK_DEFAULT
   const [subLangs, setSubLangs] = useState<string[]>([]);
   const [entrySel, setEntrySel] = useState<boolean[]>([]);
   const [ffmpegAvailable, setFfmpegAvailable] = useState(true);
+  const [qualityOptions, setQualityOptions] = useState<QualityOption[]>([]);
+  const [optionId, setOptionId] = useState<string | null>(null);
+  const autoStartPending = useRef(false);
 
   useEffect(() => { setUrl(initialUrl); setProbe(null); setFormatId(null); setError("");
     setSubsOn(false); setSubLangs([]); setEntrySel([]);
+    setQualityOptions([]); setOptionId(null);
     // Share-sheet quick download: probe immediately so formats/thumbnail
     // are ready without extra taps.
     setPreset(quick.defaultQuality);
+    const wantAutoStart = Boolean(initialUrl.trim() && source !== "manual"
+      && quick.enabled && quick.autoStart && !playBlocksUrl(initialUrl));
     if (initialUrl.trim() && !playBlocksUrl(initialUrl) && quick.autoProbe) {
+      // Auto-start waits for this probe: starting the download
+      // while the probe holds the single yt-dlp run lock queues
+      // the job behind it at "Checking link" 0%. The probe also
+      // gives the real quality options to start from.
+      autoStartPending.current = wantAutoStart;
       void fetchFormatsRef.current(initialUrl.trim());
-    }
-    // Auto-start (share/clipboard only): start with the default quality
-    // preset immediately, no probe wait — Seal-style one-tap.
-    if (initialUrl.trim() && source !== "manual" && quick.enabled && quick.autoStart
-        && !playBlocksUrl(initialUrl)) {
+    } else if (wantAutoStart) {
       const id = window.setTimeout(() => void downloadRef.current(), 400);
       return () => window.clearTimeout(id);
     }
@@ -1464,10 +1494,18 @@ function MediaForm({ initialUrl, onDone, embedded = false, quick = QUICK_DEFAULT
   const formats = useMemo(
     () => (probe?.formats ?? [])
       .filter((f) => f.format_id && f.format_note !== "storyboard")
-      .slice(-30)
-      .reverse(),
+      .slice()
+      .sort((a, b) => (Math.min(b.width ?? b.height ?? 0, b.height ?? b.width ?? 0)
+        - Math.min(a.width ?? a.height ?? 0, a.height ?? a.width ?? 0)))
+      .slice(0, 30),
     [probe],
   );
+  const selectedOption = qualityOptions.find((o) => o.id === optionId) ?? null;
+  const bestAudioId = useMemo(() => {
+    const audios = (probe?.formats ?? []).filter((f) => f.audio_only && f.format_id);
+    audios.sort((a, b) => (b.abr ?? b.tbr ?? 0) - (a.abr ?? a.tbr ?? 0));
+    return audios[0]?.format_id ?? null;
+  }, [probe]);
 
   const subLangOptions = useMemo(() => {
     if (!probe) return [] as { lang: string; auto: boolean }[];
@@ -1493,7 +1531,7 @@ function MediaForm({ initialUrl, onDone, embedded = false, quick = QUICK_DEFAULT
     if (!lastKnownOnline) { setError(OFFLINE_MSG); return; }
     setBusy("probe"); setError("");
     try {
-      const res = await getTransport().command<{ probe: MediaProbeInfo; ffmpeg_available?: boolean }>("media_probe", {
+      const res = await getTransport().command<{ probe: MediaProbeInfo; ffmpeg_available?: boolean; quality_options?: QualityOption[] }>("media_probe", {
         url: target, open_picker: true,
       });
       if (!res?.probe || !Array.isArray(res.probe.formats)) {
@@ -1501,11 +1539,22 @@ function MediaForm({ initialUrl, onDone, embedded = false, quick = QUICK_DEFAULT
       }
       setProbe(res.probe); saveThumb(target, res.probe.thumbnail, res.probe.title);
       if (typeof res.ffmpeg_available === "boolean") setFfmpegAvailable(res.ffmpeg_available);
+      const options = res.quality_options ?? res.probe.quality_options ?? [];
+      setQualityOptions(options);
+      setOptionId(pickDefaultOption(options, quick.defaultQuality)?.id ?? null);
       setFormatId(null); setSubsOn(false); setSubLangs([]);
       setEntrySel((res.probe.entries ?? []).map((e) => Boolean(e.url)));
     } catch (e) {
       setError(errText(e));
-    } finally { setBusy(null); }
+    } finally {
+      setBusy(null);
+      if (autoStartPending.current) {
+        autoStartPending.current = false;
+        // Let the probe state (quality options, busy=null) render
+        // first so the start uses the real selected option.
+        window.setTimeout(() => void downloadRef.current(), 150);
+      }
+    }
   };
 
   fetchFormatsRef.current = fetchFormats;
@@ -1518,9 +1567,19 @@ function MediaForm({ initialUrl, onDone, embedded = false, quick = QUICK_DEFAULT
     if (subsInvalid) { setError("Pick at least one subtitle language, or turn subtitles off."); return; }
     setBusy("download"); setError("");
     try {
+      // Exact-format pick: a video-only format merges with the
+      // best audio format — never a silent download. Quality
+      // option: its selector already carries the audio leg.
+      // No probe yet (auto-start): the saved default preset.
+      const exact = formatId ? formats.find((f) => f.format_id === formatId) : null;
       const payload: Record<string, unknown> = formatId
-        ? { url: target, format_selector: formatId, format_ids: [formatId] }
-        : { url: target, preset, ...(preset === "1080p" || preset === "720p" ? { merge_output_format: "mp4" } : {}) };
+        ? exact?.video_only && bestAudioId
+          ? { url: target, format_selector: `${formatId}+${bestAudioId}`, format_ids: [formatId, bestAudioId], merge_output_format: "mp4" }
+          : { url: target, format_selector: formatId, format_ids: [formatId] }
+        : selectedOption
+          ? { url: target, format_selector: selectedOption.selector, format_ids: selectedOption.format_ids,
+              ...(selectedOption.merge ? { merge_output_format: "mp4" } : {}) }
+          : { url: target, preset, ...(preset !== "audio" ? { merge_output_format: "mp4" } : {}) };
       await getTransport().command("media_download", {
         ...payload,
         title: probe?.title ?? undefined, thumbnail: probe?.thumbnail ?? undefined,
@@ -1550,7 +1609,7 @@ function MediaForm({ initialUrl, onDone, embedded = false, quick = QUICK_DEFAULT
           url: entryUrl, preset,
           title: entry.title ?? undefined,
           thumbnail: (entry as { thumbnail?: string | null }).thumbnail ?? probe?.thumbnail ?? undefined,
-          ...(preset === "1080p" || preset === "720p" ? { merge_output_format: "mp4" } : {}),
+          ...(preset !== "audio" ? { merge_output_format: "mp4" } : {}),
           embed_thumbnail: embedThumb, split_chapters: splitChapters, sponsorblock: sponsorBlock, output_template: nameTemplate,
           ...subtitlePayload(), mode: "delegate", private: privateMode,
         });
@@ -1589,17 +1648,40 @@ function MediaForm({ initialUrl, onDone, embedded = false, quick = QUICK_DEFAULT
         </div>
       )}
       <p className="m-label">Quality</p>
-      <div className="m-quality-grid" role="radiogroup" aria-label="Quality preset">
-        {mediaPresets(ffmpegAvailable).map((p) => (
-          <button key={p.id} type="button" role="radio" aria-checked={preset === p.id && !formatId}
-            className={preset === p.id && !formatId ? "m-quality m-quality-on" : "m-quality"}
-            onClick={() => { setPreset(p.id); setFormatId(null); }}>
-            <span className="m-quality-label">{p.label}</span>
-            <span className="m-quality-hint">{p.hint}</span>
-            {preset === p.id && !formatId && <CheckIcon width={16} height={16} />}
-          </button>
-        ))}
-      </div>
+      {qualityOptions.length > 0 ? (
+        <div className="m-quality-grid" role="radiogroup" aria-label="Available qualities">
+          {qualityOptions.map((o) => (
+            <button key={o.id} type="button" role="radio" aria-checked={optionId === o.id && !formatId}
+              className={optionId === o.id && !formatId ? "m-quality m-quality-on" : "m-quality"}
+              onClick={() => { setOptionId(o.id); setFormatId(null); }}>
+              <span className="m-quality-label">{o.label}</span>
+              <span className="m-quality-hint">{optionHint(o)}</span>
+              {optionId === o.id && !formatId && <CheckIcon width={16} height={16} />}
+            </button>
+          ))}
+        </div>
+      ) : probe && entries.length > 0 ? (
+        // Playlist entries are not probed individually, so only
+        // qualities every item can deliver are offered.
+        <div className="m-quality-grid" role="radiogroup" aria-label="Quality for each item">
+          {[{ id: "best", label: "Best", hint: "Highest quality with audio, per item" },
+            { id: "audio", label: "Audio", hint: "Audio only, per item" }].map((o) => (
+            <button key={o.id} type="button" role="radio" aria-checked={preset === o.id && !formatId}
+              className={preset === o.id && !formatId ? "m-quality m-quality-on" : "m-quality"}
+              onClick={() => { setPreset(o.id); setFormatId(null); }}>
+              <span className="m-quality-label">{o.label}</span>
+              <span className="m-quality-hint">{o.hint}</span>
+              {preset === o.id && !formatId && <CheckIcon width={16} height={16} />}
+            </button>
+          ))}
+        </div>
+      ) : (
+        <p className="m-note" role="status">
+          {busy === "probe" ? "Fetching the qualities this site actually offers…"
+            : probe ? "No downloadable video or audio formats were reported for this page."
+            : "Fetch formats to see the qualities this site actually offers."}
+        </p>
+      )}
       <button type="button" className="m-btn" disabled={!url.trim() || blocked || busy !== null}
         onClick={() => void fetchFormats()}>
         {busy === "probe" ? "Fetching formats…" : "Fetch exact formats"}
@@ -1706,32 +1788,34 @@ function MediaForm({ initialUrl, onDone, embedded = false, quick = QUICK_DEFAULT
   );
 }
 
-type AddKind = "media" | "torrent" | "direct";
+type AddKind = "media" | "torrent" | "direct" | "grab";
 
-const MEDIA_HOSTS = /(^|\.)(youtube\.com|youtu\.be|youtube-nocookie\.com|vimeo\.com|twitch\.tv|soundcloud\.com|dailymotion\.com|dai\.ly|tiktok\.com|instagram\.com|facebook\.com|fb\.watch|x\.com|twitter\.com|reddit\.com|bilibili\.com|nicovideo\.jp|bandcamp\.com|mixcloud\.com|archive\.org|odysee\.com|rumble\.com|streamable\.com|wistia\.com|brightcove\.com)$/i;
-const DIRECT_EXT = /\.(zip|rar|7z|tar|gz|bz2|xz|iso|img|dmg|pkg|exe|msi|apk|aab|deb|rpm|appimage|pdf|epub|mobi|docx?|xlsx?|pptx?|csv|txt|mp3|flac|wav|ogg|m4a|mp4|mkv|webm|mov|avi|jpg|jpeg|png|gif|webp|svg|bin|dat|ova|vmdk|qcow2)$/i;
+/** File-host share links the site grabber resolves to direct files
+ *  (MediaFire, Drive, Dropbox, GoFile, Pixeldrain, Catbox, MEGA,
+ *  WeTransfer, 1fichier, Uptobox). These are not media pages and not
+ *  direct files - pasting one must grab, not probe yt-dlp or save HTML. */
+const FILE_HOSTS = /(^|\.)(mediafire\.com|dropbox\.com|dropboxusercontent\.com|drive\.google\.com|docs\.google\.com|gofile\.io|pixeldrain\.com|catbox\.moe|mega\.nz|mega\.co\.nz|wetransfer\.com|1fichier\.com|uptobox\.com)$/i;
 
-/** Smart detection for the one Add sheet: magnet/.torrent → torrent,
- *  known media page → media (formats fetched automatically), file URL →
- *  direct. An unknown page-like http(s) link is probed as media first
- *  (any yt-dlp site works); if the probe finds nothing the sheet offers
- *  the direct download instead — never a dead end. */
-function detectKind(text: string, file: File | null): { kind: AddKind; label: string } | null {
-  if (file) return { kind: "torrent", label: ".torrent file" };
-  const t = text.trim();
-  if (!t) return null;
-  if (/^magnet:/i.test(t)) return { kind: "torrent", label: "Magnet link" };
-  const first = t.split(/\s+/)[0] ?? "";
-  if (/\.torrent($|[?#])/i.test(first)) return { kind: "torrent", label: ".torrent link" };
-  if (!/^https?:\/\//i.test(first)) return null;
-  let host = ""; let path = "";
-  try { const u = new URL(first); host = u.hostname; path = u.pathname; } catch { return null; }
-  if (MEDIA_HOSTS.test(host)) return { kind: "media", label: `Video / audio page · ${host.replace(/^www\./, "")}` };
-  if (DIRECT_EXT.test(path)) return { kind: "direct", label: `Direct file · ${host.replace(/^www\./, "")}` };
-  if (t.split(/\s+/).filter(Boolean).length > 1 || /\[\d+-\d+\]/.test(t)) {
-    return { kind: "direct", label: "Direct link(s)" };
+/** Smart detection for the one Add sheet (lib/linkKind.ts, mirror
+ *  of crates/dm-media link_kind): magnet/.torrent -> torrent,
+ *  file-host page -> grab (grabber resolves the file), direct file
+ *  URL -> direct, supported media site -> media (real qualities
+ *  fetched automatically). Unknown/unsupported links are direct
+ *  file downloads — never a media quality picker. In the Full
+ *  flavor an unknown host may still upgrade to media when the
+ *  backend yt-dlp site list confirms it (maybeMedia). */
+function detectKind(text: string, file: File | null): { kind: AddKind; label: string; maybeMedia: boolean } | null {
+  if (file) return { kind: "torrent", label: ".torrent file", maybeMedia: false };
+  const c = classifyLink(text);
+  if (!c) return null;
+  if (c.kind !== "torrent" && (FILE_HOSTS.test(c.host) || c.host === "we.tl")) {
+    return { kind: "grab", label: `File host · ${c.host.replace(/^www\./, "")} — grabbing the file`, maybeMedia: false };
   }
-  return { kind: "media", label: `Page link · ${host.replace(/^www\./, "")} — checking for video/audio` };
+  return {
+    kind: c.kind === "grabber" ? "grab" : c.kind,
+    label: c.label,
+    maybeMedia: c.maybeMedia,
+  };
 }
 
 type TorrentPreview = {
@@ -1983,20 +2067,28 @@ function DirectPreview({ urls, autoProbe = true }: { urls: string[]; autoProbe?:
             hostOf(probe.final_url)].filter(Boolean).join(" · ")}
         </p>
       )}
+      {probe?.content_type?.includes("text/html") && (
+        <p className="m-note">This link is a web page, not a media site Getrix supports — use the site grabber below to pick its files, or Start to save the page itself.</p>
+      )}
       {state === "error" && <p className="m-note">Couldn't check this file's size — you can still start the download.</p>}
     </div>
   );
 }
 
-type GrabItem = { url: string; kind: string; ext: string | null; name: string };
+type GrabItem = {
+  url: string; kind: string; ext: string | null; name: string;
+  size?: number | null; host?: string | null;
+  headers?: Record<string, string> | null;
+};
 
 /** Site grabber for page links: fetch the page's downloadable links
  *  (site_grab), pick with checkboxes, add the selection in one batch.
  *  Keyed by URL in the Add sheet so a new link resets the list. */
-function SiteGrabPanel({ url, assignParams, onDone }: {
+function SiteGrabPanel({ url, assignParams, onDone, autoStart = false }: {
   url: string; assignParams: Record<string, unknown>; onDone: () => void;
+  autoStart?: boolean;
 }) {
-  const addBatch = useStore((s) => s.addBatch);
+  const addDownload = useStore((s) => s.addDownload);
   const [open, setOpen] = useState(false);
   const [items, setItems] = useState<GrabItem[] | null>(null);
   const [selected, setSelected] = useState<boolean[]>([]);
@@ -2019,16 +2111,42 @@ function SiteGrabPanel({ url, assignParams, onDone }: {
       setError(errText(e));
     } finally { setBusy(null); }
   };
+  const autoGrabbedFor = useRef("");
+  useEffect(() => {
+    if (!autoStart || autoGrabbedFor.current === url) return;
+    autoGrabbedFor.current = url;
+    void grab();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoStart, url]);
+
   const addSelected = async () => {
     if (busy || selectedItems.length === 0) return;
     const urls = selectedItems.map((item) => item.url);
     if (urls.some((u) => playBlocksUrl(u))) { setError(PLAY_YOUTUBE_MESSAGE); return; }
     setBusy("add"); setError("");
     try {
-      const result = await addBatch(urls, assignParams);
-      toast.success(`${result.added.length} of ${urls.length} downloads added`);
-      if (result.failed.length > 0) {
-        setError(`${result.failed.length} link(s) could not be added: ${result.failed[0] ? plainErrorLine(result.failed[0]) : "Something went wrong — check the links and retry."}`);
+      // Per item, so a resolved filename and any headers the direct
+      // link needs (e.g. GoFile's cookie) are stored with it.
+      let added = 0;
+      const failures: string[] = [];
+      for (const item of selectedItems) {
+        try {
+          await addDownload({
+            url: item.url,
+            ...(item.name && /\.[a-z0-9]{1,10}$/i.test(item.name)
+              ? { filename: item.name } : {}),
+            ...(item.headers && Object.keys(item.headers).length > 0
+              ? { headers: item.headers } : {}),
+            ...assignParams,
+          });
+          added += 1;
+        } catch (e) {
+          failures.push(plainErrorLine(errText(e), "Something went wrong — check the link and retry."));
+        }
+      }
+      if (added > 0) toast.success(`${added} of ${urls.length} downloads added`);
+      if (failures.length > 0) {
+        setError(`${failures.length} link(s) could not be added: ${failures[0]}`);
         return;
       }
       onDone();
@@ -2076,7 +2194,8 @@ function SiteGrabPanel({ url, assignParams, onDone }: {
                         sel.map((v, j) => (j === i ? e.target.checked : v)))} />
                     <span className="m-file-name">{item.name || item.url}</span>
                     <span className="m-grab-kind mono">
-                      {[item.kind, item.ext ? `.${item.ext.replace(/^\./, "")}` : null]
+                      {[item.host, item.kind !== "other" ? item.kind : null,
+                        item.size ? formatBytes(item.size) : null]
                         .filter(Boolean).join(" · ")}
                     </span>
                   </label>
@@ -2091,7 +2210,8 @@ function SiteGrabPanel({ url, assignParams, onDone }: {
                 disabled={busy !== null || selectedItems.length === 0}
                 onClick={() => void addSelected()}>
                 {busy === "add" ? "Starting…"
-                  : `Add ${selectedItems.length} selected download${selectedItems.length === 1 ? "" : "s"}`}
+                  : selectedItems.length === 1 ? "Start download"
+                  : `Start ${selectedItems.length} selected downloads`}
               </button>
             </>
           )}
@@ -2160,7 +2280,22 @@ function AddSheet({ initialUrl, initialFile, onClose, quick = QUICK_DEFAULTS, so
   }, [text, initialUrl]);
 
   const detected = detectKind(settled, file);
-  const kind: AddKind | null = override ?? detected?.kind ?? null;
+  // Full flavor: an unknown host starts as direct; the backend
+  // yt-dlp site list (media_supported, list-only — no generic page
+  // probe) may upgrade it to the media quality flow.
+  const [upgradedFor, setUpgradedFor] = useState("");
+  useEffect(() => {
+    if (!detected?.maybeMedia || override || !settled.trim()) return;
+    let live = true;
+    getTransport().command<{ supported?: boolean; kind?: string }>("media_supported", { url: settled.trim() })
+      .then((res) => { if (live && res?.kind === "media") setUpgradedFor(settled); })
+      .catch(() => { /* stays direct */ });
+    return () => { live = false; };
+  }, [settled, detected?.maybeMedia, override]);
+  const detectedKind: AddKind | null = detected
+    ? (upgradedFor === settled && detected.kind === "direct" ? "media" : detected.kind)
+    : null;
+  const kind: AddKind | null = override ?? detectedKind;
   const expanded = useMemo(
     () => (kind === "direct" ? expandPatterns(settled) : { urls: [] as string[], error: null }),
     [kind, settled],
@@ -2272,12 +2407,14 @@ function AddSheet({ initialUrl, initialFile, onClose, quick = QUICK_DEFAULTS, so
             <GridIcon width={16} height={16} /> {IS_IOS_SAFE ? "Supported sources" : "Supported platforms"}
           </button>
         )}
-        {detected && (
+        {detected && (detectedKind === "media" || detectedKind === "torrent") && (
           <div className="m-segmented" role="tablist" aria-label="Download type">
-            {(IS_IOS_SAFE ? [["media", "Media"], ["direct", "Direct"]] as [AddKind, string][] : [["media", "Media"], ["torrent", "Torrent"], ["direct", "Direct"]] as [AddKind, string][]).map(([k, label]) => (
+            {(detectedKind === "media"
+              ? [["media", "Media"], ["direct", "Direct"]] as [AddKind, string][]
+              : [["torrent", "Torrent"], ["direct", "Direct"]] as [AddKind, string][]).map(([k, label]) => (
               <button key={k} type="button" role="tab" aria-selected={kind === k}
                 className={kind === k ? "m-seg m-seg-on" : "m-seg"}
-                onClick={() => { setOverride(k === detected.kind ? null : k); setError(""); }}>
+                onClick={() => { setOverride(k === detectedKind ? null : k); setError(""); }}>
                 {label}
               </button>
             ))}
@@ -2321,7 +2458,10 @@ function AddSheet({ initialUrl, initialFile, onClose, quick = QUICK_DEFAULTS, so
         </div>
       )}
 
-      {!IS_IOS_SAFE && pageUrl && kind !== "torrent" && (
+      {!IS_IOS_SAFE && pageUrl && kind === "grab" && (
+        <SiteGrabPanel key={pageUrl} url={pageUrl} assignParams={assignParams} onDone={done} autoStart />
+      )}
+      {!IS_IOS_SAFE && pageUrl && kind !== "torrent" && kind !== "grab" && (
         <SiteGrabPanel key={pageUrl} url={pageUrl} assignParams={assignParams} onDone={done} />
       )}
       {kind && (
@@ -2338,7 +2478,7 @@ function AddSheet({ initialUrl, initialFile, onClose, quick = QUICK_DEFAULTS, so
         </div>
       )}
       {kind && <SaveLocationRow />}
-      {(kind === "direct" || kind === "torrent") && (
+      {(kind === "direct" || kind === "torrent" || kind === "grab") && (
         <div className="m-org-times">
           <label className="m-field">
             <span>Queue</span>
@@ -2372,6 +2512,17 @@ const MEDIA_STAGE: Record<string, string> = {
   paused: "Paused", done: "Done", failed: "Failed", cancelled: "Cancelled",
 };
 const MEDIA_ACTIVE = new Set(["queued", "extracting", "downloading_video", "downloading_audio", "merging", "post_processing"]);
+/** Honest phase label: once bytes are flowing it is downloading,
+ *  never "Checking link" (stale stage from a fallback path). */
+function mediaPhase(job: MediaJobRow): string {
+  const phase = job.progress.phase ?? MEDIA_STAGE[job.state] ?? job.state;
+  if ((job.progress.downloaded_bytes ?? 0) > 0
+    && MEDIA_ACTIVE.has(job.state)
+    && (phase === "Checking link" || phase === "Extracting info" || phase === "Queued")) {
+    return "Downloading";
+  }
+  return phase;
+}
 
 type MediaJobRow = ReturnType<typeof useStore.getState>["mediaJobs"][number];
 
@@ -2405,7 +2556,7 @@ function MediaJobCard({ job, index = 0, showThumbs = true, onOpen }: {
   const act = (cmd: string) => void getTransport().command(cmd, { id: job.id })
     .catch((e: unknown) => toast.error(plainErrorLine(e, "That didn't work")))
     .finally(() => void refresh());
-  const phase = p.phase ?? MEDIA_STAGE[job.state] ?? job.state;
+  const phase = mediaPhase(job);
   return (
     <article className="m-card m-card-static" style={{ "--m-delay": `${Math.min(index, 5) * 0.04}s` } as CSSProperties}
       onPointerDown={() => {
@@ -2530,7 +2681,7 @@ function MediaDetailSheet({ id, onClose }: { id: string; onClose: () => void }) 
         <ProgressBar value={pct} label={`Progress: ${title}`} />
       )}
       <dl className="m-detail-rows">
-        <div><dt>Status</dt><dd className="mono">{p.phase ?? MEDIA_STAGE[job.state] ?? job.state}
+        <div><dt>Status</dt><dd className="mono">{mediaPhase(job)}
           {pct !== null && active ? ` · ${Math.round(pct * 100)}%` : ""}</dd></div>
         <div><dt>Website</dt><dd className="mono">{job.site_name ?? hostOf(job.url) ?? "—"}</dd></div>
         <div><dt>Downloaded</dt><dd className="mono">
@@ -2624,11 +2775,7 @@ function HomeTab({ onOpen, onOpenMedia, onAdd, showThumbs = true }: {
   const [filterOpen, setFilterOpen] = useState(false);
   const [historyFilter, setHistoryFilter] = useState<"all" | "completed" | "failed">("all");
 
-  useEffect(() => {
-    void refreshJobs();
-    const t = window.setInterval(() => void refreshJobs(), 500);
-    return () => window.clearInterval(t);
-  }, [refreshJobs]);
+  useEffect(() => { void refreshJobs(); }, [refreshJobs]);
 
   // Storage stat is the real free space on the download storage.
   useEffect(() => {
@@ -3650,6 +3797,7 @@ function SettingsTab({ quick, onQuick, onOpenPlatforms, category, onCategoryChan
           "Sharing a link opens the quick sheet with formats and thumbnail ready. Off: links open the regular add sheet, nothing auto-fetches.",
           quick.enabled, () => saveQuick({ enabled: !quick.enabled }))}
         <p className="m-setting-label">Default quality</p>
+        <p className="m-note">A cap, not a promise: each download offers only the qualities the site actually has, at or under this.</p>
         <div className="m-chip-row" role="radiogroup" aria-label="Quick download default quality">
           {([["best","Best"],["1080p","1080p"],["720p","720p"],["audio","Audio"]] as [string,string][]).map(([id,label]) => (
             <button key={id} type="button" role="radio" aria-checked={quick.defaultQuality === id}
@@ -3844,10 +3992,17 @@ function SettingsTab({ quick, onQuick, onOpenPlatforms, category, onCategoryChan
         </button>
         )}
         {sysStatus?.notifications === false && (
-          <p className="m-note" role="status">
-            Notifications are turned off for Getrix in system settings, so
-            progress and finish alerts won't show. Downloads still run.
-          </p>
+          <>
+            <p className="m-note" role="status">
+              Notifications are turned off for Getrix, so download
+              progress and finish alerts won't show. Downloads still run.
+            </p>
+            <button type="button" className="m-btn" disabled={!isTauriRuntime()}
+              onClick={() => void invoke("android_open_notification_settings")
+                .catch((e: unknown) => toast.error(errText(e)))}>
+              Open notification settings
+            </button>
+          </>
         )}
       </section>
 
@@ -4173,6 +4328,14 @@ export default function MobileApp() {
     return () => { alive = false; clearInterval(id); };
   }, []);
   useEffect(() => { void loadQuickSettings().then(setQuick).catch(() => setQuick(QUICK_DEFAULTS)); }, []);
+  // Media progress poll at the root (~500ms): Home-only polling
+  // froze the card whenever Home unmounted (Settings, sheets).
+  const refreshMediaJobsRoot = useStore((s) => s.refreshMediaJobs);
+  useEffect(() => {
+    void refreshMediaJobsRoot();
+    const t = window.setInterval(() => void refreshMediaJobsRoot(), 500);
+    return () => window.clearInterval(t);
+  }, [refreshMediaJobsRoot]);
   // Bell feed: app auto-checks on open (+ daily background job posts the
   // system notification); mirror any update into the in-app panel.
   useEffect(() => {
@@ -4252,7 +4415,10 @@ export default function MobileApp() {
     if (clipboardWatch !== true) { setClipSuggestion(null); return; }
     const check = () => {
       if (document.visibilityState !== "visible") return;
-      void navigator.clipboard?.readText().then((text) => {
+      const read = isTauriRuntime()
+        ? invoke<string>("android_clipboard_text").catch(() => "")
+        : (navigator.clipboard?.readText() ?? Promise.resolve(""));
+      void read.then((text) => {
         const found = text?.match(/(magnet:\?[^\s]+|https?:\/\/[^\s]+)/)?.[1]
           ?.replace(/[).,\]]+$/, "");
         if (!found || found === clipDismissedRef.current) return;
@@ -4453,7 +4619,7 @@ export default function MobileApp() {
         </Sheet>
       )}
       <Onboarding />
-      <Toaster position="top-center" theme={resolveThemePref(theme)} />
+      <GetrixToaster position="bottom-center" aboveBottomNav theme={resolveThemePref(theme)} />
     </div>
   );
 }

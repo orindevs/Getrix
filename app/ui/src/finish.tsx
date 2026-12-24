@@ -5,7 +5,8 @@ import { createRoot } from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Toaster, toast } from "sonner";
+import { toast } from "sonner";
+import { GetrixToaster } from "./components/GetrixToaster";
 import { Button } from "./components/Button";
 import { CheckIcon, FolderIcon, OpenIcon, XIcon } from "./components/icons";
 import { errText, isTauriRuntime } from "./lib/transport";
@@ -106,7 +107,7 @@ function FinishApp() {
         )}
         <Button variant="ghost" onClick={close}>{t("common.close")}</Button>
       </div>
-      <Toaster position="top-center" richColors />
+      <GetrixToaster position="bottom-center" />
     </div>
   );
 }

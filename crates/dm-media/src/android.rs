@@ -391,6 +391,49 @@ pub fn open_file_path(path: &str) -> bool {
     }).unwrap_or(false)
 }
 
+/// Native clipboard text for the Add sheet Paste button.
+/// `navigator.clipboard.readText()` is denied in the Android
+/// WebView, so Paste did nothing on the phone; this reads via
+/// ClipboardManager while Getrix is foreground. "" = empty.
+pub fn clipboard_text() -> String {
+    call_string_method("com.getrix.orin.AndroidSystem", "clipboardText", &[])
+}
+
+/// Native clipboard write; false when the JNI call failed.
+pub fn clipboard_set_text(text: &str) -> bool {
+    let text = text.to_owned();
+    with_env(|env, ctx| {
+        let class = load_app_class(env, "com.getrix.orin.AndroidSystem").ok()?;
+        let jtext = jstr(env, &text)?;
+        let result = env
+            .call_static_method(
+                &class,
+                "clipboardSetText",
+                "(Landroid/content/Context;Ljava/lang/String;)Z",
+                &[JValue::Object(ctx), JValue::Object(&jtext)],
+            )
+            .ok()?;
+        result.z().ok()
+    })
+    .unwrap_or(false)
+}
+
+/// Open system per-app notification settings (permission recovery
+/// after a hard denial of POST_NOTIFICATIONS).
+pub fn open_notification_settings() {
+    with_env(|env, ctx| {
+        let class = load_app_class(env, "com.getrix.orin.AndroidSystem").ok()?;
+        env.call_static_method(
+            &class,
+            "openNotificationSettings",
+            "(Landroid/content/Context;)V",
+            &[JValue::Object(ctx)],
+        )
+        .ok()?;
+        Some(())
+    });
+}
+
 pub fn open_battery_settings() {
     with_env(|env, ctx| {
         let class = load_app_class(env, "com.getrix.orin.AndroidSystem").ok()?;

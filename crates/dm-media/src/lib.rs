@@ -20,6 +20,7 @@ pub mod components;
 pub mod delegate;
 pub mod error;
 pub mod ffmpeg;
+pub mod link_kind;
 pub mod model;
 pub mod native_extract;
 pub mod probe;
@@ -39,9 +40,11 @@ pub use delegate::{
 };
 pub use error::{classify, redact, ErrorKind, MediaError};
 pub use ffmpeg::{bundled_ffmpeg_in, bundled_ffmpeg_pair_in};
+pub use link_kind::{classify_link, is_file_host, LinkKind};
 pub use model::{
-    parse_progress_line, preset_audio_format, site_name_for_url, preset_labels, preset_selector, Chapter, EntryInfo,
-    Format, MediaInfo, PresetLabel, Progress, Subtitle,
+    parse_progress_line, preset_audio_format, quality_options, site_name_for_url, preset_labels,
+    preset_selector, Chapter, EntryInfo, Format, MediaInfo, PresetLabel, Progress, QualityOption,
+    Subtitle,
 };
 pub use probe::{
     build_probe_args, is_play_safe_allowed_host, is_youtube_host, parse_probe, probe_args, run_probe, validate_cookies,

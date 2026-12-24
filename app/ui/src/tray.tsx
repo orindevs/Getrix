@@ -3,7 +3,8 @@ import "./i18n";
 import { BackendRequired } from "./components/BackendRequired";
 import { StrictMode, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { Toaster, toast } from "sonner";
+import { toast } from "sonner";
+import { GetrixToaster } from "./components/GetrixToaster";
 import { Button } from "./components/Button";
 import { LogoMark } from "./components/Logo";
 import { OpenIcon, PauseIcon, PlayIcon, PlusIcon } from "./components/icons";
@@ -203,7 +204,7 @@ function Tray() {
           <PlusIcon width={16} height={16} />
         </Button>
       </div>
-      <Toaster position="bottom-right" />
+      <GetrixToaster position="bottom-right" />
     </div>
   );
 }

@@ -150,12 +150,18 @@ impl AcceleratedJob {
     pub fn snapshot(&self) -> crate::delegate::JobSnapshot {
         let g = lock(&self.inner);
         let mut progress = g.progress.clone();
-        progress.overall_percent = Some(match g.stage {
-            Stage::Done => 100.0,
-            Stage::Merging => 97.0,
-            Stage::PostProcessing => 99.0,
-            _ => progress.overall_percent.unwrap_or(0.0),
-        });
+        // Unknown total (common for Instagram progressive formats):
+        // keep overall_percent None so the card shows bytes/speed
+        // with an indeterminate bar instead of a stuck 0%.
+        progress.overall_percent = match g.stage {
+            Stage::Done => Some(100.0),
+            Stage::Merging => Some(97.0),
+            Stage::PostProcessing => Some(99.0),
+            Stage::Queued | Stage::Extracting => {
+                Some(progress.overall_percent.unwrap_or(0.0))
+            }
+            _ => progress.overall_percent,
+        };
         progress.phase = Some(match g.stage {
             Stage::Merging => "Merging".to_string(),
             Stage::PostProcessing => "Finishing".to_string(),
@@ -567,9 +573,14 @@ fn download_format(
         let outcome = loop {
             if let Some(progress) = running.handle.latest_progress() {
                 let mut g = lock_arc(inner);
+                // Format size is often unknown (Instagram); the
+                // engine probe usually knows the real total.
+                let effective_total = total_bytes.or_else(|| {
+                    progress.total.map(|t| completed_bytes.saturating_add(t))
+                });
                 g.progress = Progress {
                     downloaded_bytes: Some(completed_bytes.saturating_add(progress.downloaded)),
-                    total_bytes,
+                    total_bytes: effective_total,
                     total_bytes_estimate: None,
                     speed: Some(progress.speed_bps),
                     eta_seconds: progress.eta_secs,
@@ -577,7 +588,7 @@ fn download_format(
                     fragment_count: None,
                     filename: Some(filename.clone()),
                     status: Some("downloading".to_string()),
-                    overall_percent: match total_bytes {
+                    overall_percent: match effective_total {
                         Some(total) if total > 0 => Some(
                             ((completed_bytes.saturating_add(progress.downloaded)) as f64
                                 / total as f64 * 95.0).min(95.0),
@@ -686,12 +697,20 @@ fn fallback(inner: Arc<Mutex<AccInner>>, cancelled: &AtomicBool, params: &Accele
             }
             g.progress = snap.progress.clone();
             g.final_path = snap.final_path.clone();
+            // Mirror every delegate stage: keeping the pre-fallback
+            // stage left the card on "Checking link" (Extracting)
+            // for the whole download.
             g.stage = match snap.state.as_str() {
                 "done" => Stage::Done,
                 "failed" => Stage::Failed,
                 "paused" => Stage::Paused,
                 "cancelled" => Stage::Cancelled,
-                _ => g.stage,
+                "downloading_video" => Stage::DownloadingVideo,
+                "downloading_audio" => Stage::DownloadingAudio,
+                "merging" => Stage::Merging,
+                "post_processing" => Stage::PostProcessing,
+                "queued" => Stage::Queued,
+                _ => Stage::Extracting,
             };
             if snap.state == "done" || snap.state == "failed" || snap.state == "cancelled" {
                 let prior: Vec<String> = g.log.iter().cloned().collect();

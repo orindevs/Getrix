@@ -3102,9 +3102,14 @@ pub fn is_supported_url(url: &str) -> bool {
     let Some(host) = url_host(url) else {
         return false;
     };
+    // Play-safe flavor: media support is the fail-closed 32-platform
+    // allowlist only (same gate `validate_media_url` enforces), so
+    // `media_supported` / link classification never promise a
+    // quality picker for a site the download would then reject.
+    // Everything else classifies as a direct file link.
     #[cfg(feature = "play-safe")]
-    if crate::probe::is_youtube_host(&host) {
-        return false;
+    {
+        return crate::probe::is_play_safe_allowed_host(&host);
     }
     let listed = |candidate: &str| {
         !SUFFIX_ENTRIES.contains(&candidate) && SITE_HOSTS.binary_search(&candidate).is_ok()

@@ -2862,6 +2862,54 @@ impl DownloadManager {
 
     /// Removes a download row (and optionally its files from disk).
     pub fn remove(&self, id: &str, delete_file: bool) -> Result<(), DmError> {
+        // Removing an ACTIVE download stops it first and waits
+        // (bounded) for the engine to hand off, instead of failing
+        // with stop_pending — the phone showed that as an ugly
+        // "1 removal could not be confirmed" toast and the entry
+        // stayed. A stale active row with no running engine (crash
+        // leftovers) is simply removed below.
+        {
+            let active = {
+                let store = self.lock_store();
+                matches!(
+                    store.get_download(id).map_err(|e| e.to_dm_error())?,
+                    Some(row) if row.source != "torrent"
+                        && matches!(
+                            row.state,
+                            DownloadState::Probing | DownloadState::Downloading
+                        )
+                ) && self
+                    .running
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(id)
+            };
+            if active {
+                // Signal cancel; ignore a racing state change.
+                let _ = self.cancel(id);
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while Instant::now() < deadline
+                    && self
+                        .running
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains_key(id)
+                {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if self
+                    .running
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(id)
+                {
+                    return Err(DmError::new(
+                        "stop_pending",
+                        "Still stopping — try Remove again in a moment",
+                    ));
+                }
+            }
+        }
         // Never retire the row or unlink paths while the engine may be
         // publishing, or while a failed handoff leaves an active row behind.
         let row = {
@@ -2913,10 +2961,11 @@ impl DownloadManager {
                 self.pump();
                 return Ok(());
             }
-            if matches!(
-                row.state,
-                DownloadState::Probing | DownloadState::Downloading
-            ) || self
+            // Only a live engine blocks removal (active downloads
+            // were cancelled + awaited above; a stale Probing/
+            // Downloading row with no engine is crash leftovers
+            // and must be removable).
+            if self
                 .running
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -2924,7 +2973,7 @@ impl DownloadManager {
             {
                 return Err(DmError::new(
                     "stop_pending",
-                    "Stop the download and wait for it to finish before removing it",
+                    "Still stopping — try Remove again in a moment",
                 ));
             }
             if row
@@ -3536,8 +3585,8 @@ fn monitor_run(
                 state = DownloadState::Downloading;
             }
             let now = Instant::now();
-            if p.downloaded > last_persisted + 256 * 1024
-                || now.duration_since(last_persist_at) >= Duration::from_millis(750)
+            if p.downloaded > last_persisted + 64 * 1024
+                || now.duration_since(last_persist_at) >= Duration::from_millis(500)
             {
                 let store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
                 if matches!(store.get_download(&id), Ok(None)) {

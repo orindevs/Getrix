@@ -48,8 +48,21 @@ class QuickShareActivity : Activity() {
     private var downloadType: String = "video" // video | audio | playlist
     private var entryUrls: List<String> = emptyList()
     private var blocked: Boolean = false
+    private var fileHost: Boolean = false
     private var probedTitle: String = ""
     private var probedThumb: String = ""
+    private var probeDone: Boolean = false
+    private var qualityOptions: List<QualityOption> = emptyList()
+    private var selectedOption: QualityOption? = null
+
+    /** One quality the probe actually offers; [selector] already
+     *  carries its audio leg (video+audio merge pair or combined). */
+    private data class QualityOption(
+        val id: String, val label: String, val hint: String,
+        val selector: String, val formatIds: List<String>,
+        val merge: Boolean, val audioOnly: Boolean, val preset: String?,
+        val qualityHeight: Int,
+    )
 
     private lateinit var titleView: TextView
     private lateinit var subView: TextView
@@ -77,6 +90,8 @@ class QuickShareActivity : Activity() {
         // Quick download settings (mirrored from the app by MainActivity):
         // disabled -> old behaviour (open Getrix); auto-start -> start now.
         if (!prefs.getBoolean("enabled", true)) { openMain(link); finish(); return }
+        // Play: only YouTube stays blocked; any other unsupported
+        // link classified as direct above and downloads as a file.
         blocked = kind == "media" && BuildConfig.FLAVOR_NAME == "play" && !playAllowed(link)
         if (!blocked && prefs.getBoolean("autoStart", false)) { startDownload(); return }
 
@@ -93,18 +108,35 @@ class QuickShareActivity : Activity() {
             statusView.text = "Fetching video details…"
             probe()
         } else {
-            statusView.text = when (kind) {
-                "torrent" -> "Torrent · peers and trackers can see your IP address."
-                "direct" -> "Direct file download."
+            statusView.text = when {
+                kind == "torrent" -> "Torrent · peers and trackers can see your IP address."
+                fileHost -> "File-host link · direct file download."
+                kind == "direct" -> "Direct file download."
                 else -> "Ready to download."
             }
+            if (kind == "direct") probeDirect()
         }
     }
 
-    private fun classify(l: String): String = when {
-        l.startsWith("magnet:", true) || l.contains(".torrent", true) -> "torrent"
-        DIRECT_EXT.containsMatchIn(Uri.parse(l).path ?: "") -> "direct"
-        else -> "media"
+    /** Only supported media sites get the quality sheet: Play
+     *  allowlist in the Play flavor, known yt-dlp sites in Full.
+     *  File-host pages and unknown links are direct downloads. */
+    private fun classify(l: String): String {
+        if (l.startsWith("magnet:", true) || l.contains(".torrent", true)) return "torrent"
+        val host = hostOf(l)
+        if (FILE_HOSTS.any { host == it || host.endsWith(".$it") }) {
+            fileHost = true
+            return "direct"
+        }
+        if (DIRECT_EXT.containsMatchIn(Uri.parse(l).path ?: "")) return "direct"
+        val media = if (BuildConfig.FLAVOR_NAME == "play") {
+            playAllowed(l) || host == "youtube.com" || host.endsWith(".youtube.com") ||
+                host == "youtu.be"
+        } else {
+            PLAY_ALLOWED_HOSTS.any { host == it || host.endsWith(".$it") } ||
+                FULL_MEDIA_HOSTS.any { host == it || host.endsWith(".$it") }
+        }
+        return if (media) "media" else "direct"
     }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
@@ -235,7 +267,7 @@ class QuickShareActivity : Activity() {
             sheet.addView(typeRow)
             renderTypeRow()
             sheet.addView(label("Quality", R.drawable.ic_lucide_gauge))
-            qualityRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            qualityRow = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
             sheet.addView(qualityRow)
             renderQualityRow()
         }
@@ -288,10 +320,15 @@ class QuickShareActivity : Activity() {
         if (!::typeRow.isInitialized) return
         typeRow.removeAllViews()
         typeRow.addView(chip("Audio", downloadType == "audio", R.drawable.ic_lucide_music) {
-            downloadType = "audio"; renderTypeRow(); renderQualityRow()
+            downloadType = "audio"
+            selectedOption = qualityOptions.firstOrNull { it.audioOnly } ?: selectedOption
+            renderTypeRow(); renderQualityRow()
         })
         typeRow.addView(chip("Video", downloadType == "video", R.drawable.ic_lucide_film) {
             downloadType = "video"; if (preset == "audio") preset = "best"
+            if (selectedOption?.audioOnly == true) {
+                selectedOption = qualityOptions.firstOrNull { !it.audioOnly }
+            }
             renderTypeRow(); renderQualityRow()
         })
         if (entryUrls.size > 1) {
@@ -305,16 +342,189 @@ class QuickShareActivity : Activity() {
     private fun renderQualityRow() {
         if (!::qualityRow.isInitialized) return
         qualityRow.removeAllViews()
-        if (downloadType == "audio") {
-            qualityRow.addView(chip("Best audio", true, R.drawable.ic_lucide_music) {})
+        fun addChip(text: String, selected: Boolean, onClick: () -> Unit) {
+            qualityRow.addView(chip(
+                text, selected,
+                if (selected) R.drawable.ic_lucide_check else R.drawable.ic_lucide_film,
+            ) { onClick() }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = dp(8) }
+                gravity = Gravity.CENTER_VERTICAL
+            })
+        }
+        if (downloadType == "playlist") {
+            addChip("Best · highest quality with audio, per item", preset != "audio") {
+                preset = "best"; renderQualityRow()
+            }
             return
         }
-        for ((id, text) in listOf("best" to "Best", "1080p" to "1080p", "720p" to "720p")) {
-            qualityRow.addView(chip(
-                text, preset == id,
-                if (preset == id) R.drawable.ic_lucide_check else R.drawable.ic_lucide_film,
-            ) { preset = id; renderQualityRow() })
+        val options = qualityOptions.filter { it.audioOnly == (downloadType == "audio") }
+        if (options.isEmpty()) {
+            if (!probeDone) {
+                addChip("Fetching the qualities this site offers…", false) {}
+            } else if (downloadType == "audio") {
+                addChip("Best audio", true) {}
+            } else {
+                // Probe failed: one honest fallback, no invented heights.
+                addChip("Best available · highest quality with audio", true) {
+                    preset = "best"; selectedOption = null; renderQualityRow()
+                }
+            }
+            return
         }
+        for (o in options) {
+            addChip("${o.label} · ${o.hint}", selectedOption?.id == o.id) {
+                selectedOption = o
+                o.preset?.let { preset = it }
+                renderQualityRow()
+            }
+        }
+    }
+
+    /** Derive real quality options from probed formats, mirroring
+     *  crates/dm-media quality_options: group by short-side height
+     *  (portrait 1080x1920 is 1080p), video-only formats pair with
+     *  the best audio format for an ffmpeg merge, combined files
+     *  stand alone. Unknown acodec on a video format means combined
+     *  (Instagram progressive), "none" means video-only. */
+    private fun deriveQualityOptions(formats: JSONArray): List<QualityOption> {
+        data class Fmt(
+            val id: String, val ext: String, val w: Int, val h: Int,
+            val fps: Double, val size: Long, val approx: Boolean,
+            val videoOnly: Boolean, val audioOnly: Boolean, val combined: Boolean,
+            val abr: Double,
+        ) {
+            val quality get() = when {
+                w > 0 && h > 0 -> minOf(w, h)
+                h > 0 -> h
+                else -> w
+            }
+        }
+        val fmts = mutableListOf<Fmt>()
+        for (i in 0 until formats.length()) {
+            val f = formats.optJSONObject(i) ?: continue
+            val id = f.optString("format_id")
+            if (id.isEmpty() || f.optString("format_note") == "storyboard") continue
+            val vcodec = if (f.isNull("vcodec")) null else f.optString("vcodec").ifEmpty { null }
+            val acodec = if (f.isNull("acodec")) null else f.optString("acodec").ifEmpty { null }
+            val w = f.optInt("width", 0); val h = f.optInt("height", 0)
+            val hasVideo = vcodec != "none" && (vcodec != null || w > 0 || h > 0)
+            val hasAudio = acodec != "none" && (acodec != null || hasVideo)
+            if (!hasVideo && !hasAudio) continue
+            val exact = f.optLong("filesize", 0)
+            val approxSize = f.optLong("filesize_approx", 0)
+            fmts += Fmt(
+                id, f.optString("ext"), w, h, f.optDouble("fps", 0.0),
+                if (exact > 0) exact else approxSize, exact <= 0 && approxSize > 0,
+                hasVideo && !hasAudio, hasAudio && !hasVideo, hasVideo && hasAudio,
+                f.optDouble("abr", f.optDouble("tbr", 0.0)),
+            )
+        }
+        val bestAudio = fmts.filter { it.audioOnly }
+            .maxWithOrNull(compareBy({ it.abr }, { it.size }))
+        val anyAudio = fmts.any { it.audioOnly || it.combined }
+        fun sizeText(bytes: Long, approx: Boolean): String =
+            if (bytes <= 0) "" else " · " + (if (approx) "≈ " else "") + humanSize(bytes)
+        val options = mutableListOf<QualityOption>()
+        val groups = fmts.filter { !it.audioOnly && it.quality > 0 }
+            .groupBy { it.quality }.toSortedMap(reverseOrder())
+        var first = true
+        for ((quality, group) in groups) {
+            val rank = compareBy<Fmt>({ it.fps }, { it.size })
+            val combined = group.filter { it.combined }.maxWithOrNull(rank)
+            val videoOnly = group.filter { it.videoOnly }.maxWithOrNull(rank)
+            val merged = if (videoOnly != null && bestAudio != null &&
+                (combined == null || videoOnly.fps > combined.fps ||
+                    (videoOnly.fps == combined.fps && videoOnly.size > combined.size))
+            ) videoOnly else null
+            val chosen = merged ?: combined ?: videoOnly ?: continue
+            if (chosen.videoOnly && bestAudio == null && anyAudio) continue
+            val fpsSuffix = if (chosen.fps >= 48) "${chosen.fps.toInt()}" else ""
+            val label = (if (first) "Best · " else "") + "${quality}p$fpsSuffix"
+            val dims = if (chosen.w > 0 && chosen.h > 0) "${chosen.w}×${chosen.h} · " else ""
+            val audioNote = when {
+                merged != null -> "video + audio, merged"
+                chosen.combined -> "with audio"
+                else -> "no audio track on this site"
+            }
+            val total = chosen.size + (if (merged != null) bestAudio?.size ?: 0 else 0)
+            options += QualityOption(
+                id = "q$quality",
+                label = label,
+                hint = dims + chosen.ext.uppercase() + " · " + audioNote +
+                    sizeText(total, chosen.approx || (merged != null && bestAudio?.approx == true)),
+                selector = if (merged != null) "${chosen.id}+${bestAudio!!.id}" else chosen.id,
+                formatIds = if (merged != null) listOf(chosen.id, bestAudio!!.id) else listOf(chosen.id),
+                merge = merged != null,
+                audioOnly = false,
+                preset = when {
+                    first -> "best"
+                    quality == 1080 -> "1080p"
+                    quality == 720 -> "720p"
+                    else -> null
+                },
+                qualityHeight = quality,
+            )
+            first = false
+        }
+        if (bestAudio != null) {
+            options += QualityOption(
+                id = "audio", label = "Audio",
+                hint = bestAudio.ext.uppercase() + " · audio only" +
+                    sizeText(bestAudio.size, bestAudio.approx),
+                selector = bestAudio.id, formatIds = listOf(bestAudio.id),
+                merge = false, audioOnly = true, preset = "audio", qualityHeight = 0,
+            )
+        } else if (fmts.any { it.combined }) {
+            options += QualityOption(
+                id = "audio", label = "Audio", hint = "audio only",
+                selector = "ba/b", formatIds = emptyList(),
+                merge = false, audioOnly = true, preset = "audio", qualityHeight = 0,
+            )
+        }
+        return options
+    }
+
+    private fun humanSize(bytes: Long): String {
+        if (bytes < 1024) return "$bytes B"
+        val units = listOf("KB", "MB", "GB")
+        var v = bytes.toDouble(); var u = -1
+        while (v >= 1024 && u < units.size - 1) { v /= 1024; u++ }
+        return if (v >= 100) "${v.toInt()} ${units[u]}" else "%.1f %s".format(v, units[u])
+    }
+
+    /** Direct/file-host sheet: filename + size + type from a HEAD
+     *  request (bounded, best-effort) so Start is an informed tap. */
+    private fun probeDirect() {
+        Thread {
+            try {
+                val conn = URL(link).openConnection() as HttpURLConnection
+                conn.requestMethod = "HEAD"
+                conn.connectTimeout = 8000; conn.readTimeout = 8000
+                conn.instanceFollowRedirects = true
+                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Android) Getrix")
+                val code = conn.responseCode
+                if (code in 200..399) {
+                    val size = conn.contentLengthLong
+                    val type = conn.contentType?.substringBefore(';')?.trim().orEmpty()
+                    val disposition = conn.getHeaderField("Content-Disposition").orEmpty()
+                    val named = Regex("filename\\*?=(?:UTF-8'')?\"?([^\";]+)")
+                        .find(disposition)?.groupValues?.get(1)?.trim()
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        if (!named.isNullOrEmpty()) titleView.text = Uri.decode(named)
+                        val parts = listOf(
+                            if (fileHost) "File-host link" else "Direct file",
+                            if (size > 0) humanSize(size) else null,
+                            type.takeIf { it.isNotEmpty() },
+                        ).filterNotNull()
+                        statusView.text = parts.joinToString(" · ")
+                    }
+                }
+                conn.disconnect()
+            } catch (t: Throwable) { /* preview is optional */ }
+        }.start()
     }
 
     private fun displayTitle(): String = when (kind) {
@@ -341,6 +551,18 @@ class QuickShareActivity : Activity() {
         return PLAY_ALLOWED_HOSTS.any { host == it || host.endsWith(".$it") }
     }
 
+    private fun pickDefaultOption(): QualityOption? {
+        if (qualityOptions.isEmpty()) return null
+        qualityOptions.firstOrNull { it.preset == preset }?.let { return it }
+        val cap = when (preset) { "1080p" -> 1080; "720p" -> 720; else -> null }
+        if (cap != null) {
+            qualityOptions.firstOrNull {
+                !it.audioOnly && it.qualityHeight in 1..cap
+            }?.let { return it }
+        }
+        return qualityOptions.firstOrNull { !it.audioOnly } ?: qualityOptions.first()
+    }
+
     /** Probe metadata (thumbnail/title/playlist) via bundled yt-dlp. */
     private fun probe() {
         Thread {
@@ -360,8 +582,10 @@ class QuickShareActivity : Activity() {
             } catch (t: Throwable) { null }
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
+                probeDone = true
                 if (json == null) {
                     statusView.text = "Couldn't fetch preview — you can still start the download."
+                    renderQualityRow()
                     return@runOnUiThread
                 }
                 val entries = json.optJSONArray("entries")
@@ -383,13 +607,17 @@ class QuickShareActivity : Activity() {
                     if (duration > 0) "%d:%02d".format(duration / 60, duration % 60) else null,
                     if (entryUrls.size > 1) "${entryUrls.size} items" else null,
                 ).filterNotNull().distinct().joinToString(" · ")
-                val formatCount = json.optJSONArray("formats")?.length() ?: 0
+                val formats = json.optJSONArray("formats")
+                qualityOptions = if (formats != null) deriveQualityOptions(formats) else emptyList()
+                selectedOption = pickDefaultOption()
+                val formatCount = formats?.length() ?: 0
                 statusView.text = if (formatCount > 0) {
                     "Ready to download · $formatCount formats available."
                 } else {
                     "Ready to download."
                 }
                 renderTypeRow()
+                renderQualityRow()
                 val thumb = json.optString("thumbnail")
                     .ifEmpty { json.optJSONArray("thumbnails")?.let {
                         it.optJSONObject(it.length() - 1)?.optString("url") ?: ""
@@ -430,7 +658,15 @@ class QuickShareActivity : Activity() {
         if (probedThumb.isNotEmpty()) req.put("thumbnail", probedThumb)
         if (downloadType == "playlist" && entryUrls.size > 1) {
             req.put("entries", JSONArray(entryUrls))
+        } else if (kind == "media") {
+            // Real probed quality: selector carries its audio leg.
+            selectedOption?.let { o ->
+                req.put("format_selector", o.selector)
+                if (o.formatIds.isNotEmpty()) req.put("format_ids", JSONArray(o.formatIds))
+                if (o.merge) req.put("merge_output_format", "mp4")
+            }
         }
+        if (fileHost) req.put("file_host", true)
         // .torrent file path: the in-app sheet inspects it (needs bytes).
         if (kind == "torrent" && !link.startsWith("magnet:", true) &&
             !link.startsWith("http", true)
@@ -477,14 +713,14 @@ class QuickShareActivity : Activity() {
                 }
                 startActivity(intent)
             }
-            Toast.makeText(this, "Download started in Getrix", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Download started in Getrix", Toast.LENGTH_SHORT).show()
             finish()
         } catch (t: Throwable) {
             android.util.Log.e("GetrixQuick", "start failed", t)
             Toast.makeText(
                 this,
                 "Couldn't start the download — tap Start to retry.",
-                Toast.LENGTH_LONG,
+                Toast.LENGTH_SHORT,
             ).show()
             if (::startButton.isInitialized) {
                 startButton.isEnabled = true
@@ -507,6 +743,18 @@ class QuickShareActivity : Activity() {
         private val DIRECT_EXT = Regex(
             """\.(zip|rar|7z|tar|gz|bz2|xz|iso|img|dmg|pkg|exe|msi|apk|aab|deb|rpm|appimage|pdf|epub|mobi|docx?|xlsx?|pptx?|csv|txt|mp3|flac|wav|ogg|m4a|mp4|mkv|webm|mov|avi|jpg|jpeg|png|gif|webp|svg|bin|dat|ova|vmdk|qcow2)$""",
             RegexOption.IGNORE_CASE,
+        )
+        // File-host share pages: direct/grabber flow, never media.
+        private val FILE_HOSTS = listOf(
+            "mediafire.com", "dropbox.com", "dropboxusercontent.com",
+            "drive.google.com", "docs.google.com", "gofile.io",
+        )
+        // Full flavor extra yt-dlp media sites beyond the Play list.
+        private val FULL_MEDIA_HOSTS = listOf(
+            "youtube.com", "youtu.be", "youtube-nocookie.com", "twitch.tv",
+            "soundcloud.com", "dailymotion.com", "dai.ly", "bilibili.com",
+            "nicovideo.jp", "bandcamp.com", "mixcloud.com", "kick.com",
+            "wistia.com", "brightcove.com",
         )
         // Mirror of crates/dm-media PLAY_SAFE_ALLOWED_HOSTS (32 platforms).
         private val PLAY_ALLOWED_HOSTS = listOf(

@@ -271,6 +271,33 @@ export interface MediaFormat {
   protocol: string | null;
   format_note: string | null;
   language: string | null;
+  /** Computed by the backend: video with no audio track. */
+  video_only?: boolean;
+  /** Computed: audio with no video track. */
+  audio_only?: boolean;
+  /** Computed: single file carrying video and audio. */
+  combined?: boolean;
+  /** Computed warning when picking this format alone surprises. */
+  format_warning?: string | null;
+}
+
+/** One quality the probe actually offers (backend-derived from the
+ *  real formats; selector already carries its audio leg). */
+export interface QualityOption {
+  id: string;
+  label: string;
+  hint: string;
+  selector: string;
+  format_ids: string[];
+  merge: boolean;
+  quality_height?: number | null;
+  width?: number | null;
+  height?: number | null;
+  fps?: number | null;
+  size_bytes?: number | null;
+  size_approx: boolean;
+  preset?: string | null;
+  audio_only: boolean;
 }
 
 export interface MediaChapter {
@@ -305,10 +332,14 @@ export interface MediaProbeInfo {
   chapters: MediaChapter[];
   entries: MediaEntry[];
   format_count: number;
+  /** Real quality options derived from `formats` by the backend. */
+  quality_options?: QualityOption[];
 }
 
 export interface MediaProbeResponse {
   probe: MediaProbeInfo;
+  quality_options?: QualityOption[];
+  ffmpeg_available?: boolean;
   preset: string | null;
   open_picker: boolean;
   job_id?: string;

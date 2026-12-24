@@ -11,7 +11,7 @@
 use crate::components::ComponentManager;
 use crate::error::{classify, redact, ErrorKind, MediaError};
 use crate::model::MediaInfo;
-use crate::model::{parse_progress_line, Progress};
+use crate::model::{parse_progress_line, strip_ansi, strip_multiline_prefix, Progress};
 use crate::probe::{
     run_probe, validate_cookies, validate_media_url, validate_proxy, CookiesMode, JsRuntime,
     ProbeOptions,
@@ -54,10 +54,12 @@ pub(crate) fn lock_arc<T>(mutex: &Arc<Mutex<T>>) -> std::sync::MutexGuard<'_, T>
     lock(mutex.as_ref())
 }
 
-/// JSON progress template. The `download:` prefix lets the parser
-/// distinguish progress from banners; bare `NA` values are rewritten
-/// to `:null` by `parse_progress_line` (Spike D finding).
-pub const DOWNLOAD_TEMPLATE: &str = "download:{\"downloaded_bytes\":%(progress.downloaded_bytes)s,\"total_bytes\":%(progress.total_bytes)s,\"total_bytes_estimate\":%(progress.total_bytes_estimate)s,\"speed\":%(progress.speed)s,\"eta_seconds\":%(progress.eta)s,\"fragment_index\":%(progress.fragment_index)s,\"fragment_count\":%(progress.fragment_count)s,\"status\":\"%(progress.status)s\"}";
+/// JSON progress template. yt-dlp parses `download:` as the
+/// template TYPE and strips it, so the literal prefix must be in
+/// the template body too ("download:download:{...}") or progress
+/// lines arrive as bare JSON. Bare `NA` values are rewritten to
+/// `:null` by `parse_progress_line` (Spike D finding).
+pub const DOWNLOAD_TEMPLATE: &str = "download:download:{\"downloaded_bytes\":%(progress.downloaded_bytes)s,\"total_bytes\":%(progress.total_bytes)s,\"total_bytes_estimate\":%(progress.total_bytes_estimate)s,\"speed\":%(progress.speed)s,\"eta_seconds\":%(progress.eta)s,\"fragment_index\":%(progress.fragment_index)s,\"fragment_count\":%(progress.fragment_count)s,\"status\":\"%(progress.status)s\"}";
 
 /// Default output template (docs/06 section 6).
 pub const DEFAULT_OUTPUT_TEMPLATE: &str = "%(title)s [%(id)s].%(ext)s";
@@ -68,7 +70,7 @@ pub const DEFAULT_OUTPUT_TEMPLATE: &str = "%(title)s [%(id)s].%(ext)s";
 pub struct JobSpec {
     /// Page/media URL.
     pub url: String,
-    /// yt-dlp format selector (`bv*+ba/b`, preset-expanded, …).
+    /// yt-dlp format selector (`bv+ba/b`, preset-expanded, …).
     pub format_selector: String,
     /// Destination directory.
     pub output_dir: PathBuf,
@@ -336,10 +338,11 @@ impl JobSpec {
             full_template,
             "--progress-template".into(),
             DOWNLOAD_TEMPLATE.into(),
-            // Continuous progress (1.0.4): emit at most every 0.5 s
-            // instead of yt-dlp's coarse default bursts.
+            // Continuous progress: emit at most every 0.25 s
+            // instead of yt-dlp's coarse default bursts, so the
+            // card/notification tick ~2x per UI poll.
             "--progress-delta".into(),
-            "0.5".into(),
+            "0.25".into(),
             // Sanitized, bounded filenames: "Title - TikTok.mp4"
             // with <>:"/\\|?* stripped by yt-dlp itself.
             "--windows-filenames".into(),
@@ -347,6 +350,13 @@ impl JobSpec {
             "180".into(),
             "--print".into(),
             "after_move:filepath".into(),
+            // ROOT CAUSE of 0% "Checking link": --print implies
+            // --quiet in yt-dlp, and quiet implies noprogress —
+            // no Destination/progress lines were ever emitted.
+            // --no-quiet + --progress restore them (verified
+            // against the bundled yt-dlp + a real Instagram reel).
+            "--no-quiet".into(),
+            "--progress".into(),
             "--concurrent-fragments".into(),
             self.concurrent_fragments.clamp(1, 16).to_string(),
         ];
@@ -716,6 +726,11 @@ pub struct DelegateJob {
     overall_peak: f64,
     seen_destinations: Vec<String>,
     current_is_audio: bool,
+    /// Removed by the user while a detached Android writer is
+    /// still running: hidden from snapshots, retained until the
+    /// writer exits so its partial output can be cleaned up
+    /// instead of orphaned (and still consuming data unseen).
+    removed: bool,
 }
 
 impl DelegateJob {
@@ -743,6 +758,7 @@ impl DelegateJob {
             overall_peak: 0.0,
             seen_destinations: Vec::new(),
             current_is_audio: false,
+            removed: false,
         }
     }
 
@@ -822,34 +838,59 @@ impl DelegateJob {
                 .spawn(move || {
                     use std::io::{Read as _, Seek as _, SeekFrom};
                     let mut pos: u64 = 0;
-                    let mut buf = String::new();
+                    let mut buf: Vec<u8> = Vec::new();
                     loop {
                         if tail_stop_thread.load(Ordering::SeqCst) {
                             return;
                         }
                         match std::fs::File::open(&tail_path) {
                             Ok(mut f) => {
+                                // Log recreated/truncated (resume):
+                                // restart from the beginning instead
+                                // of waiting past EOF forever.
+                                if f.metadata().map(|m| m.len()).unwrap_or(0) < pos {
+                                    pos = 0;
+                                    buf.clear();
+                                }
                                 let _ = f.seek(SeekFrom::Start(pos));
-                                let mut s = String::new();
-                                if let Ok(n) = f.read_to_string(&mut s) {
+                                // Byte-based lossy decode: read_to_string
+                                // failed wholesale on a multi-byte char
+                                // split across reads (emoji titles),
+                                // wedging pos and freezing progress.
+                                let mut chunk = Vec::new();
+                                if let Ok(n) = f.read_to_end(&mut chunk) {
                                     if n > 0 {
                                         pos += n as u64;
-                                        buf.push_str(&s);
-                                        while let Some(i) = buf.find('\n') {
-                                            let line: String = buf.drain(..=i).collect();
-                                            match tail_tx.try_send(line.trim_end().to_owned()) {
+                                        buf.extend_from_slice(&chunk);
+                                        // Split on \n and bare \r: progress
+                                        // printers may use either.
+                                        while let Some(i) = buf
+                                            .iter()
+                                            .position(|b| *b == b'\n' || *b == b'\r')
+                                        {
+                                            let line: Vec<u8> = buf.drain(..=i).collect();
+                                            let text = String::from_utf8_lossy(&line);
+                                            let text = text.trim_end();
+                                            if text.is_empty() {
+                                                continue;
+                                            }
+                                            match tail_tx.try_send(text.to_owned()) {
                                                 Ok(()) => {}
                                                 // Full: drop the line, keep tailing.
                                                 Err(mpsc::TrySendError::Full(_)) => {}
                                                 Err(mpsc::TrySendError::Disconnected(_)) => return,
                                             }
                                         }
+                                        // Bound a never-terminated line.
+                                        if buf.len() > MAX_OUTPUT_LINE {
+                                            buf.clear();
+                                        }
                                     }
                                 }
                             }
                             Err(_) => {}
                         }
-                        std::thread::sleep(Duration::from_millis(300));
+                        std::thread::sleep(Duration::from_millis(100));
                     }
                 })
             {
@@ -1125,9 +1166,17 @@ impl DelegateJob {
         while self.log.len() > LOG_TAIL_LINES {
             self.log.pop_front();
         }
-        if !stdout {
-            return;
-        }
+        // Progress/destination/merger lines are parsed from both
+        // streams: yt-dlp routes some of them to stderr depending
+        // on version/flags, and ignoring stderr left jobs stuck at
+        // "Checking link" 0% while bytes were already flowing.
+        let _ = stdout;
+        // Normalize for matching: ANSI colour codes and yt-dlp's
+        // multiline "1: "/"2: " stream prefix must not hide
+        // progress/Destination/Merger lines (fragmented downloads
+        // sat at 0% "Checking link" because of the prefix).
+        let normalized = strip_ansi(line.trim());
+        let line = strip_multiline_prefix(normalized.trim());
         // A detached writer's late output must never resurrect a
         // Paused/Cancelled/terminal job into Merging/PostProcessing
         // (audit §6.2). Log, progress and final_path still update:
@@ -1217,6 +1266,19 @@ impl DelegateJob {
         } else if let Some(path) = final_path_candidate(line, &self.spec.output_dir) {
             // `after_move:filepath` prints the finished file's path.
             self.final_path = Some(path);
+        } else if line.starts_with("[download]") && !stage_locked {
+            // Any other `[download]` line (fragment counts, resume
+            // notices) means extraction is over and bytes are
+            // moving — leave "Checking link" even if the first
+            // progress-template line has not landed yet.
+            if matches!(self.stage, Stage::Queued | Stage::Extracting) {
+                self.stage = if self.current_is_audio {
+                    Stage::DownloadingAudio
+                } else {
+                    Stage::DownloadingVideo
+                };
+                self.refresh_overall();
+            }
         }
     }
 
@@ -1360,11 +1422,23 @@ impl DelegateJob {
             // ETA covers audio + merge too, not just the video stream.
             progress.eta_seconds = progress.eta_seconds.map(|e| e * 1.18 + 2.0);
         }
-        progress.overall_percent = Some(if self.stage == Stage::Done {
-            100.0
+        // Downloading with bytes flowing but no known total or
+        // fragment count: report no percent (card shows bytes +
+        // speed, indeterminate bar) instead of a stuck 0%.
+        let unknown_total = matches!(
+            self.stage,
+            Stage::DownloadingVideo | Stage::DownloadingAudio
+        ) && self.overall_peak <= 0.0
+            && progress.downloaded_bytes.is_some_and(|b| b > 0)
+            && progress.total_bytes.is_none()
+            && progress.fragment_count.is_none();
+        progress.overall_percent = if unknown_total {
+            None
+        } else if self.stage == Stage::Done {
+            Some(100.0)
         } else {
-            self.overall_peak
-        });
+            Some(self.overall_peak)
+        };
         progress.phase = Some(self.phase_label().to_string());
         JobSnapshot {
             mode: "delegate".to_string(),
@@ -1794,13 +1868,36 @@ impl MediaManager {
 
     /// Snapshots of all jobs, ordered by id.
     pub fn snapshots(&self) -> Vec<JobSnapshot> {
+        // Prune user-removed jobs whose detached writer has now
+        // exited, cleaning their per-job partial folder.
+        {
+            let mut jobs = lock(&self.jobs);
+            let done: Vec<String> = jobs
+                .iter()
+                .filter_map(|(id, job)| {
+                    let mut job = lock_arc(job);
+                    job.poll();
+                    (job.removed && !job.detached_running()).then(|| id.clone())
+                })
+                .collect();
+            for id in done {
+                if let Some(job) = jobs.remove(&id) {
+                    let job = lock_arc(&job);
+                    // Only the Android per-job folder (.jobs/<id>)
+                    // is ours to delete; never a user save folder.
+                    if job.spec.output_dir.components().any(|c| c.as_os_str() == ".jobs") {
+                        let _ = std::fs::remove_dir_all(&job.spec.output_dir);
+                    }
+                }
+            }
+        }
         let jobs: Vec<Arc<Mutex<DelegateJob>>> = lock(&self.jobs).values().cloned().collect();
         let mut out: Vec<JobSnapshot> = jobs
             .iter()
-            .map(|job| {
+            .filter_map(|job| {
                 let mut job = lock_arc(job);
                 job.poll();
-                job.snapshot()
+                (!job.removed).then(|| job.snapshot())
             })
             .collect();
         {
@@ -1821,9 +1918,20 @@ impl MediaManager {
             job.cancel();
             return true;
         }
-        let job = lock(&self.jobs).remove(id);
+        let job = lock(&self.jobs).get(id).cloned();
         if let Some(job) = job {
-            lock_arc(&job).cancel();
+            let mut job = lock_arc(&job);
+            job.cancel();
+            if job.detached_running() {
+                // Android writer cannot be killed in-process: hide
+                // the job now, retain it until the writer exits
+                // (snapshots() prunes + cleans partials). Dropping
+                // it here orphaned a still-downloading writer.
+                job.removed = true;
+            } else {
+                drop(job);
+                lock(&self.jobs).remove(id);
+            }
             return true;
         }
         false
@@ -1849,6 +1957,20 @@ impl MediaManager {
             let matches = info.webpage_url.as_deref() == Some(url)
                 || info.extra.get("original_url").and_then(|v| v.as_str()) == Some(url);
             matches.then(|| (info.title.clone(), info.thumbnail.clone()))
+        })
+    }
+
+    /// Full cached probe for this URL, when one is still fresh.
+    /// Lets `media_download` rewrite a lone video-only format id
+    /// into a video+audio merge without re-probing (a re-probe
+    /// would queue behind the global yt-dlp lock and stall the
+    /// job at "Checking link").
+    pub fn cached_probe_info(&self, url: &str) -> Option<MediaInfo> {
+        let cache = lock(&self.cache);
+        cache.values().find_map(|(at, info)| {
+            let matches = info.webpage_url.as_deref() == Some(url)
+                || info.extra.get("original_url").and_then(|v| v.as_str()) == Some(url);
+            (matches && at.elapsed() < PROBE_CACHE_TTL).then(|| info.clone())
         })
     }
 
@@ -1949,7 +2071,7 @@ mod tests {
     fn spec() -> JobSpec {
         JobSpec::new(
             "https://example.com/watch?v=1",
-            "bv*+ba/b",
+            "bv+ba/b",
             PathBuf::from("/tmp/out"),
         )
     }
@@ -1999,6 +2121,11 @@ mod tests {
         let joined = args.join(" ");
         assert!(!joined.contains("../../evil"), "{joined}");
         assert!(args.iter().any(|a| a == "--ignore-config"));
+        // --print implies --quiet+noprogress in yt-dlp; without
+        // these the progress template never fires (0% bug).
+        assert!(args.iter().any(|a| a == "--no-quiet"), "{joined}");
+        assert!(args.iter().any(|a| a == "--progress"), "{joined}");
+        assert!(args.iter().any(|a| a == "--newline"), "{joined}");
     }
 
     #[test]
@@ -2086,6 +2213,30 @@ mod tests {
     }
 
     #[test]
+    fn checking_link_transitions_on_stderr_progress_and_download_lines() {
+        // Regression: jobs stuck at "Checking link" 0% while yt-dlp
+        // was already downloading — progress lines arriving on
+        // stderr were dropped, and no stage change happened until
+        // a Destination line.
+        let mut job = DelegateJob::new("media-1".into(), spec());
+        job.stage = Stage::Extracting;
+        job.note_line(false, "[download] Downloading item 1 of 1");
+        assert_eq!(job.stage, Stage::DownloadingVideo);
+        job.note_line(
+            false,
+            r#"download:{"downloaded_bytes":250,"total_bytes":1000,"total_bytes_estimate":null,"speed":100.0,"eta_seconds":7,"fragment_index":null,"fragment_count":null,"status":"downloading"}"#,
+        );
+        let snap = job.snapshot();
+        assert_eq!(snap.state, "downloading_video");
+        assert_eq!(snap.progress.phase.as_deref(), Some("Downloading video"));
+        assert!(snap.progress.overall_percent.unwrap() > 0.0);
+        assert_eq!(snap.progress.downloaded_bytes, Some(250));
+        // Merger line on stderr also lands.
+        job.note_line(false, "[Merger] Merging formats into \"/tmp/out/x.mp4\"");
+        assert_eq!(job.stage, Stage::Merging);
+    }
+
+    #[test]
     fn final_path_must_exist_under_output_dir() {
         let dir = std::env::temp_dir().join(format!("getrix-fp-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2115,6 +2266,16 @@ mod tests {
         // previously sent through and failed at merge time.
         assert_eq!(downgrade_selector_without_ffmpeg("137+140"), "b");
         assert_eq!(downgrade_selector_without_ffmpeg("137+140/18"), "b/18");
+        // Current presets (portrait-aware caps) downgrade to
+        // combined equivalents, portrait leg first.
+        assert_eq!(
+            downgrade_selector_without_ffmpeg(crate::model::preset_selector("best").unwrap()),
+            "b"
+        );
+        assert_eq!(
+            downgrade_selector_without_ffmpeg(crate::model::preset_selector("1080p").unwrap()),
+            "b[width<=1080][height>1080]/b[height<=1080]/b"
+        );
         // No merge requested: unchanged.
         assert_eq!(downgrade_selector_without_ffmpeg("ba/b"), "ba/b");
         assert_eq!(downgrade_selector_without_ffmpeg("18"), "18");

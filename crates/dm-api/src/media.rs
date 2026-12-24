@@ -43,61 +43,11 @@ mod inner {
     use dm_media::error::ErrorKind;
     use dm_media::probe::{CookiesMode, JsRuntime, ProbeOptions};
     use dm_media::{
-        preset_audio_format, preset_labels, preset_selector, JobSpec, MediaError, MediaManager,
+        classify_link, preset_audio_format, preset_labels, preset_selector, quality_options,
+        JobSpec, LinkKind, MediaError, MediaManager,
     };
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-    use std::time::{Duration, Instant};
 
     static MEDIA: OnceLock<MediaManager> = OnceLock::new();
-
-    /// URL → support answer for live yt-dlp checks (docs/05 §11.1).
-    /// Positives live 10 min; negatives 60 s so a transient failure
-    /// (offline, timeout) retries on the next page load. Wholesale
-    /// clear past [`SupportCache::CAP`] entries.
-    struct SupportCache {
-        // Keyed by a hash of origin+path: signed query strings are
-        // never retained (A26).
-        map: HashMap<u64, (bool, Instant)>,
-    }
-
-    fn support_key(url: &str) -> u64 {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-        let stripped = url.split(['?', '#']).next().unwrap_or(url);
-        let mut hasher = DefaultHasher::new();
-        stripped.hash(&mut hasher);
-        hasher.finish()
-    }
-
-    impl SupportCache {
-        const POS_TTL: Duration = Duration::from_secs(600);
-        const NEG_TTL: Duration = Duration::from_secs(60);
-        const CAP: usize = 512;
-
-        fn get(&self, url: &str) -> Option<bool> {
-            let (ok, at) = self.map.get(&support_key(url))?;
-            let ttl = if *ok { Self::POS_TTL } else { Self::NEG_TTL };
-            (at.elapsed() <= ttl).then_some(*ok)
-        }
-
-        fn set(&mut self, url: &str, ok: bool) {
-            if self.map.len() >= Self::CAP {
-                self.map.clear();
-            }
-            self.map.insert(support_key(url), (ok, Instant::now()));
-        }
-    }
-
-    static SUPPORT_CACHE: OnceLock<Mutex<SupportCache>> = OnceLock::new();
-
-    fn support_cache() -> &'static Mutex<SupportCache> {
-        SUPPORT_CACHE.get_or_init(|| {
-            Mutex::new(SupportCache {
-                map: HashMap::new(),
-            })
-        })
-    }
 
     /// Process-wide media manager (components under `<data>/components`).
     pub fn media_manager() -> &'static MediaManager {
@@ -480,7 +430,8 @@ mod inner {
                         map.remove(key);
                     }
                     if !map.contains_key("thumbnail") {
-                        if let Some(best) = map.get("thumbnails")
+                        if let Some(best) = map
+                            .get("thumbnails")
                             .and_then(Value::as_array)
                             .and_then(|a| a.last())
                             .and_then(|e| e.get("url"))
@@ -523,6 +474,39 @@ mod inner {
         serde_json::to_value(snap).unwrap_or_else(|_| json!({"id": snap.id, "state": snap.state}))
     }
 
+    /// Rewrite a lone video-only format id into `video+audio` using
+    /// the cached probe, so no caller can accidentally download a
+    /// silent video. Selectors that already merge, fall back, or
+    /// filter (`+`, `/`, `[`) pass through; so do combined/audio
+    /// ids and ids the cache does not know.
+    fn guard_silent_selector(mgr: &MediaManager, url: &str, selector: String) -> String {
+        if selector.contains(['+', '/', '[', '(', ',']) {
+            return selector;
+        }
+        let Some(info) = mgr.cached_probe_info(url) else {
+            return selector;
+        };
+        let Some(format) = info
+            .formats
+            .iter()
+            .find(|f| f.format_id.as_deref() == Some(selector.as_str()))
+        else {
+            return selector;
+        };
+        if !format.has_video() || format.has_audio() {
+            return selector;
+        }
+        let best_audio = info
+            .formats
+            .iter()
+            .filter(|f| f.has_audio() && !f.has_video())
+            .max_by_key(|f| f.abr.or(f.tbr).map(|v| v.round() as u64).unwrap_or(0));
+        match best_audio.and_then(|a| a.format_id.as_deref()) {
+            Some(audio_id) => format!("{selector}+{audio_id}"),
+            None => selector,
+        }
+    }
+
     /// Tries to start an Accelerated job (docs/06 section 1) from a
     /// cached probe: explicit format ids (`format_ids`) or a preset
     /// whose best plain-HTTPS pick(s) are unambiguous. Returns None
@@ -554,49 +538,82 @@ mod inner {
             ..ProbeOptions::default()
         };
         let info = mgr.probe(&binary, url, &opts).ok()?;
-        let chosen: Vec<dm_media::Format> =
+        // Choice comes from the same real quality options the UI
+        // shows (or the explicit format ids the UI picked). A lone
+        // video-only stream is NEVER accelerated on its own — that
+        // was a silent-video route: pair it with the best audio
+        // format, or fall back to Delegate which merges via yt-dlp.
+        let plain_by_id = |id: &str| {
+            info.formats
+                .iter()
+                .find(|f| f.format_id.as_deref() == Some(id))
+                .filter(|f| dm_media::is_plain_https_format(f))
+                .cloned()
+        };
+        let best_plain_audio = || {
+            info.formats
+                .iter()
+                .filter(|f| f.has_audio() && !f.has_video())
+                .filter(|f| dm_media::is_plain_https_format(f))
+                .max_by_key(|f| f.size_bytes().unwrap_or(0))
+                .cloned()
+        };
+        let mut chosen: Vec<dm_media::Format> =
             if let Some(ids) = p.get("format_ids").and_then(Value::as_array) {
                 let ids: Vec<&str> = ids.iter().filter_map(Value::as_str).collect();
-                info.formats
-                    .iter()
-                    .filter(|f| {
-                        f.format_id
-                            .as_deref()
-                            .map(|id| ids.contains(&id))
-                            .unwrap_or(false)
-                    })
-                    .filter(|f| dm_media::is_plain_https_format(f))
-                    .cloned()
-                    .collect()
+                if ids.is_empty() {
+                    Vec::new()
+                } else {
+                    ids.iter().filter_map(|id| plain_by_id(id)).collect()
+                }
             } else {
-                let plain: Vec<&dm_media::Format> = info
-                    .formats
+                let preset = opt_str(p, "preset").unwrap_or_else(|| "best".to_string());
+                let options = quality_options(&info, true);
+                let option = options
                     .iter()
-                    .filter(|f| dm_media::is_plain_https_format(f))
-                    .collect();
-                let muxed = plain
-                    .iter()
-                    .filter(|f| f.has_video() && f.has_audio())
-                    .max_by_key(|f| f.height.unwrap_or(0));
-                match muxed {
-                    Some(f) => vec![(*f).clone()],
-                    None => {
-                        let v = plain
-                            .iter()
-                            .filter(|f| f.has_video() && !f.has_audio())
-                            .max_by_key(|f| f.height.unwrap_or(0));
-                        let a = plain
-                            .iter()
-                            .filter(|f| f.has_audio() && !f.has_video())
-                            .max_by_key(|f| f.size_bytes().unwrap_or(0));
-                        match (v, a) {
-                            (Some(v), Some(a)) => vec![(*v).clone(), (*a).clone()],
-                            (Some(v), None) => vec![(*v).clone()],
-                            _ => Vec::new(),
-                        }
-                    }
+                    .find(|o| o.preset == Some(preset.as_str()))
+                    .or_else(|| {
+                        // Saved cap above everything available (or
+                        // between groups): highest group at/under
+                        // the cap, else Best — never a fake quality.
+                        let cap = match preset.as_str() {
+                            "1080p" => Some(1080),
+                            "720p" => Some(720),
+                            _ => None,
+                        };
+                        cap.and_then(|cap| {
+                            options.iter().find(|o| {
+                                !o.audio_only && o.quality_height.is_some_and(|h| h <= cap)
+                            })
+                        })
+                        .or_else(|| options.iter().find(|o| !o.audio_only))
+                    });
+                match option {
+                    Some(o) if !o.format_ids.is_empty() => o
+                        .format_ids
+                        .iter()
+                        .filter_map(|id| plain_by_id(id))
+                        .collect(),
+                    _ => Vec::new(),
                 }
             };
+        // Explicit ids that are not all plain-HTTPS (DASH/HLS):
+        // Delegate handles them; do not silently drop a leg.
+        if let Some(ids) = p.get("format_ids").and_then(Value::as_array) {
+            if !ids.is_empty() && chosen.len() != ids.len() {
+                return None;
+            }
+        }
+        let has_video = chosen.iter().any(|f| f.has_video());
+        let has_audio = chosen.iter().any(|f| f.has_audio());
+        if has_video && !has_audio {
+            match best_plain_audio() {
+                Some(audio) => chosen.push(audio),
+                // No plain audio leg: Delegate merges (or the
+                // source truly has no audio — yt-dlp decides).
+                None => return None,
+            }
+        }
         if chosen.is_empty() {
             return None;
         }
@@ -707,52 +724,22 @@ mod inner {
         match cmd {
             "media_supported" => {
                 let url = req_str(p, "url")?;
-                // Fast path: the generated host list, no yt-dlp needed.
-                if dm_media::site_allowlist::is_supported_url(&url) {
-                    return Ok(json!({"supported": true, "url": url, "source": "list"}));
-                }
-                // `live: true` (content script, docs/05 §11.1) asks
-                // yt-dlp itself for the long tail instead of answering
-                // from the list alone.
-                let live = p.get("live").and_then(Value::as_bool).unwrap_or(false);
-                if !live {
-                    return Ok(json!({"supported": false, "url": url, "source": "list"}));
-                }
-                if let Some(cached) = support_cache()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&url)
-                {
-                    return Ok(json!({"supported": cached, "url": url, "source": "probe"}));
-                }
-                let (supported, cacheable) = match resolve_ytdlp() {
-                    Ok(binary) => {
-                        let opts = ProbeOptions {
-                            timeout: Duration::from_secs(10),
-                            flat_playlist: true,
-                            cookies: cookies_from(p, defaults),
-                            proxy: proxy_from(p, defaults),
-                            js_runtime: resolve_js_runtime(),
-                            ..ProbeOptions::default()
-                        };
-                        match mgr.probe(&binary, &url, &opts) {
-                            Ok(_) => (true, true),
-                            // Unsupported/DRM, offline, timeout… all answer
-                            // "no" here; negatives expire in 60 s.
-                            Err(_) => (false, true),
-                        }
-                    }
-                    // yt-dlp not installed yet — do not cache: the user
-                    // may install video tools at any moment.
-                    Err(_) => (false, false),
-                };
-                if cacheable {
-                    support_cache()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .set(&url, supported);
-                }
-                Ok(json!({"supported": supported, "url": url, "source": "probe"}))
+                // Classification first: file-host pages, direct
+                // file URLs and unknown links are direct/grabber
+                // downloads, never a media quality picker. Only a
+                // supported media site (Play allowlist in play-safe
+                // builds, full yt-dlp site list otherwise) answers
+                // supported. A live generic-extractor probe must
+                // not upgrade an unknown page to "media" — it
+                // succeeds on almost any page with an og:video tag.
+                let kind = classify_link(&url);
+                let supported = kind == LinkKind::Media;
+                Ok(json!({
+                    "supported": supported,
+                    "kind": kind.as_str(),
+                    "url": url,
+                    "source": "list",
+                }))
             }
             "media_probe" => {
                 let _guard = media_guard()?;
@@ -790,8 +777,18 @@ mod inner {
                 // PATH even when resolve_ffmpeg is None; Android
                 // availability is exactly the bundled binary.
                 let ffmpeg_available = !cfg!(target_os = "android") || resolve_ffmpeg().is_some();
+                // Real qualities only, derived from the probed
+                // formats — the UI renders exactly these options
+                // (no fake 1080p/720p when the source lacks them),
+                // each selector already carrying its audio leg.
+                let options = quality_options(&info, ffmpeg_available);
+                let options_json = serde_json::to_value(&options).unwrap_or_else(|_| json!([]));
+                if let Some(obj) = probe_value.as_object_mut() {
+                    obj.insert("quality_options".into(), options_json.clone());
+                }
                 let mut resp = json!({
                     "probe": probe_value,
+                    "quality_options": options_json,
                     "preset": preset,
                     "open_picker": open_picker || preset.as_deref() == Some("more") || preset.is_none(),
                     "ffmpeg_available": ffmpeg_available,
@@ -802,7 +799,8 @@ mod inner {
                 // metadata, then start the job immediately (Delegate
                 // by default, Accelerated when mode requests it).
                 if let Some(selector) = preset.as_deref().and_then(preset_selector) {
-                    let accelerated = cfg!(target_os = "ios") || opt_str(p, "mode").as_deref() == Some("accelerated");
+                    let accelerated = cfg!(target_os = "ios")
+                        || opt_str(p, "mode").as_deref() == Some("accelerated");
                     let started = if accelerated {
                         match try_start_accelerated(p, &url, selector, defaults) {
                             Some(res) => res,
@@ -842,9 +840,16 @@ mod inner {
                             .and_then(preset_selector)
                             .map(str::to_owned)
                     })
-                    .unwrap_or_else(|| "bv*+ba/b".to_string());
+                    .unwrap_or_else(|| "bv+ba/b".to_string());
+                // Guard: a lone video-only format id (exact-format
+                // pickers, older clients) must merge with the best
+                // audio format instead of downloading silent video.
+                // Uses the cached probe only — re-probing here
+                // would queue behind the global yt-dlp lock.
+                let selector = guard_silent_selector(mgr, &url, selector);
                 let binary = resolve_ytdlp()?;
-                let accelerated = cfg!(target_os = "ios") || opt_str(p, "mode").as_deref() == Some("accelerated");
+                let accelerated =
+                    cfg!(target_os = "ios") || opt_str(p, "mode").as_deref() == Some("accelerated");
                 let job_id = if accelerated {
                     match try_start_accelerated(p, &url, &selector, defaults) {
                         Some(res) => res?,

@@ -125,8 +125,13 @@ class GetrixDownloadService : Service() {
     }
 
     private fun actionIntent(action: String, requestCode: Int): PendingIntent {
-        val intent = Intent(this, GetrixDownloadService::class.java).setAction(action)
-        return PendingIntent.getService(
+        // Broadcast, not getService: if the system killed the FGS
+        // but left the notification, a service PendingIntent would
+        // restart it in the background and it must call
+        // startForeground within seconds or crash. The receiver
+        // queues the action for Rust exactly like Retry does.
+        val intent = Intent(this, DownloadActionReceiver::class.java).setAction(action)
+        return PendingIntent.getBroadcast(
             this, requestCode, intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
@@ -160,6 +165,11 @@ class GetrixDownloadService : Service() {
             .setProgress(100, percent.coerceIn(0, 100), percent < 0 && !paused)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            // Show as soon as the download starts, not after
+            // Android's deferred-FGS-notification delay.
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentIntent(openApp)
             .addAction(
                 0, if (paused) "Resume" else "Pause",

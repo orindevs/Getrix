@@ -1,7 +1,7 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import { useMemo, useState } from "react";
 import { formatBytes } from "../lib/format";
-import type { MediaFormat, MediaProbeInfo } from "../lib/types";
+import type { MediaFormat, MediaProbeInfo, QualityOption } from "../lib/types";
 import { Button } from "./Button";
 
 export interface PickerChoice {
@@ -19,15 +19,24 @@ export interface PickerChoice {
 
 type TabId = "video" | "audio" | "subtitles" | "playlist";
 type Selection =
+  | { kind: "option"; option: QualityOption }
   | { kind: "preset"; preset: string }
   | { kind: "format"; formatId: string }
   | null;
 
 function hasVideo(f: MediaFormat): boolean {
-  return f.vcodec !== null && f.vcodec !== "none";
+  if (f.video_only || f.combined) return true;
+  if (f.audio_only) return false;
+  if (f.vcodec === "none") return false;
+  return Boolean(f.vcodec || f.width || f.height);
 }
 function hasAudio(f: MediaFormat): boolean {
-  return f.acodec !== null && f.acodec !== "none";
+  if (f.audio_only || f.combined) return true;
+  if (f.video_only) return false;
+  if (f.acodec === "none") return false;
+  // Unknown acodec on a video format means combined (Instagram
+  // progressive files report acodec: null), not silent.
+  return Boolean(f.acodec || hasVideo(f));
 }
 function formatSize(f: MediaFormat): number | null {
   return f.filesize ?? f.filesize_approx;
@@ -40,17 +49,6 @@ function largestSize(formats: MediaFormat[]): number | null {
   }
   return best;
 }
-function estimateForPreset(preset: string, formats: MediaFormat[]): number | null {
-  const videos = formats.filter(hasVideo);
-  const audios = formats.filter((f) => hasAudio(f) && !hasVideo(f));
-  const cap = preset === "1080p" ? 1080 : preset === "720p" ? 720 : null;
-  const capped = cap ? videos.filter((f) => (f.height ?? Infinity) <= cap) : videos;
-  if (preset === "audio" || preset === "m4a") return largestSize(audios);
-  const v = largestSize(capped.length > 0 ? capped : videos);
-  const a = largestSize(audios);
-  if (v !== null && a !== null) return v + a;
-  return v ?? a ?? largestSize(formats);
-}
 function shortCodec(codec: string | null): string {
   if (!codec || codec === "none") return "unknown";
   return codec.split(".")[0] ?? codec;
@@ -61,12 +59,9 @@ function resolutionOf(f: MediaFormat): string {
   return f.format_note ?? "unknown";
 }
 
-const PRESETS: { id: string; label: string; hint: string; merge?: string }[] = [
-  { id: "best", label: "Best available", hint: "Highest quality with audio" },
-  { id: "1080p", label: "1080p MP4", hint: "Up to 1080p, merged to MP4", merge: "mp4" },
-  { id: "720p", label: "720p MP4", hint: "Up to 720p, merged to MP4", merge: "mp4" },
-];
-
+// Quality rows come from probe.quality_options — the formats this
+// site actually offers, each selector already carrying its audio
+// leg. No invented 1080p/720p rows.
 export function FormatPicker({
   url,
   probe,
@@ -87,7 +82,11 @@ export function FormatPicker({
   onDownloadEntry: (entryUrl: string) => void;
 }) {
   const [tab, setTab] = useState<TabId>("video");
-  const [selection, setSelection] = useState<Selection>({ kind: "preset", preset: "best" });
+  const qualityOptions = probe.quality_options ?? [];
+  const videoOptions = qualityOptions.filter((o) => !o.audio_only);
+  const audioOption = qualityOptions.find((o) => o.audio_only) ?? null;
+  const [selection, setSelection] = useState<Selection>(() =>
+    videoOptions[0] ? { kind: "option", option: videoOptions[0] } : { kind: "preset", preset: "best" });
   const [container, setContainer] = useState<string>("");
   const [embedThumbnail, setEmbedThumbnail] = useState(false);
   const [splitChapters, setSplitChapters] = useState(false);
@@ -109,12 +108,25 @@ export function FormatPicker({
     [probe],
   );
 
+  const bestAudioId = useMemo(() => {
+    const audios = probe.formats.filter((f) => f.audio_only && f.format_id);
+    audios.sort((a, b) => (b.abr ?? b.tbr ?? 0) - (a.abr ?? a.tbr ?? 0));
+    return audios[0]?.format_id ?? null;
+  }, [probe]);
   const estimated = useMemo(() => {
     if (!selection) return null;
-    if (selection.kind === "preset") return estimateForPreset(selection.preset, probe.formats);
+    if (selection.kind === "option") return selection.option.size_bytes ?? null;
+    if (selection.kind === "preset") return null;
     const f = probe.formats.find((x) => x.format_id === selection.formatId);
-    return f ? formatSize(f) : null;
-  }, [selection, probe]);
+    if (!f) return null;
+    const own = formatSize(f);
+    if (f.video_only && bestAudioId) {
+      const a = probe.formats.find((x) => x.format_id === bestAudioId);
+      const as = a ? formatSize(a) : null;
+      if (own !== null && as !== null) return own + as;
+    }
+    return own;
+  }, [selection, probe, bestAudioId]);
 
   const toggleLang = (lang: string) =>
     setSubLangs((prev) => (prev.includes(lang) ? prev.filter((l) => l !== lang) : [...prev, lang]));
@@ -129,15 +141,28 @@ export function FormatPicker({
       subtitle_langs: writeSubtitles ? subLangs : [],
       mode,
     };
-    if (selection.kind === "preset") {
+    if (selection.kind === "option") {
+      choice.format_selector = selection.option.selector;
+      choice.format_ids = selection.option.format_ids;
+      const merge = container || (selection.option.merge ? "mp4" : "");
+      if (merge) choice.merge_output_format = merge;
+    } else if (selection.kind === "preset") {
       choice.preset = selection.preset;
-      const presetRow = PRESETS.find((p) => p.id === selection.preset);
-      const merge = container || presetRow?.merge;
+      const merge = container || (selection.preset !== "audio" ? "mp4" : "");
       if (merge) choice.merge_output_format = merge;
     } else {
-      choice.format_selector = selection.formatId;
-      choice.format_ids = [selection.formatId];
-      if (container) choice.merge_output_format = container;
+      // A video-only custom format merges with best audio — never
+      // a silent download.
+      const f = probe.formats.find((x) => x.format_id === selection.formatId);
+      if (f?.video_only && bestAudioId) {
+        choice.format_selector = `${selection.formatId}+${bestAudioId}`;
+        choice.format_ids = [selection.formatId, bestAudioId];
+        choice.merge_output_format = container || "mp4";
+      } else {
+        choice.format_selector = selection.formatId;
+        choice.format_ids = [selection.formatId];
+        if (container) choice.merge_output_format = container;
+      }
     }
     onDownload(choice);
   };
@@ -182,25 +207,34 @@ export function FormatPicker({
           <div className="picker-body">
             {tab === "video" ? (
               <>
-                {PRESETS.map((p) => (
+                {videoOptions.length > 0 ? videoOptions.map((o) => (
                   <button
-                    key={p.id}
+                    key={o.id}
                     type="button"
                     className="preset-row"
-                    data-selected={selection?.kind === "preset" && selection.preset === p.id}
-                    aria-pressed={selection?.kind === "preset" && selection.preset === p.id}
-                    onClick={() => setSelection({ kind: "preset", preset: p.id })}
+                    data-selected={selection?.kind === "option" && selection.option.id === o.id}
+                    aria-pressed={selection?.kind === "option" && selection.option.id === o.id}
+                    onClick={() => setSelection({ kind: "option", option: o })}
                   >
-                    <span className="preset-label">{p.label}</span>
-                    <span className="preset-hint">{p.hint}</span>
+                    <span className="preset-label">{o.label}</span>
+                    <span className="preset-hint">{o.hint}</span>
                     <span className="preset-size num">
-                      {(() => {
-                        const s = estimateForPreset(p.id, probe.formats);
-                        return s !== null ? formatBytes(s) : "unknown size";
-                      })()}
+                      {o.size_bytes ? `${o.size_approx ? "≈ " : ""}${formatBytes(o.size_bytes)}` : "unknown size"}
                     </span>
                   </button>
-                ))}
+                )) : (
+                  <button
+                    type="button"
+                    className="preset-row"
+                    data-selected={selection?.kind === "preset" && selection.preset === "best"}
+                    aria-pressed={selection?.kind === "preset" && selection.preset === "best"}
+                    onClick={() => setSelection({ kind: "preset", preset: "best" })}
+                  >
+                    <span className="preset-label">Best available</span>
+                    <span className="preset-hint">Highest quality with audio</span>
+                    <span className="preset-size num">unknown size</span>
+                  </button>
+                )}
                 <h3 className="detail-h">Custom formats</h3>
                 <FormatTable
                   formats={videoFormats}
@@ -213,22 +247,23 @@ export function FormatPicker({
 
             {tab === "audio" ? (
               <>
-                <button
-                  type="button"
-                  className="preset-row"
-                  data-selected={selection?.kind === "preset" && selection.preset === "audio"}
-                  aria-pressed={selection?.kind === "preset" && selection.preset === "audio"}
-                  onClick={() => setSelection({ kind: "preset", preset: "audio" })}
-                >
-                  <span className="preset-label">Audio M4A</span>
-                  <span className="preset-hint">Audio only</span>
-                  <span className="preset-size num">
-                    {(() => {
-                      const s = estimateForPreset("audio", probe.formats);
-                      return s !== null ? formatBytes(s) : "unknown size";
-                    })()}
-                  </span>
-                </button>
+                {audioOption ? (
+                  <button
+                    type="button"
+                    className="preset-row"
+                    data-selected={selection?.kind === "option" && selection.option.id === audioOption.id}
+                    aria-pressed={selection?.kind === "option" && selection.option.id === audioOption.id}
+                    onClick={() => setSelection({ kind: "option", option: audioOption })}
+                  >
+                    <span className="preset-label">{audioOption.label}</span>
+                    <span className="preset-hint">{audioOption.hint}</span>
+                    <span className="preset-size num">
+                      {audioOption.size_bytes ? `${audioOption.size_approx ? "≈ " : ""}${formatBytes(audioOption.size_bytes)}` : "unknown size"}
+                    </span>
+                  </button>
+                ) : (
+                  <p className="muted-note">No audio track reported for this page.</p>
+                )}
                 <h3 className="detail-h">Custom formats</h3>
                 <FormatTable
                   formats={audioFormats}
@@ -398,6 +433,7 @@ function FormatTable({
           <th scope="col">FPS</th>
           <th scope="col">Codec</th>
           <th scope="col">Size</th>
+          <th scope="col">Streams</th>
           <th scope="col">Protocol</th>
         </tr>
       </thead>
@@ -431,6 +467,7 @@ function FormatTable({
                   return s !== null ? formatBytes(s) : "unknown";
                 })()}
               </td>
+              <td className="num">{f.video_only ? "video only — audio merged in" : f.audio_only ? "audio only" : f.combined ? "video + audio" : "unknown"}</td>
               <td className="num">{f.protocol ?? "unknown"}</td>
             </tr>
           );

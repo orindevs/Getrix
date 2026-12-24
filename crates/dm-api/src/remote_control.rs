@@ -203,7 +203,8 @@ impl RemoteControl {
     pub fn revoke(&mut self, device_id: &str) -> bool {
         let before = self.devices.len();
         // Empty id = revoke all (Settings "revoke all" action).
-        self.devices.retain(|d| !device_id.is_empty() && d.id != device_id);
+        self.devices
+            .retain(|d| !device_id.is_empty() && d.id != device_id);
         self.devices.len() != before
     }
 

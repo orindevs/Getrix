@@ -9,6 +9,7 @@ pub mod html;
 pub mod capture;
 pub mod capture_job;
 pub mod offline;
+pub mod resolvers;
 pub mod robots;
 pub mod robots_fetch;
 pub mod site_crawl;

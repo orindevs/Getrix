@@ -2308,6 +2308,20 @@ fn site_grab(manager: &DownloadManager, p: &Value) -> Result<Value, DmError> {
             .map_err(|e| DmError::new("invalid_proxy", format!("invalid proxy setting: {e}")))?
     };
     let client = probe_client_with_proxy(proxy.as_deref()).map_err(|e| e.to_dm_error())?;
+    // Known file hosts (MediaFire, Drive, Dropbox, GoFile, ...):
+    // resolve the share link to direct file(s). Scraping the share
+    // page only ever yielded navigation links / HTML.
+    if let Ok(parsed) = url::Url::parse(&url) {
+        if let Some(resolved) = crate::site_grab_hosts::resolve_host_link(&client, &parsed) {
+            let files = resolved?;
+            return Ok(json!({
+                "url": url,
+                "count": files.len(),
+                "host": files.first().map(|f| f.host),
+                "items": files.iter().map(resolved_item_json).collect::<Vec<_>>(),
+            }));
+        }
+    }
     let mut resp = client
         .get(&url)
         .header("Accept", "text/html,application/xhtml+xml")
@@ -2337,6 +2351,19 @@ fn site_grab(manager: &DownloadManager, p: &Value) -> Result<Value, DmError> {
         .read_to_end(&mut body)
         .map_err(|e| DmError::new("fetch_failed", format!("could not read page: {e}")))?;
     let html = String::from_utf8_lossy(&body);
+    // Generic page: downloadable a[href] file links first (the old
+    // all-links scrape buried them in navigation). Only when a page
+    // has no file links at all do we fall back to listing every link.
+    if let Ok(page) = url::Url::parse(&final_url) {
+        let files = dm_grabber::resolvers::generic_file_links(&html, &page);
+        if !files.is_empty() {
+            return Ok(json!({
+                "url": final_url,
+                "count": files.len(),
+                "items": files.iter().map(resolved_item_json).collect::<Vec<_>>(),
+            }));
+        }
+    }
     let items = parse_site_links(&html, &final_url);
     Ok(json!({
         "url": final_url,
@@ -2345,9 +2372,49 @@ fn site_grab(manager: &DownloadManager, p: &Value) -> Result<Value, DmError> {
             .into_iter()
             .map(|(url, kind, ext, name)| json!({
                 "url": url, "kind": kind, "ext": ext, "name": name,
+                "size": Value::Null, "host": Value::Null, "headers": json!({}),
             }))
             .collect::<Vec<_>>(),
     }))
+}
+
+/// One resolved file as a site_grab item. `headers` carries what
+/// the direct URL needs (e.g. GoFile's accountToken cookie); the UI
+/// passes it (and `name` as filename) to add_download.
+fn resolved_item_json(f: &dm_grabber::resolvers::ResolvedFile) -> Value {
+    let name = f.name.clone().unwrap_or_else(|| {
+        url::Url::parse(&f.url)
+            .ok()
+            .and_then(|u| {
+                u.path_segments().and_then(|seg| {
+                    seg.filter(|s| !s.is_empty()).next_back().map(str::to_owned)
+                })
+            })
+            .map(|seg| percent_decode(&seg))
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| f.host.to_owned())
+    });
+    let ext = name
+        .rsplit_once('.')
+        .filter(|(stem, ext)| {
+            !stem.is_empty() && ext.len() <= 10 && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    let headers: serde_json::Map<String, Value> = f
+        .headers
+        .iter()
+        .map(|(k, v)| (k.clone(), json!(v)))
+        .collect();
+    json!({
+        "url": f.url,
+        "kind": classify_ext(&ext),
+        "ext": ext,
+        "name": name,
+        "size": f.size,
+        "host": f.host,
+        "headers": headers,
+    })
 }
 
 fn classify_ext(ext: &str) -> &'static str {
@@ -3035,7 +3102,7 @@ fn check_http_url(p: &Value, key: &str) -> Result<(), DmError> {
 /// here; DNS names that resolve privately and redirect-to-private
 /// need engine-level pinned resolution (other area). Desktop-typed
 /// LAN URLs remain allowed (Desktop caller skips authorize()).
-fn check_not_private_host(url: &str) -> Result<(), DmError> {
+pub(crate) fn check_not_private_host(url: &str) -> Result<(), DmError> {
     let parsed = url::Url::parse(url).map_err(|_| invalid("url is not a valid URL"))?;
     let Some(host) = parsed.host_str() else {
         return Err(invalid("url has no host"));

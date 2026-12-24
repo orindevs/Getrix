@@ -120,7 +120,7 @@ class LoginActivity : Activity() {
                 count == 0 -> "No cookies found yet — finish signing in first"
                 else -> "Could not save cookies"
             },
-            Toast.LENGTH_LONG,
+            Toast.LENGTH_SHORT,
         ).show()
         if (count > 0) finish()
     }

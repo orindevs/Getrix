@@ -3,7 +3,8 @@ import { shortcutBlocked } from "./lib/keyboard";
 import { plainErrorLine } from "./lib/plainError";
 import * as Tooltip from "@radix-ui/react-tooltip";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Toaster, toast } from "sonner";
+import { toast } from "sonner";
+import { GetrixToaster } from "./components/GetrixToaster";
 import { AddDownloadDialog } from "./components/AddDownloadDialog";
 import { LogoMark } from "./components/Logo";
 import { Banners } from "./components/Banners";
@@ -718,7 +719,7 @@ export default function App() {
             <Button variant="ghost" onClick={() => void getTransport().quitApp()}>Quit</Button>
           </div>
         </div>
-        <Toaster position="bottom-right" theme={resolveThemePref(theme)} />
+        <GetrixToaster position="bottom-right" theme={resolveThemePref(theme)} />
       </main>
     );
   }
@@ -897,7 +898,7 @@ export default function App() {
       <ShortcutsDialog />
       <ConfirmDialog />
       <Onboarding />
-      <Toaster position="bottom-right" theme={resolveThemePref(theme)} />
+      <GetrixToaster position="bottom-right" theme={resolveThemePref(theme)} />
     </Tooltip.Provider>
   );
 }

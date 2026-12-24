@@ -86,14 +86,44 @@ impl Format {
         self.filesize.or(self.filesize_approx)
     }
 
-    /// True when this format carries video.
+    /// True when this format carries video. yt-dlp codec semantics:
+    /// `"none"` means the stream is absent; a missing codec means
+    /// *unknown*, not absent (Instagram's combined `video_versions`
+    /// formats report `acodec: null` when `has_audio` is true, and
+    /// some combined formats carry no codec names at all). Unknown
+    /// video codec + picture dimensions still means video.
     pub fn has_video(&self) -> bool {
-        !matches!(self.vcodec.as_deref(), None | Some("none"))
+        match self.vcodec.as_deref() {
+            Some("none") => false,
+            Some(_) => true,
+            None => self.width.is_some() || self.height.is_some(),
+        }
     }
 
-    /// True when this format carries audio.
+    /// True when this format carries audio (same unknown-codec rule
+    /// as [`Format::has_video`]: a combined file whose audio codec
+    /// name is unknown still has audio; only `"none"` is silent).
     pub fn has_audio(&self) -> bool {
-        !matches!(self.acodec.as_deref(), None | Some("none"))
+        match self.acodec.as_deref() {
+            Some("none") => false,
+            Some(_) => true,
+            // Unknown audio codec on a format with picture is a
+            // combined file (Instagram progressive). A format with
+            // no picture and no codec names proves nothing.
+            None => self.has_video(),
+        }
+    }
+
+    /// Short-side pixel count — the number quality names use
+    /// (1080×1920 portrait and 1920×1080 landscape are both
+    /// "1080p"). `None` when the extractor reported no dimensions.
+    pub fn quality_height(&self) -> Option<u64> {
+        match (self.width, self.height) {
+            (Some(w), Some(h)) => Some(w.min(h)),
+            (Some(w), None) => Some(w),
+            (None, Some(h)) => Some(h),
+            (None, None) => None,
+        }
     }
 }
 
@@ -257,7 +287,7 @@ impl MediaInfo {
                 None
             };
             if format.combined {
-                let height = format.height.unwrap_or(0);
+                let height = format.quality_height().unwrap_or(0);
                 if best.as_ref().is_none_or(|(h, _)| height >= *h) {
                     best = Some((height, format.format_id.clone()));
                 }
@@ -383,11 +413,34 @@ where
 }
 
 /// Preset name → yt-dlp format selector (docs/06 section 5).
+///
+/// Video presets must never resolve to a lone video-only stream
+/// (the Instagram "Best has no audio" bug class): `bv+ba` is a
+/// video-only stream *merged with* the best audio-only stream, and
+/// the `/b` fallback is a combined file. The old `bv*+ba` let the
+/// video leg be any video-bearing format — including a combined
+/// file (Instagram progressive formats report `acodec: null`) —
+/// in which case yt-dlp drops the `+ba` leg and delivers that
+/// single file instead of the best video merged with best audio.
+/// `bv` requires a true video-only leg (`acodec: "none"`), so the
+/// merge always happens when split streams exist.
+///
+/// Height caps are short-side caps: a 1080×1920 portrait reel is
+/// "1080p" but its `height` is 1920, so a plain `[height<=1080]`
+/// filter matches only the small renditions (or nothing). The
+/// portrait alternative (`width<=cap, height>cap`) is tried first
+/// so it wins over a small portrait rendition that also satisfies
+/// the landscape filter; landscape formats never satisfy it. The
+/// final `/bv+ba/b` keeps a stale preset (e.g. a saved 720p
+/// default on a 360p-only video) downloading best-with-audio
+/// instead of failing with "format not available" — the UI only
+/// *offers* qualities the probe actually reported (see
+/// [`quality_options`]), so this fallback is never a displayed lie.
 pub fn preset_selector(preset: &str) -> Option<&'static str> {
     Some(match preset {
-        "best" => "bv*+ba/b",
-        "1080p" => "bv*[height<=1080]+ba/b[height<=1080]/b[height<=1080]",
-        "720p" => "bv*[height<=720]+ba/b[height<=720]/b[height<=720]",
+        "best" => "bv+ba/b",
+        "1080p" => "bv[width<=1080][height>1080]+ba/b[width<=1080][height>1080]/bv[height<=1080]+ba/b[height<=1080]/bv+ba/b",
+        "720p" => "bv[width<=720][height>720]+ba/b[width<=720][height>720]/bv[height<=720]+ba/b[height<=720]/bv+ba/b",
         "audio" => "ba/b",
         "mp3" | "m4a" | "opus" => "ba/b",
         _ => return None,
@@ -527,14 +580,333 @@ pub fn preset_labels(ffmpeg_available: bool) -> Vec<PresetLabel> {
     ]
 }
 
+/// Strip ANSI CSI escape sequences (colour/cursor) from a yt-dlp
+/// output line. The Chaquopy Tee is not a TTY so colours should be
+/// off, but a forced-colour environment must not break parsing.
+pub fn strip_ansi(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('\u{1b}') {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            // CSI: ESC '[' params... final byte 0x40..=0x7e.
+            let mut peek = chars.clone();
+            if peek.next() == Some('[') {
+                chars = peek;
+                for c2 in chars.by_ref() {
+                    if ('\u{40}'..='\u{7e}').contains(&c2) {
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// Strip yt-dlp's multiline status prefix ("1: ", "2: ", …) that
+/// the fragment downloader puts in front of progress lines when
+/// more than one stream reports progress at the same time.
+pub fn strip_multiline_prefix(text: &str) -> &str {
+    let digits = text.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits > 0 && digits <= 2 && text[digits..].starts_with(": ") {
+        text[digits + 2..].trim_start()
+    } else {
+        text
+    }
+}
+
+/// One quality the probe actually offers, derived from the real
+/// format list — the UI renders exactly these (plus nothing), so a
+/// 360p-only video never shows fake 1080p/720p chips. `selector`
+/// is a complete yt-dlp format selector that always carries audio
+/// when the source has any: an explicit `video_id+audio_id` merge
+/// pair, or a single combined format id.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct QualityOption {
+    /// Stable option id: `best`, `q1080`, `q720`, …, `audio`.
+    pub id: String,
+    /// Display label (`Best · 1080p`, `720p60`, `Audio`).
+    pub label: String,
+    /// One-line detail (`1080×1920 · MP4 · with audio`).
+    pub hint: String,
+    /// Complete yt-dlp selector for this option.
+    pub selector: String,
+    /// Explicit format ids in `selector` (1 = combined, 2 = merge).
+    pub format_ids: Vec<String>,
+    /// True when `selector` merges separate video+audio streams
+    /// (caller should pass `--merge-output-format mp4`).
+    pub merge: bool,
+    /// Short-side pixels (the "1080" in 1080p), when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quality_height: Option<u64>,
+    /// Picture width of the chosen video format, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<u64>,
+    /// Picture height of the chosen video format, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<u64>,
+    /// Frames per second of the chosen video format, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fps: Option<f64>,
+    /// Total bytes (video + merged audio) when every leg is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    /// True when `size_bytes` includes an estimate.
+    pub size_approx: bool,
+    /// Legacy preset this option corresponds to (`best`/`1080p`/
+    /// `720p`/`audio`), for matching a saved default quality.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preset: Option<&'static str>,
+    /// True for the audio-only option.
+    pub audio_only: bool,
+}
+
+/// Rank key for choosing between formats of one quality group:
+/// higher fps, then higher bitrate, then larger file wins.
+fn format_rank(f: &Format) -> (u64, u64, u64) {
+    (
+        f.fps.map(|v| v.round() as u64).unwrap_or(0),
+        f.tbr.or(f.vbr).map(|v| v.round() as u64).unwrap_or(0),
+        f.size_bytes().unwrap_or(0),
+    )
+}
+
+/// Derive the real quality list from a probe. Rules:
+/// - group video formats by short-side height (portrait-aware);
+/// - a group is offered only if it can be delivered *with audio*:
+///   a combined format, or (ffmpeg available) a video-only format
+///   merged with the best audio-only format. Without ffmpeg only
+///   combined groups appear — never a silent video-only pick;
+/// - if the source has no audio at all, video-only groups are
+///   offered with an honest "no audio track" hint;
+/// - the top group is `Best · <height>p`, the rest `<height>p`
+///   (with an fps suffix at ≥48 fps); an `Audio` option is added
+///   when any audio stream exists.
+pub fn quality_options(info: &MediaInfo, ffmpeg_available: bool) -> Vec<QualityOption> {
+    let usable: Vec<&Format> = info
+        .formats
+        .iter()
+        .filter(|f| {
+            f.format_id.is_some()
+                && f.format_note.as_deref() != Some("storyboard")
+                && f.ext.as_deref() != Some("mhtml")
+        })
+        .collect();
+    let best_audio = usable
+        .iter()
+        .filter(|f| f.has_audio() && !f.has_video())
+        .max_by_key(|f| {
+            (
+                f.abr.or(f.tbr).map(|v| v.round() as u64).unwrap_or(0),
+                f.size_bytes().unwrap_or(0),
+            )
+        })
+        .copied();
+    let any_audio = usable.iter().any(|f| f.has_audio());
+
+    // Group video formats by short-side height, best first.
+    let mut groups: Vec<(u64, Vec<&Format>)> = Vec::new();
+    for f in usable.iter().filter(|f| f.has_video()) {
+        let key = f.quality_height().unwrap_or(0);
+        match groups.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, list)) => list.push(f),
+            None => groups.push((key, vec![f])),
+        }
+    }
+    groups.sort_by_key(|(k, _)| std::cmp::Reverse(*k));
+
+    let mut options: Vec<QualityOption> = Vec::new();
+    for (key, list) in &groups {
+        let combined = list
+            .iter()
+            .filter(|f| f.has_audio())
+            .max_by_key(|f| format_rank(f))
+            .copied();
+        let video_only = list
+            .iter()
+            .filter(|f| !f.has_audio())
+            .max_by_key(|f| format_rank(f))
+            .copied();
+        // Prefer the merged pair only when its video leg is
+        // actually better than the combined file; a combined file
+        // needs no merge and cannot lose its audio.
+        let merged = match (video_only, best_audio) {
+            (Some(v), Some(a)) if ffmpeg_available => {
+                let better = combined.is_none_or(|c| {
+                    v.tbr.unwrap_or(0.0) > c.tbr.unwrap_or(0.0)
+                        || (v.tbr.is_none() && c.tbr.is_none()
+                            && format_rank(v) > format_rank(c))
+                });
+                better.then_some((v, a))
+            }
+            _ => None,
+        };
+        let (video, audio_leg) = match (merged, combined, video_only) {
+            (Some((v, a)), _, _) => (v, Some(a)),
+            (None, Some(c), _) => (c, None),
+            // No audio anywhere on this source: offer the video
+            // honestly instead of offering nothing.
+            (None, None, Some(v)) if !any_audio => (v, None),
+            _ => continue,
+        };
+        let video_id = video.format_id.clone().unwrap_or_default();
+        let (selector, format_ids, merge) = match audio_leg {
+            Some(a) => {
+                let audio_id = a.format_id.clone().unwrap_or_default();
+                (
+                    format!("{video_id}+{audio_id}"),
+                    vec![video_id, audio_id],
+                    true,
+                )
+            }
+            None => (video_id.clone(), vec![video_id], false),
+        };
+        let size_bytes = match (video.size_bytes(), audio_leg) {
+            (Some(v), Some(a)) => a.size_bytes().map(|s| v.saturating_add(s)),
+            (Some(v), None) => Some(v),
+            _ => None,
+        };
+        let size_approx = video.filesize.is_none()
+            || audio_leg.is_some_and(|a| a.filesize.is_none() && a.size_bytes().is_some());
+        let fps_suffix = video
+            .fps
+            .filter(|fps| *fps >= 48.0)
+            .map(|fps| format!("{}", fps.round() as u64))
+            .unwrap_or_default();
+        let base_label = if *key > 0 {
+            format!("{key}p{fps_suffix}")
+        } else {
+            "Video".to_string()
+        };
+        let is_best = options.is_empty();
+        let label = if is_best {
+            format!("Best · {base_label}")
+        } else {
+            base_label
+        };
+        let dims = match (video.width, video.height) {
+            (Some(w), Some(h)) => format!("{w}×{h} · "),
+            _ => String::new(),
+        };
+        let ext = video
+            .ext
+            .as_deref()
+            .map(|e| format!("{} · ", e.to_ascii_uppercase()))
+            .unwrap_or_default();
+        let audio_note = if merge {
+            "video + audio, merged"
+        } else if video.has_audio() {
+            "with audio"
+        } else {
+            "no audio track on this site"
+        };
+        options.push(QualityOption {
+            id: if is_best {
+                "best".to_string()
+            } else {
+                format!("q{key}")
+            },
+            label,
+            hint: format!("{dims}{ext}{audio_note}"),
+            selector,
+            format_ids,
+            merge,
+            quality_height: (*key > 0).then_some(*key),
+            width: video.width,
+            height: video.height,
+            fps: video.fps,
+            size_bytes,
+            size_approx,
+            preset: if is_best {
+                Some("best")
+            } else if *key == 1080 {
+                Some("1080p")
+            } else if *key == 720 {
+                Some("720p")
+            } else {
+                None
+            },
+            audio_only: false,
+        });
+    }
+
+    if let Some(audio) = best_audio {
+        let id = audio.format_id.clone().unwrap_or_default();
+        let bitrate = audio
+            .abr
+            .or(audio.tbr)
+            .map(|v| format!("{} kbps · ", v.round() as u64))
+            .unwrap_or_default();
+        let ext = audio
+            .ext
+            .as_deref()
+            .map(|e| e.to_ascii_uppercase())
+            .unwrap_or_else(|| "Audio".to_string());
+        options.push(QualityOption {
+            id: "audio".to_string(),
+            label: "Audio".to_string(),
+            hint: format!("{bitrate}{ext} · audio only"),
+            selector: id.clone(),
+            format_ids: vec![id],
+            merge: false,
+            quality_height: None,
+            width: None,
+            height: None,
+            fps: None,
+            size_bytes: audio.size_bytes(),
+            size_approx: audio.filesize.is_none() && audio.size_bytes().is_some(),
+            preset: Some("audio"),
+            audio_only: true,
+        });
+    } else if any_audio && !options.is_empty() {
+        // Audio exists only inside combined files: `ba/b` still
+        // delivers it (best combined as the fallback leg).
+        options.push(QualityOption {
+            id: "audio".to_string(),
+            label: "Audio".to_string(),
+            hint: "Audio only".to_string(),
+            selector: "ba/b".to_string(),
+            format_ids: Vec::new(),
+            merge: false,
+            quality_height: None,
+            width: None,
+            height: None,
+            fps: None,
+            size_bytes: None,
+            size_approx: false,
+            preset: Some("audio"),
+            audio_only: true,
+        });
+    }
+    options
+}
+
 /// Parses one `--progress-template` JSON line. Returns `None` for lines
 /// that are not progress JSON (banners, warnings), which callers log.
 pub fn parse_progress_line(line: &str) -> Option<Progress> {
-    let cleaned = line.trim();
+    let cleaned = strip_ansi(line.trim());
+    // yt-dlp's multiline status printer prefixes progress lines
+    // with "<n>: " when several fragment streams report at once
+    // (video+audio, `--concurrent-fragments`): "1: download:{...}".
+    // Requiring the line to START with "download:" dropped every
+    // such line, so fragmented downloads (Instagram/TikTok) sat
+    // at 0% "Checking link" until they finished. Strip that
+    // prefix (digits + ": ") before matching.
+    let cleaned = strip_multiline_prefix(cleaned.trim());
     // Our template prefixes lines with `download:` (see delegate.rs).
-    // Only prefixed lines are progress; a bare JSON object from an
-    // extractor/banner must not reset progress (C16).
-    let cleaned = cleaned.strip_prefix("download:")?.trim();
+    // Also accept the bare-JSON form: yt-dlp strips the template
+    // type prefix, and older builds emitted exactly that — the
+    // shape check below (downloaded_bytes + status, known keys
+    // only) keeps extractor/banner JSON from resetting progress.
+    let cleaned = cleaned.strip_prefix("download:").unwrap_or(cleaned).trim();
+    if !cleaned.starts_with('{') {
+        return None;
+    }
     // Spike D finding: yt-dlp renders missing numeric fields (speed before
     // the first chunk, fragment_index/count on non-fragmented downloads)
     // as bare `NA`, which is not valid JSON. Rewrite only `:NA` in a
@@ -548,7 +920,18 @@ pub fn parse_progress_line(line: &str) -> Option<Progress> {
     };
     let value: Value = serde_json::from_str(candidate).ok()?;
     let object = value.as_object()?;
-    if !object.contains_key("downloaded_bytes") && !object.contains_key("status") {
+    const PROGRESS_KEYS: &[&str] = &[
+        "downloaded_bytes", "total_bytes", "total_bytes_estimate", "speed",
+        "eta_seconds", "fragment_index", "fragment_count", "filename",
+        "status", "overall_percent", "phase",
+    ];
+    if !object.contains_key("downloaded_bytes")
+        || !matches!(
+            object.get("status").and_then(|s| s.as_str()),
+            Some("downloading" | "finished" | "error")
+        )
+        || !object.keys().all(|k| PROGRESS_KEYS.contains(&k.as_str()))
+    {
         return None;
     }
     let mut progress: Progress = serde_json::from_value(value).ok()?;
@@ -604,8 +987,17 @@ mod tests {
 
     #[test]
     fn progress_line_requires_prefix_and_shape() {
+        // Bare JSON without the full progress shape is not progress.
         assert!(parse_progress_line("{\"downloaded_bytes\":5}").is_none());
         assert!(parse_progress_line("download:{\"unrelated\":5}").is_none());
+        // Bare progress JSON (yt-dlp strips the template type
+        // prefix) parses; this was the Instagram 0% root cause.
+        let p = parse_progress_line(
+            "{\"downloaded_bytes\":1024,\"total_bytes\":1949801,\"total_bytes_estimate\":NA,\"speed\":NA,\"eta_seconds\":NA,\"fragment_index\":NA,\"fragment_count\":NA,\"status\":\"downloading\"}",
+        )
+        .expect("bare progress");
+        assert_eq!(p.downloaded_bytes, Some(1024));
+        assert_eq!(p.total_bytes, Some(1949801));
         let p = parse_progress_line(
             "download:{\"downloaded_bytes\":5,\"total_bytes\":NA,\"status\":\"downloading\"}",
         )
@@ -678,9 +1070,145 @@ mod tests {
     }
 
     #[test]
+    fn progress_line_with_multiline_prefix_parses() {
+        // Fragmented video+audio downloads: yt-dlp's multiline
+        // printer prefixes each stream's progress with "1: "/"2: ".
+        // Dropping these left Instagram/TikTok at 0% "Checking link".
+        for line in [
+            "1: download:{\"downloaded_bytes\":50,\"total_bytes\":200,\"speed\":10.0,\"eta_seconds\":15,\"status\":\"downloading\"}",
+            "2: download:{\"downloaded_bytes\":50,\"total_bytes\":200,\"status\":\"downloading\"}",
+            "\u{1b}[0;94m1: download:{\"downloaded_bytes\":50,\"total_bytes\":200,\"status\":\"downloading\"}\u{1b}[0m",
+        ] {
+            let p = parse_progress_line(line).expect("prefixed progress");
+            assert_eq!(p.downloaded_bytes, Some(50));
+            assert_eq!(p.total_bytes, Some(200));
+        }
+        // A bare number prefix on a banner is not progress.
+        assert!(parse_progress_line("1: [download] Destination: x.mp4").is_none());
+    }
+
+    fn fmt(
+        id: &str,
+        w: Option<u64>,
+        h: Option<u64>,
+        vcodec: Option<&str>,
+        acodec: Option<&str>,
+    ) -> Format {
+        Format {
+            format_id: Some(id.into()),
+            ext: Some("mp4".into()),
+            width: w,
+            height: h,
+            vcodec: vcodec.map(str::to_owned),
+            acodec: acodec.map(str::to_owned),
+            ..Format::default()
+        }
+    }
+
+    #[test]
+    fn preset_selectors_never_resolve_to_silent_video() {
+        // Every video preset is merge-or-combined, never `bv*`
+        // (unknown-codec leg can drop the audio) and never a lone
+        // video-only stream.
+        for preset in ["best", "1080p", "720p"] {
+            let sel = preset_selector(preset).unwrap();
+            assert!(!sel.contains("bv*"), "{preset}: {sel}");
+            for alt in sel.split('/') {
+                assert!(
+                    alt.contains("+ba") || alt.starts_with('b'),
+                    "{preset} alternative {alt} could be silent"
+                );
+            }
+        }
+        assert_eq!(preset_selector("best"), Some("bv+ba/b"));
+        // Portrait caps: width leg first so 1080x1920 wins over a
+        // small portrait rendition under the height filter.
+        assert!(preset_selector("1080p")
+            .unwrap()
+            .starts_with("bv[width<=1080][height>1080]+ba/"));
+    }
+
+    #[test]
+    fn quality_options_instagram_dash_plus_combined() {
+        // Instagram shape: DASH video-only + audio-only, plus
+        // progressive combined with acodec=null (has_audio true).
+        let mut dash_v = fmt("dash-v1080", Some(1080), Some(1920), Some("avc1"), Some("none"));
+        dash_v.tbr = Some(4500.0);
+        dash_v.filesize = Some(9_000_000);
+        let mut dash_v720 = fmt("dash-v720", Some(720), Some(1280), Some("avc1"), Some("none"));
+        dash_v720.tbr = Some(2200.0);
+        dash_v720.filesize_approx = Some(4_500_000);
+        let mut dash_a = fmt("dash-a", None, None, Some("none"), Some("mp4a"));
+        dash_a.abr = Some(128.0);
+        dash_a.filesize = Some(300_000);
+        let mut prog = fmt("prog720", Some(720), Some(1280), Some("avc1"), None);
+        prog.tbr = Some(1800.0);
+        prog.filesize = Some(4_000_000);
+        let info = MediaInfo {
+            formats: vec![prog, dash_a, dash_v720, dash_v],
+            ..MediaInfo::default()
+        };
+        // Unknown acodec on a combined file is audio, not silence.
+        assert!(info.formats[0].has_audio());
+        assert!(info.formats[0].has_video());
+
+        let options = quality_options(&info, true);
+        let labels: Vec<&str> = options.iter().map(|o| o.label.as_str()).collect();
+        assert_eq!(labels, ["Best · 1080p", "720p", "Audio"]);
+        // Best merges the DASH pair explicitly — audio guaranteed.
+        assert_eq!(options[0].selector, "dash-v1080+dash-a");
+        assert!(options[0].merge);
+        assert_eq!(options[0].size_bytes, Some(9_300_000));
+        assert_eq!(options[0].quality_height, Some(1080));
+        // 720 group: merged DASH video beats the combined file on
+        // bitrate, size includes the audio leg and is approximate.
+        assert_eq!(options[1].selector, "dash-v720+dash-a");
+        assert_eq!(options[1].size_bytes, Some(4_800_000));
+        assert!(options[1].size_approx);
+        assert_eq!(options[1].preset, Some("720p"));
+        assert_eq!(options[2].selector, "dash-a");
+        assert!(options[2].audio_only);
+
+        // Without ffmpeg only the combined 720p group is offered —
+        // no silent DASH pick, no fake 1080p.
+        let options = quality_options(&info, false);
+        let labels: Vec<&str> = options.iter().map(|o| o.label.as_str()).collect();
+        assert_eq!(labels, ["Best · 720p", "Audio"]);
+        assert_eq!(options[0].selector, "prog720");
+        assert!(!options[0].merge);
+    }
+
+    #[test]
+    fn quality_options_no_fake_qualities() {
+        // 360p-only source: only Best · 360p (+ Audio), never
+        // invented 1080p/720p/480p entries.
+        let info = MediaInfo {
+            formats: vec![
+                fmt("v360", Some(640), Some(360), Some("avc1"), Some("none")),
+                fmt("a1", None, None, Some("none"), Some("mp4a")),
+            ],
+            ..MediaInfo::default()
+        };
+        let options = quality_options(&info, true);
+        let labels: Vec<&str> = options.iter().map(|o| o.label.as_str()).collect();
+        assert_eq!(labels, ["Best · 360p", "Audio"]);
+        assert_eq!(options[0].selector, "v360+a1");
+
+        // Silent source (no audio anywhere): offered honestly.
+        let info = MediaInfo {
+            formats: vec![fmt("v720", Some(1280), Some(720), Some("avc1"), Some("none"))],
+            ..MediaInfo::default()
+        };
+        let options = quality_options(&info, true);
+        assert_eq!(options.len(), 1);
+        assert!(options[0].hint.contains("no audio track"));
+        assert_eq!(options[0].selector, "v720");
+    }
+
+    #[test]
     fn progress_na_inside_string_is_kept() {
-        let p = parse_progress_line("download:{\"downloaded_bytes\":1,\"status\":\"x:NA, y\"}")
+        let p = parse_progress_line("download:{\"downloaded_bytes\":1,\"filename\":\"x:NA, y\",\"status\":\"downloading\"}")
             .expect("progress");
-        assert_eq!(p.status.as_deref(), Some("x:NA, y"));
+        assert_eq!(p.filename.as_deref(), Some("x:NA, y"));
     }
 }

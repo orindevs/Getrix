@@ -34,6 +34,8 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 dm-engine = { path = "../dm-engine" }
 dm-store = { path = "../dm-store" }
 dm-media = { path = "../dm-media", optional = true }
+dm-grabber = { path = "../dm-grabber" }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "socks"] }
 serde.workspace = true
 serde_json.workspace = true
 jiff = "1.1"

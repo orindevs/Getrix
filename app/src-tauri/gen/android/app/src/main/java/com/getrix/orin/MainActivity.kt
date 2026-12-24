@@ -18,6 +18,35 @@ class MainActivity : TauriActivity() {
       StorageFolder.onPicked(this, uri)
     }
 
+  // POST_NOTIFICATIONS is a runtime permission on Android 13+:
+  // without this request the manifest declaration alone leaves
+  // every download/completion notification silently suppressed
+  // (1.0.4 phone bug). Registered as a property like treePicker.
+  private val notificationPermission =
+    registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+      android.util.Log.i("GetrixNotify", "POST_NOTIFICATIONS granted=$granted")
+    }
+
+  private fun requestNotificationPermissionIfNeeded() {
+    if (android.os.Build.VERSION.SDK_INT < 33) return
+    if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
+      android.content.pm.PackageManager.PERMISSION_GRANTED
+    ) return
+    // Ask on a normal launch, and again only while Android still
+    // allows a rationale re-ask; never nag after a hard denial
+    // (Settings shows an "Open notification settings" button then).
+    val prefs = getSharedPreferences("getrix_notify", MODE_PRIVATE)
+    val asked = prefs.getBoolean("asked", false)
+    if (asked && !shouldShowRequestPermissionRationale(
+        android.Manifest.permission.POST_NOTIFICATIONS,
+      )
+    ) return
+    prefs.edit().putBoolean("asked", true).apply()
+    runCatching {
+      notificationPermission.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+    }
+  }
+
   // True while this launch is a cold quick-sheet Start: the window
   // stays invisible and the task goes straight to the back so the
   // user remains in the app they shared from (1.0.4). Restored on
@@ -44,6 +73,11 @@ class MainActivity : TauriActivity() {
     }
     enableEdgeToEdge()
     YtDlpBridge.init(this)
+    AndroidSystem.ensureChannels(this)
+    // Never during a hidden quick-share launch: the permission
+    // dialog would appear over the app the user shared from.
+    // The next normal open asks instead.
+    if (!quickCold) requestNotificationPermissionIfNeeded()
     // Silent GitHub release check on every app open + periodic job.
     AppUpdater.onAppOpen(this)
     StorageFolder.attachPicker(treePicker)

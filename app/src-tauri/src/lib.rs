@@ -1155,7 +1155,7 @@ fn snapshot_thread(app: tauri::AppHandle) {
             // publish on the transition to done. Jobs are in-memory
             // only, so a first-sight "done" is a job that started and
             // finished between checks, never old history.
-            if media_check_at.elapsed() >= Duration::from_millis(500) {
+            if media_check_at.elapsed() >= Duration::from_millis(250) {
                 media_check_at = Instant::now();
                 if let Ok(media) = dispatch_command(&manager, "media_jobs", &json!({})) {
                     let mut seen_media: HashSet<String> = HashSet::new();
@@ -1237,14 +1237,23 @@ fn snapshot_thread(app: tauri::AppHandle) {
                                 });
                                 let speed = p["speed"].as_f64().filter(|s| *s > 0.0);
                                 let eta = p["eta_seconds"].as_f64().filter(|e| *e > 0.0);
-                                detail = match (speed, eta) {
-                                    (Some(s), Some(e)) => format!(
-                                        "{stage} · {:.1} MB/s · {} left",
+                                let mb = p["downloaded_bytes"].as_u64()
+                                    .filter(|b| *b > 0)
+                                    .map(|b| format!("{:.1} MB", b as f64 / 1_000_000.0));
+                                detail = match (mb, speed, eta) {
+                                    (Some(mb), Some(s), Some(e)) => format!(
+                                        "{stage} · {mb} · {:.1} MB/s · {} left",
                                         s / 1_000_000.0,
                                         if e >= 60.0 { format!("{}m {:02}s", (e / 60.0) as u64, (e % 60.0) as u64) }
                                         else { format!("{}s", e.round() as u64) },
                                     ),
-                                    (Some(s), None) => format!("{stage} · {:.1} MB/s", s / 1_000_000.0),
+                                    (Some(mb), Some(s), None) => {
+                                        format!("{stage} · {mb} · {:.1} MB/s", s / 1_000_000.0)
+                                    }
+                                    (Some(mb), None, _) => format!("{stage} · {mb}"),
+                                    (None, Some(s), _) => {
+                                        format!("{stage} · {:.1} MB/s", s / 1_000_000.0)
+                                    }
                                     _ => stage.to_owned(),
                                 };
                             }
@@ -1563,8 +1572,22 @@ fn execute_quick_start(app: &tauri::AppHandle, raw: &str) -> bool {
                 if let Some(thumb) = parsed.get("thumbnail").and_then(Value::as_str) {
                     payload["thumbnail"] = json!(thumb);
                 }
-                if matches!(preset, "1080p" | "720p") {
-                    payload["merge_output_format"] = json!("mp4");
+                // Real probed quality from the quick sheet: the
+                // selector already carries its audio leg (explicit
+                // video+audio merge pair or a combined file).
+                if let Some(sel) = parsed.get("format_selector").and_then(Value::as_str) {
+                    payload["format_selector"] = json!(sel);
+                }
+                if let Some(ids) = parsed.get("format_ids").and_then(Value::as_array) {
+                    payload["format_ids"] = json!(ids);
+                }
+                let merge = parsed
+                    .get("merge_output_format")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| (preset != "audio").then(|| "mp4".to_owned()));
+                if let Some(merge) = merge {
+                    payload["merge_output_format"] = json!(merge);
                 }
                 results.push(dispatch_command(&manager, "media_download", &payload));
             }
@@ -3204,6 +3227,48 @@ fn android_open_battery_settings(window: tauri::WebviewWindow) -> Result<(), Val
     Ok(())
 }
 
+/// Native clipboard read for the mobile Add sheet Paste button
+/// (WebView clipboard reads are denied on Android). Empty string
+/// on desktop / empty clipboard; the UI falls back to
+/// navigator.clipboard there.
+#[tauri::command]
+fn android_clipboard_text(window: tauri::WebviewWindow) -> Result<String, Value> {
+    require_main_window(&window)?;
+    #[cfg(target_os = "android")]
+    {
+        Ok(dm_media::android::clipboard_text())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Ok(String::new())
+    }
+}
+
+#[tauri::command]
+fn android_clipboard_set_text(
+    window: tauri::WebviewWindow,
+    text: String,
+) -> Result<bool, Value> {
+    require_main_window(&window)?;
+    #[cfg(target_os = "android")]
+    {
+        Ok(dm_media::android::clipboard_set_text(&text))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = text;
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+fn android_open_notification_settings(window: tauri::WebviewWindow) -> Result<(), Value> {
+    require_main_window(&window)?;
+    #[cfg(target_os = "android")]
+    dm_media::android::open_notification_settings();
+    Ok(())
+}
+
 /// App-private Netscape cookies file exported by in-app login.
 /// Must match dm_api::login_cookies_path() (GETRIX_DATA_DIR is set
 /// to this same data dir at startup).
@@ -4114,6 +4179,9 @@ pub fn run() {
             set_ui_setting,
             android_system_status,
             android_open_battery_settings,
+            android_clipboard_text,
+            android_clipboard_set_text,
+            android_open_notification_settings,
             android_login_open,
             android_login_status,
             android_login_clear,
